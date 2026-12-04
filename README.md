@@ -1,0 +1,126 @@
+# iceberg-index-ext
+
+Secondary indexes, indexed SQL, and fast merge-on-read point updates for
+[`apache/iceberg-rust`](https://github.com/apache/iceberg-rust). The crate needs **no fork**: it
+builds on the published `iceberg 0.11` crate, and each index is an ordinary Iceberg table.
+
+- **Point lookups.** You get `WHERE col = x` and `col IN (..)` from an index table that is
+  bucketed and sorted by key. The index returns `(file_path, pos)` pointers, and only the matching
+  Parquet rows are read.
+- **Always correct.** Stale pointers are dropped by checking them against the live files.
+  Deleted rows are filtered with deletion vectors and position deletes. When the index lags the
+  table, files written after the last sync are scanned normally (catch-up).
+- **SQL on DataFusion 54.** Indexed `SELECT` is transparent. The crate adds
+  `CREATE / DROP / REFRESH INDEX`, the `iceberg_indexes()` table function, and `DELETE` / `UPDATE`.
+- **Merge-on-read writes.** Deletes are written as v3 deletion vectors (Puffin) or v2 position
+  deletes. Indexes are maintained in the same commit.
+- **Commits.** REST multi-table commits go to `POST /v1/{prefix}/transactions/commit` with an
+  `Idempotency-Key` and conflict retry.
+- **Maintenance.** Covers data compaction with pointer remapping, index compaction, snapshot
+  expiry, and orphan-file cleanup.
+
+## Install
+
+```toml
+[dependencies]
+iceberg-index-ext = { path = "...", features = ["full"] }
+```
+
+| Feature | Adds |
+|---|---|
+| `index-core` (default) | Rust API: indexes, lookups, MoR mutations, maintenance, `CatalogSwapCommitter` |
+| `datafusion-sql` | `IndexedSession`, catalog/table providers, `IndexedIcebergScanExec` |
+| `rest-multi-commit` | `RestCommitter` (atomic multi-table commit over REST) |
+| `full` | all of the above |
+
+Toolchain: Rust 1.95+ (edition 2024), arrow/parquet 58.4, DataFusion 54.
+
+## Usage
+
+### Rust API
+
+```rust
+use iceberg_index_ext::*;
+
+let mgr = IndexManager::new(catalog.clone());
+mgr.create_index(&ident, "idx_email", "email", CreateIndexOptions { buckets: 16 }).await?;
+
+// Uses the index if one exists on `email`; otherwise does a filtered scan.
+let q = IndexedQuery::new(catalog.clone());
+let res = q.get_by_keys(&ident, "email", &[Datum::string("a@x.com")], None).await?;
+
+mgr.refresh_index(&ident, "idx_email").await?; // incremental; rebuilds after rollback/expiry
+
+// MoR delete/update. Indexes stay in sync.
+let m = RowMutator::new(catalog.clone(), committer.clone());
+m.delete(&ident, Selection::Keys { column: "email".into(), keys }, None).await?;
+
+let maint = Maintenance::new(catalog.clone(), committer);
+maint.compact_data_files(&ident, DataCompactionOptions::default()).await?;
+maint.compact_index(&ident, "idx_email").await?;
+// Unreferenced files older than 3 days, in the base and index tables (local paths; implement
+// `FileLister` for object stores, since `FileIO` cannot list in iceberg 0.11).
+maint.remove_orphan_files(&ident, &LocalFileLister, OrphanOptions::default()).await?;
+```
+
+Committers:
+- `RestCommitter::new(url, prefix).with_token(..)` is the production choice. It commits the base
+  table and its index tables atomically.
+- `CatalogSwapCommitter` is for tests and single-writer setups only.
+
+### SQL
+
+```rust
+let s = IndexedSession::with_committer(SessionContext::new(), "cat", catalog, committer).await?;
+s.sql("CREATE INDEX IF NOT EXISTS idx_email ON ns.orders (email) WITH (buckets = 16)").await?;
+s.sql("SELECT * FROM cat.ns.orders WHERE email IN ('a@x', 'b@x')").await?.show().await?;
+s.sql("UPDATE cat.ns.orders SET amount = 0 WHERE email = 'a@x'").await?;
+s.sql("REFRESH INDEX idx_email ON ns.orders").await?;
+s.sql("SELECT * FROM iceberg_indexes('ns.orders')").await?;
+s.sql("DROP INDEX IF EXISTS idx_email ON ns.orders").await?;
+```
+
+If you run `EXPLAIN` on an indexed query, the plan shows `IndexedIcebergScanExec`. Key filters on
+indexed columns are pushed down `Exact`, so a `LIMIT` reaches the scan (`limit=N` in the plan) and
+the lookup stops reading once it has enough rows.
+
+## How it works
+
+An index on `t.col` is stored in the table `<ns>.t__idx_<name>`, with the columns
+`index_key, file_path, pos, data_sequence_number`. It is partitioned by `bucket(N, index_key)` and
+sorted by `index_key`. Its definition (including `synced_snapshot_id`) lives in the base-table
+property `ext.index.<name>`.
+
+Data files never change, so a pointer is never *wrong*, only *dead*. Dead pointers are dropped at
+read time and removed by compaction. This means no tombstones are needed.
+
+For the full design, the upstream facts it relies on, and the phase status, see
+[docs/DESIGN.md](docs/DESIGN.md).
+
+## Status and limitations
+
+Phases 1–4 are implemented. The integration tests run on `MemoryCatalog` with the local
+filesystem; `tests/rest_catalog.rs` runs against a real REST catalog when `ICEBERG_REST_URI` is set
+(see the file header for the `apache/iceberg-rest-fixture` Docker command). Equality deletes are
+applied on the index path too (point reads, lookups, and mutation targets). Still open:
+- cross-checking the deletion vectors with Spark and iceberg-java
+- the indexed scan has a single output partition
+
+Encrypted tables are rejected.
+
+Some internals will be replaced by upstream APIs when they land: #3134 (`TransactionAction`),
+#2678 / #2203 (RowDelta, DV writer), and #2784 (multi-table commit).
+
+## Development
+
+```sh
+cargo test --all-features
+ICEBERG_REST_URI=http://localhost:8181 cargo test --all-features --test rest_catalog
+cargo clippy --all-features --all-targets -- -D warnings
+```
+
+See [AGENTS.md](AGENTS.md) for the repository layout, conventions, and the sandbox workflow.
+
+## License
+
+Apache-2.0

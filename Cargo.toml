@@ -1,0 +1,44 @@
+[package]
+name = "iceberg-index-ext"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Zero-fork secondary indexes for apache/iceberg-rust stored as separate Iceberg tables"
+license = "Apache-2.0"
+
+[features]
+default = ["index-core"]
+index-core = []
+# Phase 2: SQL layer on DataFusion
+datafusion-sql = ["index-core", "dep:datafusion", "dep:iceberg-datafusion"]
+# Phase 3: REST multi-table commit (MoR DV/position-delete writing is part of index-core)
+rest-multi-commit = ["index-core", "dep:reqwest"]
+full = ["datafusion-sql", "rest-multi-commit"]
+
+[dependencies]
+iceberg = "0.11.0"
+arrow-array = "58.4"
+arrow-schema = "58.4"
+arrow-select = "58.4"
+arrow-ord = "58.4"
+arrow-cast = "58.4"
+roaring = "0.11"
+crc32fast = "1"
+parquet = { version = "58.4", features = ["arrow", "async"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+datafusion = { version = "54", optional = true }
+iceberg-datafusion = { version = "0.11.0", optional = true }
+async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+iceberg-catalog-rest = "0.11.0"
+serde_json = "1"
+async-trait = "0.1"

@@ -1,0 +1,1130 @@
+//! DataFusion SQL layer (feature `datafusion-sql`).
+//!
+//! * [`IndexedCatalogProvider`] wraps `iceberg-datafusion`'s catalog provider; every base
+//!   table is exposed as an [`IndexedTableProvider`].
+//! * [`IndexedTableProvider::scan`] looks for a filter `col = lit`, `col IN (lits)` or an
+//!   `OR` of those on an indexed column. If found, the scan becomes an
+//!   [`IndexedIcebergScanExec`] (Phase-1 lookup + point reads); otherwise it delegates to
+//!   `IcebergTableScan`. Pure key filters on indexed columns are pushed down `Exact` (the
+//!   lookup re-checks keys; other plans get a `FilterExec`), so `LIMIT` reaches the indexed
+//!   scan. All other filters are `Inexact` and re-applied by DataFusion.
+//! * [`IndexedSession::sql`] intercepts `CREATE INDEX`, `DROP INDEX` and `REFRESH INDEX`.
+//! * UDTF `iceberg_indexes('ns.table')` lists index definitions.
+//!
+//! Index tables (`<table>__idx_<name>`) are hidden from the schema listing.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, UInt32Array, UInt64Array};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
+use async_trait::async_trait;
+use datafusion::catalog::{CatalogProvider, SchemaProvider, Session, TableFunctionArgs, TableFunctionImpl};
+use datafusion::common::{DFSchema, DataFusionError, Result as DFResult, ScalarValue};
+use datafusion::dataframe::DataFrame;
+use datafusion::datasource::{MemTable, TableProvider, TableType};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::dml::InsertOp;
+use datafusion::logical_expr::expr::InList;
+use datafusion::logical_expr::expr_rewriter::unnormalize_col;
+use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPushDown};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_expr::expressions::Column as PhysColumn;
+use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
+use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::ast::{self as sqlast, ObjectName, ObjectNamePart, ObjectType, Statement};
+use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::parser::Parser;
+use futures::TryStreamExt;
+use iceberg::spec::{Datum, PrimitiveType, Type};
+use iceberg::table::Table;
+use iceberg::{Catalog, NamespaceIdent, TableIdent};
+use iceberg_datafusion::physical_plan::convert_filters_to_predicate;
+use iceberg_datafusion::{IcebergCatalogProvider, IcebergStaticTableProvider, to_datafusion_error};
+
+use crate::arrow_util::conform;
+use crate::commit::TableCommitter;
+use crate::manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
+use crate::mutate::{RowFilter, RowMutator, Selection, UpdateFn};
+use crate::query::{IndexedQuery, LookupStats};
+use crate::registry::{self, IndexDefinition};
+
+/// Name marker of index tables, hidden from listings.
+const INDEX_TABLE_MARKER: &str = "__idx_";
+
+fn df(e: iceberg::Error) -> DataFusionError {
+    to_datafusion_error(e)
+}
+
+// ---------------------------------------------------------------------------------------
+// Catalog / schema providers
+// ---------------------------------------------------------------------------------------
+
+/// DataFusion catalog whose tables use secondary indexes.
+#[derive(Debug)]
+pub struct IndexedCatalogProvider {
+    inner: IcebergCatalogProvider,
+    query: Arc<IndexedQuery>,
+    mutator: Option<Arc<RowMutator>>,
+}
+
+impl IndexedCatalogProvider {
+    pub async fn try_new(catalog: Arc<dyn Catalog>) -> iceberg::Result<Self> {
+        Self::with_query(Arc::new(IndexedQuery::new(catalog))).await
+    }
+
+    /// Share an [`IndexedQuery`] (and its metadata cache).
+    pub async fn with_query(query: Arc<IndexedQuery>) -> iceberg::Result<Self> {
+        let inner = IcebergCatalogProvider::try_new(query.catalog().clone()).await?;
+        Ok(Self { inner, query, mutator: None })
+    }
+
+    /// Enable SQL `DELETE` / `UPDATE` (merge-on-read) through `mutator`.
+    pub fn with_mutator(mut self, mutator: Arc<RowMutator>) -> Self {
+        self.mutator = Some(mutator);
+        self
+    }
+}
+
+impl CatalogProvider for IndexedCatalogProvider {
+    fn schema_names(&self) -> Vec<String> {
+        self.inner.schema_names()
+    }
+
+    fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+        let inner = self.inner.schema(name)?;
+        Some(Arc::new(IndexedSchemaProvider {
+            inner,
+            namespace: NamespaceIdent::new(name.to_string()),
+            query: self.query.clone(),
+            mutator: self.mutator.clone(),
+        }))
+    }
+}
+
+/// Schema (namespace) provider wrapping base tables in [`IndexedTableProvider`].
+#[derive(Debug)]
+pub struct IndexedSchemaProvider {
+    inner: Arc<dyn SchemaProvider>,
+    namespace: NamespaceIdent,
+    query: Arc<IndexedQuery>,
+    mutator: Option<Arc<RowMutator>>,
+}
+
+#[async_trait]
+impl SchemaProvider for IndexedSchemaProvider {
+    fn table_names(&self) -> Vec<String> {
+        self.inner.table_names().into_iter().filter(|n| !n.contains(INDEX_TABLE_MARKER)).collect()
+    }
+
+    async fn table(&self, name: &str) -> DFResult<Option<Arc<dyn TableProvider>>> {
+        let Some(inner) = self.inner.table(name).await? else { return Ok(None) };
+        if name.contains('$') {
+            return Ok(Some(inner)); // metadata tables
+        }
+        let ident = TableIdent::new(self.namespace.clone(), name.to_string());
+        // Index definitions at planning time decide which filters are claimed `Exact`.
+        let exact = match self.query.catalog().load_table(&ident).await {
+            Ok(t) => ExactFilters::from_table(&t),
+            Err(_) => ExactFilters::default(),
+        };
+        Ok(Some(Arc::new(IndexedTableProvider {
+            inner,
+            ident,
+            query: self.query.clone(),
+            mutator: self.mutator.clone(),
+            exact,
+        })))
+    }
+
+    fn register_table(&self, name: String, table: Arc<dyn TableProvider>) -> DFResult<Option<Arc<dyn TableProvider>>> {
+        self.inner.register_table(name, table)
+    }
+
+    fn deregister_table(&self, name: &str) -> DFResult<Option<Arc<dyn TableProvider>>> {
+        self.inner.deregister_table(name)
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        self.inner.table_exist(name)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Table provider
+// ---------------------------------------------------------------------------------------
+
+/// Base table provider that routes key lookups on indexed columns through the index.
+#[derive(Debug)]
+pub struct IndexedTableProvider {
+    inner: Arc<dyn TableProvider>,
+    ident: TableIdent,
+    query: Arc<IndexedQuery>,
+    mutator: Option<Arc<RowMutator>>,
+    exact: ExactFilters,
+}
+
+/// Index snapshot used to answer `supports_filters_pushdown` (which is synchronous).
+/// A filter is `Exact` when it is a pure key filter (`col = lit`, `col IN (..)`, `OR` of
+/// those) on an indexed column: the lookup re-checks keys exactly, and when that index is
+/// not the one used at scan time, `scan` applies the filter itself. `Exact` filters let
+/// DataFusion push `LIMIT` into the scan.
+#[derive(Debug, Default, Clone)]
+struct ExactFilters {
+    schema: Option<iceberg::spec::SchemaRef>,
+    indexes: BTreeMap<String, IndexDefinition>,
+}
+
+impl ExactFilters {
+    fn from_table(t: &Table) -> Self {
+        Self {
+            schema: Some(t.metadata().current_schema().clone()),
+            indexes: registry::list_indexes(t.metadata()).unwrap_or_default(),
+        }
+    }
+
+    fn is_exact(&self, f: &Expr) -> bool {
+        let Some(schema) = &self.schema else { return false };
+        self.indexes.values().any(|def| {
+            schema
+                .field_by_id(def.column_field_id)
+                .filter(|field| field.name == def.column)
+                .and_then(|field| match field.field_type.as_ref() {
+                    Type::Primitive(ty) => keys_from_filter(f, &def.column, ty),
+                    _ => None,
+                })
+                .is_some()
+        })
+    }
+}
+
+impl IndexedTableProvider {
+    /// Wrap an existing provider (normally `IcebergTableProvider`) of table `ident`.
+    /// Filters are pushed down `Inexact` unless [`Self::with_table`] is called.
+    pub fn new(inner: Arc<dyn TableProvider>, ident: TableIdent, query: Arc<IndexedQuery>) -> Self {
+        Self {
+            inner,
+            ident,
+            query,
+            mutator: None,
+            exact: ExactFilters::default(),
+        }
+    }
+
+    /// Use `table`'s index definitions to claim `Exact` pushdown for key filters on indexed
+    /// columns (enables `LIMIT` pushdown into the indexed scan).
+    pub fn with_table(mut self, table: &Table) -> Self {
+        self.exact = ExactFilters::from_table(table);
+        self
+    }
+
+    /// Enable `DELETE` / `UPDATE`.
+    pub fn with_mutator(mut self, mutator: Arc<RowMutator>) -> Self {
+        self.mutator = Some(mutator);
+        self
+    }
+
+    fn mutator(&self) -> DFResult<&Arc<RowMutator>> {
+        self.mutator
+            .as_ref()
+            .ok_or_else(|| DataFusionError::NotImplemented("DELETE/UPDATE need a committer: create the session with IndexedSession::with_committer".into()))
+    }
+
+    /// Row selection + exact row filter for DML `filters` (an index is used when one applies).
+    async fn dml_selection(&self, state: &dyn Session, filters: &[Expr]) -> DFResult<(Selection, Option<RowFilter>, Vec<String>)> {
+        let table = self.query.catalog().load_table(&self.ident).await.map_err(df)?;
+        let indexes = registry::list_indexes(table.metadata()).map_err(df)?;
+        let selection = if let Some((def, keys, _)) = choose_index(&table, &indexes, filters) {
+            Selection::Keys {
+                column: def.column.clone(),
+                keys,
+            }
+        } else {
+            match convert_filters_to_predicate(filters) {
+                Some(p) => Selection::Predicate(p),
+                None => Selection::All,
+            }
+        };
+        let Some(conj) = filters.iter().cloned().reduce(Expr::and) else {
+            return Ok((selection, None, vec![]));
+        };
+        let filter_cols: Vec<String> = conj.column_refs().into_iter().map(|c| c.name.clone()).collect();
+        // Physical expr over exactly the columns the mutator reads (table order).
+        let schema = self.schema();
+        let proj: Vec<usize> = (0..schema.fields().len()).filter(|i| filter_cols.contains(schema.field(*i).name())).collect();
+        let df_schema = DFSchema::try_from(schema.project(&proj)?)?;
+        let phys = create_physical_expr(&conj, &df_schema, state.execution_props())?;
+        let filter: RowFilter = Arc::new(move |b: &RecordBatch| {
+            let v = phys
+                .evaluate(b)
+                .and_then(|v| v.into_array(b.num_rows()))
+                .map_err(|e| iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "evaluate DML filter").with_source(e))?;
+            v.as_any()
+                .downcast_ref::<BooleanArray>()
+                .cloned()
+                .ok_or_else(|| iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "DML filter is not boolean"))
+        });
+        Ok((selection, Some(filter), filter_cols))
+    }
+}
+
+/// Exact filter over full table rows (for UPDATE).
+fn full_row_filter(state: &dyn Session, schema: &ArrowSchemaRef, filters: &[Expr]) -> DFResult<Option<RowFilter>> {
+    let Some(conj) = filters.iter().cloned().reduce(Expr::and) else {
+        return Ok(None);
+    };
+    let phys = create_physical_expr(&conj, &DFSchema::try_from(schema.clone())?, state.execution_props())?;
+    Ok(Some(Arc::new(move |b: &RecordBatch| {
+        let v = phys
+            .evaluate(b)
+            .and_then(|v| v.into_array(b.num_rows()))
+            .map_err(|e| iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "evaluate DML filter").with_source(e))?;
+        v.as_any()
+            .downcast_ref::<BooleanArray>()
+            .cloned()
+            .ok_or_else(|| iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "DML filter is not boolean"))
+    })))
+}
+
+type DmlFuture = std::pin::Pin<Box<dyn std::future::Future<Output = iceberg::Result<u64>> + Send>>;
+type DmlThunk = Box<dyn FnOnce() -> DmlFuture + Send + Sync>;
+
+/// Runs a DELETE/UPDATE when executed (not when planned, so `EXPLAIN` has no side effects)
+/// and returns one row `count: UInt64`. Executable once.
+pub struct IcebergDmlExec {
+    op: &'static str,
+    table: String,
+    run: std::sync::Mutex<Option<DmlThunk>>,
+    schema: ArrowSchemaRef,
+    properties: Arc<PlanProperties>,
+}
+
+impl IcebergDmlExec {
+    fn new(op: &'static str, ident: &TableIdent, run: impl FnOnce() -> DmlFuture + Send + Sync + 'static) -> Self {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("count", DataType::UInt64, false)]));
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        Self {
+            op,
+            table: ident.to_string(),
+            run: std::sync::Mutex::new(Some(Box::new(run))),
+            schema,
+            properties,
+        }
+    }
+}
+
+impl fmt::Debug for IcebergDmlExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IcebergDmlExec({} {})", self.op, self.table)
+    }
+}
+
+impl DisplayAs for IcebergDmlExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "IcebergDmlExec: op={}, table={}", self.op, self.table)
+    }
+}
+
+impl ExecutionPlan for IcebergDmlExec {
+    fn name(&self) -> &str {
+        "IcebergDmlExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(self: Arc<Self>, _children: Vec<Arc<dyn ExecutionPlan>>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(&self, partition: usize, _context: Arc<TaskContext>) -> DFResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!("IcebergDmlExec has 1 partition, got {partition}")));
+        }
+        let run = self
+            .run
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| DataFusionError::Execution(format!("{} on {} was already executed", self.op, self.table)))?;
+        let schema = self.schema.clone();
+        let fut = async move {
+            let n = run().await.map_err(df)?;
+            Ok(RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(vec![n]))])?)
+        };
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), futures::stream::once(fut))))
+    }
+}
+
+#[async_trait]
+impl TableProvider for IndexedTableProvider {
+    fn schema(&self) -> ArrowSchemaRef {
+        self.inner.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let table = self.query.catalog().load_table(&self.ident).await.map_err(df)?;
+        let indexes = registry::list_indexes(table.metadata()).map_err(df)?;
+        let schema = self.schema();
+        let chosen = choose_index(&table, &indexes, filters);
+        let served = chosen.as_ref().map(|(_, _, i)| *i);
+        // Filters claimed `Exact` that the chosen lookup does not serve: apply them here.
+        let residual: Vec<Expr> = filters
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| Some(*i) != served && self.exact.is_exact(f))
+            .map(|(_, f)| unnormalize_col(f.clone()))
+            .collect();
+        let out_idx: Vec<usize> = projection.cloned().unwrap_or_else(|| (0..schema.fields().len()).collect());
+        let mut read_idx = out_idx.clone();
+        for e in &residual {
+            for c in e.column_refs() {
+                if let Ok(i) = schema.index_of(&c.name)
+                    && !read_idx.contains(&i)
+                {
+                    read_idx.push(i);
+                }
+            }
+        }
+        // DataFusion passes `limit` only when every filter is `Exact`, so the leaf may
+        // apply it directly unless a residual filter still has to run on top.
+        let leaf_limit = if residual.is_empty() { limit } else { None };
+        let leaf: Arc<dyn ExecutionPlan> = match chosen {
+            Some((def, keys, _)) => {
+                Arc::new(IndexedIcebergScanExec::new(self.query.clone(), table, def, keys, Arc::new(schema.project(&read_idx)?)).with_limit(leaf_limit))
+            }
+            // Reuse the already loaded table (no second catalog round-trip, same snapshot).
+            None => {
+                IcebergStaticTableProvider::try_new_from_table(table)
+                    .await
+                    .map_err(df)?
+                    .scan(state, Some(&read_idx), filters, leaf_limit)
+                    .await?
+            }
+        };
+        let Some(conj) = residual.into_iter().reduce(Expr::and) else {
+            return Ok(leaf);
+        };
+        let leaf_schema = leaf.schema();
+        let pred = create_physical_expr(&conj, &DFSchema::try_from(leaf_schema.clone())?, state.execution_props())?;
+        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(pred, leaf)?);
+        if let Some(l) = limit {
+            plan = plan.with_fetch(Some(l)).unwrap_or_else(|| Arc::new(GlobalLimitExec::new(plan, 0, Some(l))));
+        }
+        let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = out_idx
+            .iter()
+            .map(|i| {
+                let name = schema.field(*i).name().clone();
+                let idx = leaf_schema.index_of(&name)?;
+                Ok((Arc::new(PhysColumn::new(&name, idx)) as Arc<dyn PhysicalExpr>, name))
+            })
+            .collect::<DFResult<_>>()?;
+        Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
+    }
+
+    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        Ok(filters
+            .iter()
+            .map(|f| {
+                if self.exact.is_exact(f) {
+                    TableProviderFilterPushDown::Exact
+                } else {
+                    TableProviderFilterPushDown::Inexact
+                }
+            })
+            .collect())
+    }
+
+    async fn insert_into(&self, state: &dyn Session, input: Arc<dyn ExecutionPlan>, insert_op: InsertOp) -> DFResult<Arc<dyn ExecutionPlan>> {
+        // New files are served by the lookup's catch-up path until the next refresh.
+        self.inner.insert_into(state, input, insert_op).await
+    }
+
+    async fn delete_from(&self, state: &dyn Session, filters: Vec<Expr>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let mutator = self.mutator()?.clone();
+        let (selection, filter, cols) = self.dml_selection(state, &filters).await?;
+        let ident = self.ident.clone();
+        Ok(Arc::new(IcebergDmlExec::new("DELETE", &self.ident, move || {
+            Box::pin(async move { Ok(mutator.delete_with_filter_columns(&ident, selection, filter, &cols).await?.rows) })
+        })))
+    }
+
+    async fn update(&self, state: &dyn Session, assignments: Vec<(String, Expr)>, filters: Vec<Expr>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let mutator = self.mutator()?;
+        let schema = self.schema();
+        let df_schema = DFSchema::try_from(schema.clone())?;
+        let mut exprs = Vec::with_capacity(assignments.len());
+        for (name, e) in &assignments {
+            let idx = schema
+                .index_of(name)
+                .map_err(|_| DataFusionError::Plan(format!("UPDATE: column {name} does not exist")))?;
+            exprs.push((idx, create_physical_expr(e, &df_schema, state.execution_props())?));
+        }
+        let transform: UpdateFn = Arc::new(move |b: &RecordBatch| {
+            let err = |e: DataFusionError| iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "evaluate UPDATE").with_source(e);
+            let mut cols = b.columns().to_vec();
+            for (idx, e) in &exprs {
+                let v = e.evaluate(b).and_then(|v| v.into_array(b.num_rows())).map_err(err)?;
+                let target = b.schema().field(*idx).data_type().clone();
+                cols[*idx] = if v.data_type() == &target {
+                    v
+                } else {
+                    arrow_cast::cast(&v, &target).map_err(|e| iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "cast UPDATE value").with_source(e))?
+                };
+            }
+            RecordBatch::try_new(b.schema(), cols).map_err(|e| iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "UPDATE result").with_source(e))
+        });
+        // The UPDATE filter sees full rows; build it over the full schema.
+        let (selection, _, _) = self.dml_selection(state, &filters).await?;
+        let filter = full_row_filter(state, &schema, &filters)?;
+        let mutator = mutator.clone();
+        let ident = self.ident.clone();
+        Ok(Arc::new(IcebergDmlExec::new("UPDATE", &self.ident, move || {
+            Box::pin(async move { Ok(mutator.update(&ident, selection, filter, transform).await?.rows) })
+        })))
+    }
+}
+
+/// Pick the usable index whose filter yields the fewest keys; returns the index of that filter too.
+fn choose_index(table: &Table, indexes: &BTreeMap<String, IndexDefinition>, filters: &[Expr]) -> Option<(IndexDefinition, Vec<Datum>, usize)> {
+    let schema = table.metadata().current_schema();
+    let mut best: Option<(IndexDefinition, Vec<Datum>, usize)> = None;
+    for def in indexes.values() {
+        let Some(field) = schema.field_by_id(def.column_field_id) else { continue };
+        if field.name != def.column {
+            continue;
+        }
+        let Type::Primitive(ty) = field.field_type.as_ref() else { continue };
+        for (i, f) in filters.iter().enumerate() {
+            if let Some(keys) = keys_from_filter(f, &def.column, ty)
+                && best.as_ref().is_none_or(|(_, k, _)| keys.len() < k.len())
+            {
+                best = Some((def.clone(), keys, i));
+            }
+        }
+    }
+    best
+}
+
+/// Keys `K` such that `filter` implies `column IN K`. `None` if the filter has another shape.
+pub fn keys_from_filter(filter: &Expr, column: &str, ty: &PrimitiveType) -> Option<Vec<Datum>> {
+    let mut keys = Vec::new();
+    collect_keys(filter, column, ty, &mut keys)?;
+    let mut uniq: Vec<Datum> = Vec::with_capacity(keys.len());
+    for k in keys {
+        if !uniq.contains(&k) {
+            uniq.push(k);
+        }
+    }
+    Some(uniq)
+}
+
+fn collect_keys(e: &Expr, column: &str, ty: &PrimitiveType, out: &mut Vec<Datum>) -> Option<()> {
+    match e {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => {
+            collect_keys(left, column, ty, out)?;
+            collect_keys(right, column, ty, out)
+        }
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => {
+            let lit = if is_column(left, column, ty) {
+                right
+            } else if is_column(right, column, ty) {
+                left
+            } else {
+                return None;
+            };
+            push_literal(lit, ty, out)
+        }
+        Expr::InList(InList { expr, list, negated: false }) if is_column(expr, column, ty) => {
+            for l in list {
+                push_literal(l, ty, out)?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// The bare column, or a lossless widening cast of it (`int` → `bigint`).
+fn is_column(e: &Expr, column: &str, ty: &PrimitiveType) -> bool {
+    match e {
+        Expr::Column(c) => c.name == column,
+        Expr::Cast(c) => {
+            matches!(ty, PrimitiveType::Int) && c.field.data_type() == &DataType::Int64 && matches!(c.expr.as_ref(), Expr::Column(col) if col.name == column)
+        }
+        _ => false,
+    }
+}
+
+/// Push the literal as a key; NULL literals match nothing and are skipped.
+fn push_literal(e: &Expr, ty: &PrimitiveType, out: &mut Vec<Datum>) -> Option<()> {
+    let Expr::Literal(v, _) = e else { return None };
+    if v.is_null() {
+        return Some(());
+    }
+    out.push(scalar_to_datum(v, ty)?);
+    Some(())
+}
+
+/// Convert a literal to a key of the indexed column type; `None` when not exactly representable.
+pub fn scalar_to_datum(v: &ScalarValue, ty: &PrimitiveType) -> Option<Datum> {
+    use ScalarValue as S;
+    let int = match v {
+        S::Int8(Some(x)) => Some(*x as i64),
+        S::Int16(Some(x)) => Some(*x as i64),
+        S::Int32(Some(x)) => Some(*x as i64),
+        S::Int64(Some(x)) => Some(*x),
+        S::UInt8(Some(x)) => Some(*x as i64),
+        S::UInt16(Some(x)) => Some(*x as i64),
+        S::UInt32(Some(x)) => Some(*x as i64),
+        S::UInt64(Some(x)) => i64::try_from(*x).ok(),
+        _ => None,
+    };
+    match (ty, v) {
+        (PrimitiveType::Int, _) => int.and_then(|x| i32::try_from(x).ok()).map(Datum::int),
+        (PrimitiveType::Long, _) => int.map(Datum::long),
+        (PrimitiveType::String, S::Utf8(Some(s)) | S::LargeUtf8(Some(s)) | S::Utf8View(Some(s))) => Some(Datum::string(s)),
+        (PrimitiveType::Uuid, S::Utf8(Some(s)) | S::LargeUtf8(Some(s)) | S::Utf8View(Some(s))) => uuid::Uuid::parse_str(s).ok().map(Datum::uuid),
+        (PrimitiveType::Uuid, S::FixedSizeBinary(16, Some(b))) => uuid::Uuid::from_slice(b).ok().map(Datum::uuid),
+        (PrimitiveType::Date, S::Date32(Some(d))) => Some(Datum::date(*d)),
+        (PrimitiveType::Binary, S::Binary(Some(b)) | S::LargeBinary(Some(b)) | S::BinaryView(Some(b))) => Some(Datum::binary(b.iter().copied())),
+        (PrimitiveType::Timestamp, S::TimestampMicrosecond(Some(x), None)) => Some(Datum::timestamp_micros(*x)),
+        (PrimitiveType::Timestamptz, S::TimestampMicrosecond(Some(x), Some(_))) => Some(Datum::timestamptz_micros(*x)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Execution plan
+// ---------------------------------------------------------------------------------------
+
+/// Leaf plan executing an index lookup (`WHERE column IN keys`) on a base table.
+pub struct IndexedIcebergScanExec {
+    query: Arc<IndexedQuery>,
+    table: Table,
+    def: IndexDefinition,
+    keys: Vec<Datum>,
+    schema: ArrowSchemaRef,
+    limit: Option<usize>,
+    properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+    counters: Arc<LookupCounters>,
+}
+
+impl IndexedIcebergScanExec {
+    pub fn new(query: Arc<IndexedQuery>, table: Table, def: IndexDefinition, keys: Vec<Datum>, schema: ArrowSchemaRef) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let counters = Arc::new(LookupCounters::new(&metrics));
+        Self {
+            query,
+            table,
+            def,
+            keys,
+            schema,
+            limit: None,
+            properties,
+            metrics,
+            counters,
+        }
+    }
+
+    /// Return at most `limit` rows (the lookup stops reading once it has them).
+    pub fn with_limit(mut self, limit: Option<usize>) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    pub fn index(&self) -> &IndexDefinition {
+        &self.def
+    }
+
+    pub fn keys(&self) -> &[Datum] {
+        &self.keys
+    }
+}
+
+/// Lookup counters, registered once per plan node.
+struct LookupCounters {
+    index_hits: Count,
+    stale_pointers: Count,
+    deleted_rows: Count,
+    point_read_files: Count,
+    fallback_files: Count,
+    catchup_files: Count,
+}
+
+impl LookupCounters {
+    fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
+        let c = |name: &'static str| MetricBuilder::new(metrics).global_counter(name);
+        Self {
+            index_hits: c("index_hits"),
+            stale_pointers: c("stale_pointers"),
+            deleted_rows: c("deleted_rows"),
+            point_read_files: c("point_read_files"),
+            fallback_files: c("fallback_files"),
+            catchup_files: c("catchup_files"),
+        }
+    }
+
+    fn record(&self, s: &LookupStats) {
+        self.index_hits.add(s.index_hits);
+        self.stale_pointers.add(s.stale_pointers);
+        self.deleted_rows.add(s.deleted_rows);
+        self.point_read_files.add(s.point_read_files);
+        self.fallback_files.add(s.fallback_files);
+        self.catchup_files.add(s.catchup_files);
+    }
+}
+
+impl fmt::Debug for IndexedIcebergScanExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexedIcebergScanExec")
+            .field("table", self.table.identifier())
+            .field("index", &self.def.name)
+            .field("keys", &self.keys.len())
+            .finish()
+    }
+}
+
+impl DisplayAs for IndexedIcebergScanExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        let cols: Vec<&str> = self.schema.fields().iter().map(|f| f.name().as_str()).collect();
+        write!(
+            f,
+            "IndexedIcebergScanExec: table={} index={} column={} keys={} projection=[{}]",
+            self.table.identifier(),
+            self.def.name,
+            self.def.column,
+            self.keys.len(),
+            cols.join(",")
+        )?;
+        if let Some(l) = self.limit {
+            write!(f, " limit={l}")?;
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionPlan for IndexedIcebergScanExec {
+    fn name(&self) -> &str {
+        "IndexedIcebergScanExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(self: Arc<Self>, _children: Vec<Arc<dyn ExecutionPlan>>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.limit
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let limit = match (self.limit, limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Some(Arc::new(
+            IndexedIcebergScanExec::new(self.query.clone(), self.table.clone(), self.def.clone(), self.keys.clone(), self.schema.clone()).with_limit(limit),
+        ))
+    }
+
+    fn execute(&self, partition: usize, _context: Arc<TaskContext>) -> DFResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!("IndexedIcebergScanExec has 1 partition, got {partition}")));
+        }
+        let query = self.query.clone();
+        let table = self.table.clone();
+        let def = self.def.clone();
+        let keys = self.keys.clone();
+        let schema = self.schema.clone();
+        let counters = self.counters.clone();
+        let limit = self.limit;
+        let fut = async move {
+            let cols: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+            let r = query
+                .get_by_keys_on_with_limit(&table, Some(&def), &def.column, &keys, Some(&cols), limit)
+                .await
+                .map_err(df)?;
+            counters.record(&r.stats);
+            let batches = r.batches.iter().map(|b| conform(b, &schema).map_err(df)).collect::<DFResult<Vec<_>>>()?;
+            Ok::<_, DataFusionError>(futures::stream::iter(batches.into_iter().map(Ok)))
+        };
+        let stream = futures::stream::once(fut).try_flatten();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream)))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Session with index DDL
+// ---------------------------------------------------------------------------------------
+
+/// A DataFusion session over one Iceberg catalog with index DDL support:
+///
+/// ```sql
+/// CREATE INDEX [IF NOT EXISTS] idx ON ns.t (col) [WITH (buckets = 16)];
+/// DROP INDEX [IF EXISTS] idx ON ns.t;
+/// REFRESH INDEX idx ON ns.t;
+/// SELECT * FROM iceberg_indexes('ns.t');
+/// ```
+pub struct IndexedSession {
+    ctx: SessionContext,
+    catalog_name: String,
+    manager: IndexManager,
+}
+
+impl IndexedSession {
+    /// Register `catalog` under `catalog_name` in `ctx`, plus the `iceberg_indexes` UDTF.
+    pub async fn new(ctx: SessionContext, catalog_name: &str, catalog: Arc<dyn Catalog>) -> iceberg::Result<Self> {
+        Self::build(ctx, catalog_name, catalog, None).await
+    }
+
+    /// Like [`Self::new`], with SQL `DELETE` / `UPDATE` committed through `committer`
+    /// (`RestCommitter` for REST catalogs; `CatalogSwapCommitter` only for single-writer
+    /// setups such as tests).
+    pub async fn with_committer(
+        ctx: SessionContext,
+        catalog_name: &str,
+        catalog: Arc<dyn Catalog>,
+        committer: Arc<dyn TableCommitter>,
+    ) -> iceberg::Result<Self> {
+        let mutator = Arc::new(RowMutator::new(catalog.clone(), committer));
+        Self::build(ctx, catalog_name, catalog, Some(mutator)).await
+    }
+
+    async fn build(ctx: SessionContext, catalog_name: &str, catalog: Arc<dyn Catalog>, mutator: Option<Arc<RowMutator>>) -> iceberg::Result<Self> {
+        let query = Arc::new(IndexedQuery::new(catalog.clone()));
+        let mut provider = IndexedCatalogProvider::with_query(query).await?;
+        if let Some(m) = mutator {
+            provider = provider.with_mutator(m);
+        }
+        ctx.register_catalog(catalog_name, Arc::new(provider));
+        let session = Self {
+            ctx,
+            catalog_name: catalog_name.to_string(),
+            manager: IndexManager::new(catalog.clone()),
+        };
+        session.ctx.register_udtf(
+            "iceberg_indexes",
+            Arc::new(IndexesFunction {
+                catalog,
+                default_ns: session.default_schema(),
+            }),
+        );
+        Ok(session)
+    }
+
+    pub fn context(&self) -> &SessionContext {
+        &self.ctx
+    }
+
+    pub fn manager(&self) -> &IndexManager {
+        &self.manager
+    }
+
+    /// Run a statement; index DDL is handled here, everything else by DataFusion.
+    pub async fn sql(&self, sql: &str) -> DFResult<DataFrame> {
+        if let Some(r) = self.try_refresh(sql).await? {
+            return Ok(r);
+        }
+        let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok();
+        if let Some([stmt]) = stmts.as_deref() {
+            match stmt {
+                Statement::CreateIndex(ci) => return self.create_index(ci).await,
+                Statement::Drop {
+                    object_type: ObjectType::Index,
+                    if_exists,
+                    names,
+                    table,
+                    ..
+                } => {
+                    return self.drop_index(*if_exists, names, table.as_ref()).await;
+                }
+                _ => {}
+            }
+        }
+        self.ctx.sql(sql).await
+    }
+
+    async fn create_index(&self, ci: &sqlast::CreateIndex) -> DFResult<DataFrame> {
+        let name = ci
+            .name
+            .as_ref()
+            .and_then(last_ident)
+            .ok_or_else(|| plan_err("CREATE INDEX requires an index name"))?;
+        let base = self.resolve(&ci.table_name)?;
+        if ci.unique || ci.predicate.is_some() || !ci.include.is_empty() {
+            return Err(plan_err("UNIQUE / partial / INCLUDE indexes are not supported"));
+        }
+        let [col] = ci.columns.as_slice() else {
+            return Err(plan_err("exactly one index column is supported"));
+        };
+        let column = match &col.column.expr {
+            sqlast::Expr::Identifier(i) => i.value.clone(),
+            other => return Err(plan_err(format!("index column must be a column name, got {other}"))),
+        };
+        let mut opts = CreateIndexOptions::default();
+        for w in &ci.with {
+            match w {
+                sqlast::Expr::BinaryOp {
+                    left,
+                    op: sqlast::BinaryOperator::Eq,
+                    right,
+                } if matches!(left.as_ref(), sqlast::Expr::Identifier(i) if i.value.eq_ignore_ascii_case("buckets")) => {
+                    opts.buckets = match right.as_ref() {
+                        sqlast::Expr::Value(v) => match &v.value {
+                            sqlast::Value::Number(n, _) => n.parse().map_err(|_| plan_err(format!("invalid buckets {n}")))?,
+                            other => return Err(plan_err(format!("invalid buckets {other}"))),
+                        },
+                        other => return Err(plan_err(format!("invalid buckets {other}"))),
+                    }
+                }
+                other => return Err(plan_err(format!("unsupported index option {other}"))),
+            }
+        }
+        if ci.if_not_exists {
+            let table = self.manager.catalog().load_table(&base).await.map_err(df)?;
+            if let Some(def) = registry::get_index(table.metadata(), &name).map_err(df)? {
+                return self.defs_frame(vec![def]);
+            }
+        }
+        let def = self.manager.create_index(&base, &name, &column, opts).await.map_err(df)?;
+        self.defs_frame(vec![def])
+    }
+
+    async fn drop_index(&self, if_exists: bool, names: &[ObjectName], table: Option<&ObjectName>) -> DFResult<DataFrame> {
+        let [name] = names else { return Err(plan_err("DROP INDEX takes one index")) };
+        // `DROP INDEX idx ON ns.t` or `DROP INDEX ns.t.idx`.
+        let (base, idx) = match table {
+            Some(t) => (self.resolve(t)?, last_ident(name).ok_or_else(|| plan_err("index name"))?),
+            None => {
+                let parts = idents(name)?;
+                let (idx, table) = parts.split_last().ok_or_else(|| plan_err("index name"))?;
+                if table.is_empty() {
+                    return Err(plan_err("use DROP INDEX <name> ON <table>"));
+                }
+                (self.resolve_parts(table)?, idx.clone())
+            }
+        };
+        let tbl = self.manager.catalog().load_table(&base).await.map_err(df)?;
+        if registry::get_index(tbl.metadata(), &idx).map_err(df)?.is_none() {
+            if if_exists {
+                return self.ctx.read_empty();
+            }
+            return Err(plan_err(format!("index {idx} not found on {base}")));
+        }
+        self.manager.drop_index(&base, &idx).await.map_err(df)?;
+        self.ctx.read_empty()
+    }
+
+    /// `REFRESH INDEX idx ON ns.t` (not in sqlparser; tokenised here).
+    async fn try_refresh(&self, sql: &str) -> DFResult<Option<DataFrame>> {
+        let toks: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
+        if toks.len() < 2 || !toks[0].eq_ignore_ascii_case("refresh") || !toks[1].eq_ignore_ascii_case("index") {
+            return Ok(None);
+        }
+        let (idx, table) = match toks.as_slice() {
+            [_, _, idx, on, table] if on.eq_ignore_ascii_case("on") => (*idx, *table),
+            _ => return Err(plan_err("expected REFRESH INDEX <name> ON <table>")),
+        };
+        let parts: Vec<String> = table.split('.').map(|s| s.trim_matches('"').to_string()).collect();
+        let base = self.resolve_parts(&parts)?;
+        let outcome = self.manager.refresh_index(&base, idx).await.map_err(df)?;
+        let (kind, files, entries) = match outcome {
+            RefreshOutcome::UpToDate => ("up_to_date", 0, 0),
+            RefreshOutcome::Incremental { files, entries } => ("incremental", files as i64, entries as i64),
+            RefreshOutcome::Rebuilt { entries } => ("rebuilt", 0, entries as i64),
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("outcome", DataType::Utf8, false),
+            Field::new("files", DataType::Int64, false),
+            Field::new("entries", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![kind])),
+                Arc::new(Int64Array::from(vec![files])),
+                Arc::new(Int64Array::from(vec![entries])),
+            ],
+        )?;
+        Ok(Some(self.ctx.read_batch(batch)?))
+    }
+
+    fn defs_frame(&self, defs: Vec<IndexDefinition>) -> DFResult<DataFrame> {
+        self.ctx.read_batch(defs_batch(&defs)?)
+    }
+
+    fn default_schema(&self) -> String {
+        self.ctx.state().config().options().catalog.default_schema.clone()
+    }
+
+    fn resolve(&self, name: &ObjectName) -> DFResult<TableIdent> {
+        self.resolve_parts(&idents(name)?)
+    }
+
+    fn resolve_parts(&self, parts: &[String]) -> DFResult<TableIdent> {
+        let parts = match parts {
+            [c, rest @ ..] if rest.len() == 2 && c == &self.catalog_name => rest,
+            p => p,
+        };
+        match parts {
+            [t] => Ok(TableIdent::new(NamespaceIdent::new(self.default_schema()), t.clone())),
+            [ns, t] => Ok(TableIdent::new(NamespaceIdent::new(ns.clone()), t.clone())),
+            _ => Err(plan_err(format!("cannot resolve table {}", parts.join(".")))),
+        }
+    }
+}
+
+fn plan_err(msg: impl Into<String>) -> DataFusionError {
+    DataFusionError::Plan(msg.into())
+}
+
+fn idents(name: &ObjectName) -> DFResult<Vec<String>> {
+    name.0
+        .iter()
+        .map(|p| match p {
+            ObjectNamePart::Identifier(i) => Ok(i.value.clone()),
+            other => Err(plan_err(format!("unsupported name part {other}"))),
+        })
+        .collect()
+}
+
+fn last_ident(name: &ObjectName) -> Option<String> {
+    idents(name).ok()?.pop()
+}
+
+fn defs_schema() -> ArrowSchemaRef {
+    Arc::new(ArrowSchema::new(vec![
+        Field::new("name", DataType::Utf8, false),
+        Field::new("column", DataType::Utf8, false),
+        Field::new("index_table", DataType::Utf8, false),
+        Field::new("buckets", DataType::UInt32, false),
+        Field::new("generation", DataType::UInt32, false),
+        Field::new("synced_snapshot_id", DataType::Int64, true),
+        Field::new("synced_sequence_number", DataType::Int64, false),
+        Field::new("valid", DataType::Boolean, false),
+    ]))
+}
+
+fn defs_batch(defs: &[IndexDefinition]) -> DFResult<RecordBatch> {
+    let s = |f: fn(&IndexDefinition) -> String| Arc::new(StringArray::from(defs.iter().map(f).collect::<Vec<_>>())) as ArrayRef;
+    Ok(RecordBatch::try_new(
+        defs_schema(),
+        vec![
+            s(|d| d.name.clone()),
+            s(|d| d.column.clone()),
+            s(|d| format!("{}.{}", d.index_namespace.join("."), d.index_table)),
+            Arc::new(UInt32Array::from(defs.iter().map(|d| d.buckets).collect::<Vec<_>>())),
+            Arc::new(UInt32Array::from(defs.iter().map(|d| d.generation).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(defs.iter().map(|d| d.synced_snapshot_id).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(defs.iter().map(|d| d.synced_sequence_number).collect::<Vec<_>>())),
+            Arc::new(BooleanArray::from(vec![true; defs.len()])),
+        ],
+    )?)
+}
+
+// ---------------------------------------------------------------------------------------
+// iceberg_indexes('ns.t')
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct IndexesFunction {
+    catalog: Arc<dyn Catalog>,
+    default_ns: String,
+}
+
+impl TableFunctionImpl for IndexesFunction {
+    fn call_with_args(&self, args: TableFunctionArgs) -> DFResult<Arc<dyn TableProvider>> {
+        let [Expr::Literal(ScalarValue::Utf8(Some(name)) | ScalarValue::LargeUtf8(Some(name)) | ScalarValue::Utf8View(Some(name)), _)] = args.exprs() else {
+            return Err(plan_err("iceberg_indexes expects one string argument: 'namespace.table'"));
+        };
+        let ident = match name.rsplit_once('.') {
+            Some((ns, t)) => TableIdent::new(NamespaceIdent::new(ns.to_string()), t.to_string()),
+            None => TableIdent::new(NamespaceIdent::new(self.default_ns.clone()), name.clone()),
+        };
+        Ok(Arc::new(IndexesTable {
+            catalog: self.catalog.clone(),
+            ident,
+        }))
+    }
+}
+
+/// Lazily loads the definitions at scan time (the UDTF call itself is synchronous).
+#[derive(Debug)]
+struct IndexesTable {
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+}
+
+#[async_trait]
+impl TableProvider for IndexesTable {
+    fn schema(&self) -> ArrowSchemaRef {
+        defs_schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Temporary
+    }
+
+    async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let table = self.catalog.load_table(&self.ident).await.map_err(df)?;
+        let current = table.current_schema_ref();
+        let defs: Vec<IndexDefinition> = registry::list_indexes(table.metadata()).map_err(df)?.into_values().collect();
+        let mut batch = defs_batch(&defs)?;
+        // `valid` = indexed column still exists under the same field id.
+        let valid: BooleanArray = defs
+            .iter()
+            .map(|d| Some(current.field_by_id(d.column_field_id).is_some_and(|f| f.name == d.column)))
+            .collect();
+        let mut cols = batch.columns().to_vec();
+        *cols.last_mut().unwrap() = Arc::new(valid);
+        batch = RecordBatch::try_new(defs_schema(), cols)?;
+        MemTable::try_new(defs_schema(), vec![vec![batch]])?
+            .scan(state, projection, filters, limit)
+            .await
+    }
+}
