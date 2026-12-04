@@ -1,0 +1,38 @@
+//! # iceberg-index-ext
+//!
+//! Zero-fork secondary indexes for `apache/iceberg-rust`, stored as separate Iceberg tables.
+//! See `docs/DESIGN.md` for the design and phase plan.
+//!
+//! ```ignore
+//! let mgr = IndexManager::new(catalog.clone());
+//! mgr.create_index(&ident, "idx_email", "email", Default::default()).await?;
+//! let rows = IndexedQuery::new(catalog).get_by_keys(&ident, "email", &[Datum::string("a@x")], None).await?;
+//! ```
+
+mod arrow_util;
+pub mod commit;
+pub mod delete_writer;
+pub mod deletes;
+mod error;
+pub mod maintenance;
+pub mod manager;
+pub mod mutate;
+pub mod point_reader;
+pub mod query;
+pub mod registry;
+#[cfg(feature = "rest-multi-commit")]
+pub mod rest_commit;
+pub mod schema;
+pub mod snapshot;
+#[cfg(feature = "datafusion-sql")]
+pub mod sql;
+
+pub use commit::{CatalogSwapCommitter, TableChange, TableCommitter};
+pub use maintenance::{
+    DataCompaction, DataCompactionOptions, ExpireOptions, ExpireOutcome, FileLister, IndexCompaction, ListedFile, LocalFileLister, Maintenance, OrphanOptions,
+    OrphanOutcome,
+};
+pub use manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
+pub use mutate::{MutationOutcome, RowMutator, Selection};
+pub use query::{IndexedQuery, LookupResult, LookupStats};
+pub use registry::IndexDefinition;

@@ -1,0 +1,286 @@
+//! Phase 2: DataFusion SQL layer.
+#![cfg(feature = "datafusion-sql")]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
+use datafusion::prelude::SessionContext;
+use iceberg::arrow::schema_to_arrow_schema;
+use iceberg::io::LocalFsStorageFactory;
+use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+use iceberg::spec::{DataFileFormat, NestedField, PrimitiveType, Schema, Type};
+use iceberg::transaction::{ApplyTransactionAction, Transaction};
+use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+use iceberg::writer::file_writer::ParquetWriterBuilder;
+use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator, DefaultLocationGenerator};
+use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
+use iceberg_index_ext::sql::IndexedSession;
+use parquet::file::properties::WriterProperties;
+
+struct Env {
+    _dir: tempfile::TempDir,
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+}
+
+async fn setup() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
+        .load(
+            "mem",
+            HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), dir.path().to_str().unwrap().to_string())]),
+        )
+        .await
+        .unwrap();
+    let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+    let ns = NamespaceIdent::new("ns".into());
+    catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+    let schema = Schema::builder()
+        .with_fields(vec![
+            Arc::new(NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))),
+            Arc::new(NestedField::optional(2, "email", Type::Primitive(PrimitiveType::String))),
+            Arc::new(NestedField::optional(3, "amount", Type::Primitive(PrimitiveType::Long))),
+        ])
+        .build()
+        .unwrap();
+    let creation = TableCreation::builder().name("orders".into()).schema(schema).build();
+    catalog.create_table(&ns, creation).await.unwrap();
+    Env {
+        _dir: dir,
+        catalog,
+        ident: TableIdent::new(ns, "orders".into()),
+    }
+}
+
+async fn append(env: &Env, ids: std::ops::Range<i64>, chunk: usize) {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let props = WriterProperties::builder().set_max_row_group_row_count(Some(64)).build();
+    let ids: Vec<i64> = ids.collect();
+    let mut files = vec![];
+    for part in ids.chunks(chunk) {
+        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+            ParquetWriterBuilder::new(props.clone(), schema.clone()),
+            table.file_io().clone(),
+            DefaultLocationGenerator::new(table.metadata()).unwrap(),
+            DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
+        );
+        let mut w = DataFileWriterBuilder::new(rolling).build(None).await.unwrap();
+        let batch = RecordBatch::try_new(
+            arrow.clone(),
+            vec![
+                Arc::new(Int64Array::from(part.to_vec())) as ArrayRef,
+                Arc::new(StringArray::from(
+                    part.iter().map(|i| format!("user{}@example.com", i % 1000)).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(part.iter().map(|i| i * 10).collect::<Vec<_>>())),
+            ],
+        )
+        .unwrap();
+        w.write(batch).await.unwrap();
+        files.extend(w.close().await.unwrap());
+    }
+    let tx = Transaction::new(&table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+}
+
+async fn session(env: &Env) -> IndexedSession {
+    IndexedSession::new(SessionContext::new(), "ice", env.catalog.clone()).await.unwrap()
+}
+
+async fn collect(s: &IndexedSession, sql: &str) -> Vec<RecordBatch> {
+    s.sql(sql).await.unwrap().collect().await.unwrap()
+}
+
+fn ids(batches: &[RecordBatch]) -> Vec<i64> {
+    let mut v: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let c = b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().clone();
+            (0..c.len()).map(move |i| c.value(i))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+async fn explain(s: &IndexedSession, sql: &str) -> String {
+    let b = collect(s, &format!("EXPLAIN {sql}")).await;
+    arrow_cast::pretty::pretty_format_batches(&b).unwrap().to_string()
+}
+
+#[tokio::test]
+async fn create_index_sql_and_indexed_select() {
+    let env = setup().await;
+    append(&env, 0..3000, 1000).await;
+    let s = session(&env).await;
+
+    collect(&s, "CREATE INDEX idx_email ON ice.ns.orders (email) WITH (buckets = 4)").await;
+    // IF NOT EXISTS is idempotent
+    collect(&s, "CREATE INDEX IF NOT EXISTS idx_email ON ns.orders (email)").await;
+
+    let q = "SELECT id, amount FROM ice.ns.orders WHERE email IN ('user7@example.com', 'user42@example.com')";
+    let plan = explain(&s, q).await;
+    assert!(plan.contains("IndexedIcebergScanExec"), "{plan}");
+    let got = ids(&collect(&s, q).await);
+    assert_eq!(got, vec![7, 42, 1007, 1042, 2007, 2042]);
+
+    // Equality, OR, combined with another predicate (re-applied by DataFusion).
+    let q = "SELECT id FROM ice.ns.orders WHERE (email = 'user7@example.com' OR email = 'user8@example.com') AND amount > 10000";
+    assert!(explain(&s, q).await.contains("IndexedIcebergScanExec"));
+    assert_eq!(ids(&collect(&s, q).await), vec![1007, 1008, 2007, 2008]);
+
+    // Non-indexed predicate uses the normal scan; results match.
+    let q = "SELECT id FROM ice.ns.orders WHERE amount = 70";
+    let plan = explain(&s, q).await;
+    assert!(!plan.contains("IndexedIcebergScanExec"), "{plan}");
+    assert_eq!(ids(&collect(&s, q).await), vec![7]);
+
+    // Aggregation on top of the indexed scan.
+    let b = collect(&s, "SELECT count(*) AS c FROM ice.ns.orders WHERE email = 'user1@example.com'").await;
+    let c = b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+    assert_eq!(c, 3);
+
+    // Index tables are hidden from SHOW TABLES-style listings.
+    let names = s.context().catalog("ice").unwrap().schema("ns").unwrap().table_names();
+    assert!(names.iter().all(|n| !n.contains("__idx_")), "{names:?}");
+}
+
+#[tokio::test]
+async fn catch_up_refresh_and_drop_sql() {
+    let env = setup().await;
+    append(&env, 0..1000, 500).await;
+    let s = session(&env).await;
+    collect(&s, "CREATE INDEX idx_email ON ns.orders (email)").await;
+
+    // Not-yet-indexed append is served by catch-up.
+    append(&env, 1000..1500, 500).await;
+    let q = "SELECT * FROM ice.ns.orders WHERE email = 'user3@example.com'";
+    assert_eq!(ids(&collect(&s, q).await), vec![3, 1003]);
+
+    let b = collect(&s, "REFRESH INDEX idx_email ON ns.orders").await;
+    let outcome = b[0].column(0).as_any().downcast_ref::<StringArray>().unwrap().value(0).to_string();
+    assert_eq!(outcome, "incremental");
+    assert_eq!(ids(&collect(&s, q).await), vec![3, 1003]);
+
+    // UDTF lists the index.
+    let b = collect(&s, "SELECT name, \"column\", valid FROM iceberg_indexes('ns.orders')").await;
+    assert_eq!(b.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    let name = b[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(name.value(0), "idx_email");
+
+    collect(&s, "DROP INDEX idx_email ON ns.orders").await;
+    collect(&s, "DROP INDEX IF EXISTS idx_email ON ns.orders").await;
+    assert!(s.sql("DROP INDEX idx_email ON ns.orders").await.is_err());
+    let plan = explain(&s, q).await;
+    assert!(!plan.contains("IndexedIcebergScanExec"), "{plan}");
+    assert_eq!(ids(&collect(&s, q).await), vec![3, 1003]);
+}
+
+#[tokio::test]
+async fn sql_errors() {
+    let env = setup().await;
+    let s = session(&env).await;
+    assert!(s.sql("CREATE INDEX i ON ns.orders (email, id)").await.is_err());
+    assert!(s.sql("CREATE UNIQUE INDEX i ON ns.orders (email)").await.is_err());
+    assert!(s.sql("CREATE INDEX i ON ns.orders (nope)").await.is_err());
+    assert!(s.sql("REFRESH INDEX i").await.is_err());
+}
+
+fn count(b: &[RecordBatch]) -> u64 {
+    b[0].column(0).as_any().downcast_ref::<arrow_array::UInt64Array>().unwrap().value(0)
+}
+
+#[tokio::test]
+async fn sql_delete_and_update() {
+    use iceberg_index_ext::commit::CatalogSwapCommitter;
+    let env = setup().await;
+    append(&env, 0..2000, 500).await;
+    let committer = Arc::new(CatalogSwapCommitter::new(env.catalog.clone()));
+    let s = IndexedSession::with_committer(SessionContext::new(), "ice", env.catalog.clone(), committer)
+        .await
+        .unwrap();
+    collect(&s, "CREATE INDEX idx_email ON ice.ns.orders (email)").await;
+
+    // EXPLAIN plans the DML but must not run it.
+    let plan = explain(&s, "DELETE FROM ice.ns.orders WHERE id < 100").await;
+    assert!(plan.contains("IcebergDmlExec"), "{plan}");
+    let plan = explain(&s, "UPDATE ice.ns.orders SET amount = 0 WHERE id < 100").await;
+    assert!(plan.contains("IcebergDmlExec"), "{plan}");
+    let total = collect(&s, "SELECT count(*), sum(amount) FROM ice.ns.orders").await;
+    assert_eq!(total[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 2000);
+    assert_eq!(total[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 19_990_000);
+
+    // Indexed DELETE with an extra non-indexed conjunct.
+    let n = count(&collect(&s, "DELETE FROM ice.ns.orders WHERE email = 'user5@example.com' AND id > 1000").await);
+    assert_eq!(n, 1);
+    let q = "SELECT id FROM ice.ns.orders WHERE email = 'user5@example.com'";
+    assert_eq!(ids(&collect(&s, q).await), vec![5]);
+    assert!(explain(&s, q).await.contains("IndexedIcebergScanExec"));
+
+    // UPDATE by predicate on a non-indexed column, changing the indexed column.
+    let n = count(&collect(&s, "UPDATE ice.ns.orders SET email = 'vip@example.com', amount = amount + 1 WHERE id < 3").await);
+    assert_eq!(n, 3);
+    let b = collect(&s, "SELECT id, amount FROM ice.ns.orders WHERE email = 'vip@example.com' ORDER BY id").await;
+    assert_eq!(ids(&b), vec![0, 1, 2]);
+    let am: Vec<i64> = b
+        .iter()
+        .flat_map(|b| b.column(1).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec())
+        .collect();
+    assert_eq!(am, vec![1, 11, 21]);
+    assert!(ids(&collect(&s, "SELECT id FROM ice.ns.orders WHERE email = 'user1@example.com'").await) == vec![1001]);
+
+    let total = collect(&s, "SELECT count(*) FROM ice.ns.orders").await;
+    let total = total[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+    assert_eq!(total, 1999);
+
+    // Without a committer DML is rejected.
+    let plain = session(&env).await;
+    let r = match plain.sql("DELETE FROM ice.ns.orders WHERE id = 1").await {
+        Ok(df) => df.collect().await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    assert!(r.unwrap_err().to_string().contains("with_committer"));
+}
+
+#[tokio::test]
+async fn limit_is_pushed_into_indexed_scan() {
+    let env = setup().await;
+    append(&env, 0..3000, 500).await;
+    let s = session(&env).await;
+    collect(&s, "CREATE INDEX idx_email ON ns.orders (email) WITH (buckets = 4)").await;
+    let all = ids(&collect(&s, "SELECT id FROM ice.ns.orders WHERE email IN ('user7@example.com', 'user8@example.com')").await);
+    assert_eq!(all.len(), 6);
+
+    let q = "SELECT id FROM ice.ns.orders WHERE email IN ('user7@example.com', 'user8@example.com') LIMIT 2";
+    let plan = explain(&s, q).await;
+    assert!(plan.contains("IndexedIcebergScanExec") && plan.contains("limit=2"), "{plan}");
+    let got = ids(&collect(&s, q).await);
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|i| all.contains(i)), "{got:?}");
+
+    // A non-key filter stays above the scan: no limit in the leaf, result still exact.
+    let q = "SELECT id FROM ice.ns.orders WHERE email IN ('user7@example.com', 'user8@example.com') AND amount > 10000 LIMIT 3";
+    let plan = explain(&s, q).await;
+    assert!(
+        plan.contains("IndexedIcebergScanExec") && !plan.contains("limit=3,") && !plan.contains("limit=3\n"),
+        "{plan}"
+    );
+    let got = ids(&collect(&s, q).await);
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|i| *i > 1000 && all.contains(i)), "{got:?}");
+
+    // Two indexed key filters: the one with fewer keys drives the lookup, the other is
+    // applied on top (it was claimed Exact).
+    collect(&s, "CREATE INDEX idx_id ON ns.orders (id)").await;
+    let q = "SELECT id FROM ice.ns.orders WHERE email IN ('user7@example.com', 'user8@example.com') AND id IN (7, 1008, 5) LIMIT 5";
+    assert_eq!(ids(&collect(&s, q).await), vec![7, 1008]);
+    let q = "SELECT id, amount FROM ice.ns.orders WHERE id = 2007 AND email = 'user8@example.com'";
+    assert!(collect(&s, q).await.iter().all(|b| b.num_rows() == 0));
+}

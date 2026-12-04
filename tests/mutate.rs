@@ -1,0 +1,580 @@
+//! Phase 3: MoR DELETE / UPDATE with deletion vectors (v3) and position delete files (v2),
+//! index maintenance, stale pointers, conflicts.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
+use futures::TryStreamExt;
+use iceberg::arrow::schema_to_arrow_schema;
+use iceberg::expr::Reference;
+use iceberg::io::LocalFsStorageFactory;
+use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+use iceberg::spec::{DataContentType, DataFileFormat, Datum, FormatVersion, NestedField, PrimitiveType, Schema, Type};
+use iceberg::table::Table;
+use iceberg::transaction::{ApplyTransactionAction, Transaction};
+use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+use iceberg::writer::file_writer::ParquetWriterBuilder;
+use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator, DefaultLocationGenerator};
+use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+use iceberg::{Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
+use iceberg_index_ext::commit::{CatalogSwapCommitter, TableChange, TableCommitter};
+use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
+use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexedQuery, RefreshOutcome, RowMutator, Selection};
+use parquet::file::properties::WriterProperties;
+
+struct Env {
+    _dir: tempfile::TempDir,
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+}
+
+async fn setup(version: FormatVersion) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
+        .load(
+            "mem",
+            HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), dir.path().to_str().unwrap().to_string())]),
+        )
+        .await
+        .unwrap();
+    let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+    let ns = NamespaceIdent::new("ns".into());
+    catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+    let schema = Schema::builder()
+        .with_fields(vec![
+            Arc::new(NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))),
+            Arc::new(NestedField::optional(2, "email", Type::Primitive(PrimitiveType::String))),
+            Arc::new(NestedField::optional(3, "amount", Type::Primitive(PrimitiveType::Long))),
+        ])
+        .build()
+        .unwrap();
+    let creation = TableCreation::builder().name("orders".into()).schema(schema).format_version(version).build();
+    catalog.create_table(&ns, creation).await.unwrap();
+    Env {
+        _dir: dir,
+        catalog,
+        ident: TableIdent::new(ns, "orders".into()),
+    }
+}
+
+fn email(i: i64) -> String {
+    format!("user{}@example.com", i % 1000)
+}
+
+async fn append(env: &Env, ids: std::ops::Range<i64>, chunk: usize) -> Table {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let props = WriterProperties::builder().set_max_row_group_row_count(Some(64)).build();
+    let ids: Vec<i64> = ids.collect();
+    let mut files = vec![];
+    for part in ids.chunks(chunk) {
+        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+            ParquetWriterBuilder::new(props.clone(), schema.clone()),
+            table.file_io().clone(),
+            DefaultLocationGenerator::new(table.metadata()).unwrap(),
+            DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
+        );
+        let mut w = DataFileWriterBuilder::new(rolling).build(None).await.unwrap();
+        let batch = RecordBatch::try_new(
+            arrow.clone(),
+            vec![
+                Arc::new(Int64Array::from(part.to_vec())) as ArrayRef,
+                Arc::new(StringArray::from(part.iter().map(|i| email(*i)).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(part.iter().map(|i| i * 10).collect::<Vec<_>>())),
+            ],
+        )
+        .unwrap();
+        w.write(batch).await.unwrap();
+        files.extend(w.close().await.unwrap());
+    }
+    let tx = Transaction::new(&table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap()
+}
+
+fn col_i64(b: &RecordBatch, name: &str) -> Int64Array {
+    b.column_by_name(name).unwrap().as_any().downcast_ref::<Int64Array>().unwrap().clone()
+}
+
+/// Sorted (id, amount) pairs.
+fn rows(batches: &[RecordBatch]) -> Vec<(i64, i64)> {
+    let mut v: Vec<(i64, i64)> = batches
+        .iter()
+        .flat_map(|b| {
+            let id = col_i64(b, "id");
+            let am = col_i64(b, "amount");
+            (0..b.num_rows()).map(move |i| (id.value(i), am.value(i))).collect::<Vec<_>>()
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+async fn scan_rows(env: &Env, keys: Option<&[&str]>) -> Vec<(i64, i64)> {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let mut b = table.scan().select(["id", "amount"]);
+    if let Some(k) = keys {
+        b = b.with_filter(Reference::new("email").is_in(k.iter().map(|k| Datum::string(*k))));
+    }
+    let batches: Vec<RecordBatch> = b.build().unwrap().to_arrow().await.unwrap().try_collect().await.unwrap();
+    rows(&batches)
+}
+
+async fn lookup_rows(env: &Env, keys: &[&str]) -> (Vec<(i64, i64)>, iceberg_index_ext::LookupStats) {
+    let q = IndexedQuery::new(env.catalog.clone());
+    let k: Vec<Datum> = keys.iter().map(|s| Datum::string(*s)).collect();
+    let r = q.get_by_keys(&env.ident, "email", &k, Some(&["id", "amount"])).await.unwrap();
+    (rows(&r.batches), r.stats)
+}
+
+fn mutator(env: &Env) -> RowMutator {
+    RowMutator::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())))
+}
+
+fn by_email(k: &[&str]) -> Selection {
+    Selection::Keys {
+        column: "email".into(),
+        keys: k.iter().map(|s| Datum::string(*s)).collect(),
+    }
+}
+
+fn id_filter(f: impl Fn(i64) -> bool + Send + Sync + 'static) -> RowFilter {
+    Arc::new(move |b: &RecordBatch| {
+        let id = col_i64(b, "id");
+        Ok((0..b.num_rows()).map(|i| Some(f(id.value(i)))).collect::<BooleanArray>())
+    })
+}
+
+fn add_amount(delta: i64) -> UpdateFn {
+    Arc::new(move |b: &RecordBatch| {
+        let am = col_i64(b, "amount");
+        let new: Int64Array = am.iter().map(|v| v.map(|v| v + delta)).collect();
+        let mut cols = b.columns().to_vec();
+        let i = b.schema().index_of("amount").unwrap();
+        cols[i] = Arc::new(new);
+        Ok(RecordBatch::try_new(b.schema(), cols).unwrap())
+    })
+}
+
+async fn delete_file_formats(env: &Env) -> Vec<DataFileFormat> {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    tasks
+        .iter()
+        .flat_map(|t| {
+            t.deletes()
+                .iter()
+                .filter(|d| d.file_type == DataContentType::PositionDeletes)
+                .map(|d| d.file_format)
+        })
+        .collect()
+}
+
+async fn delete_via_index_and_merge(version: FormatVersion, fmt: DataFileFormat) {
+    let env = setup(version).await;
+    append(&env, 0..3000, 1000).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .await
+        .unwrap();
+    let m = mutator(&env);
+    let k = ["user7@example.com", "user8@example.com"];
+
+    // Delete id 7 and 1008 through the index.
+    let o = m.delete(&env.ident, by_email(&k), Some(id_filter(|id| id == 7 || id == 1008))).await.unwrap();
+    assert_eq!(o.rows, 2);
+    assert_eq!(scan_rows(&env, Some(&k)).await, vec![(8, 80), (1007, 10070), (2007, 20070), (2008, 20080)]);
+    let (got, stats) = lookup_rows(&env, &k).await;
+    assert_eq!(got, scan_rows(&env, Some(&k)).await);
+    assert_eq!(stats.deleted_rows, 2, "{stats:?}");
+    assert_eq!(stats.catchup_files, 0, "index synced in the same commit: {stats:?}");
+
+    // Second delete in the same file: DVs are merged (still one per data file).
+    m.delete(&env.ident, by_email(&k), Some(id_filter(|id| id == 1007))).await.unwrap();
+    assert_eq!(scan_rows(&env, Some(&k)).await, vec![(8, 80), (2007, 20070), (2008, 20080)]);
+    assert_eq!(lookup_rows(&env, &k).await.0, scan_rows(&env, Some(&k)).await);
+    let formats = delete_file_formats(&env).await;
+    assert!(formats.iter().all(|f| *f == fmt), "{formats:?}");
+    if fmt == DataFileFormat::Puffin {
+        // files 1 and 2 each have exactly one DV
+        assert_eq!(formats.len(), 2, "{formats:?}");
+    }
+    // Total rows.
+    assert_eq!(scan_rows(&env, None).await.len(), 3000 - 3);
+
+    // Refresh after our own commits is a no-op.
+    let r = IndexManager::new(env.catalog.clone()).refresh_index(&env.ident, "idx_email").await.unwrap();
+    assert_eq!(r, RefreshOutcome::UpToDate);
+}
+
+#[tokio::test]
+async fn delete_v3_deletion_vectors() {
+    delete_via_index_and_merge(FormatVersion::V3, DataFileFormat::Puffin).await;
+}
+
+#[tokio::test]
+async fn delete_v2_position_deletes() {
+    delete_via_index_and_merge(FormatVersion::V2, DataFileFormat::Parquet).await;
+}
+
+async fn update_maintains_index(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..2000, 500).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .await
+        .unwrap();
+    let m = mutator(&env);
+    let k = ["user3@example.com"];
+    let o = m.update(&env.ident, by_email(&k), None, add_amount(1)).await.unwrap();
+    assert_eq!(o.rows, 2);
+    assert_eq!(o.index_entries, 2);
+    assert_eq!(scan_rows(&env, Some(&k)).await, vec![(3, 31), (1003, 10031)]);
+    let (got, stats) = lookup_rows(&env, &k).await;
+    assert_eq!(got, vec![(3, 31), (1003, 10031)]);
+    assert_eq!(stats.catchup_files, 0, "{stats:?}");
+    assert_eq!(stats.deleted_rows, 2, "old versions filtered: {stats:?}");
+
+    // Update of the indexed column itself: new key findable, old key gone.
+    let set_email: UpdateFn = Arc::new(|b: &RecordBatch| {
+        let mut cols = b.columns().to_vec();
+        let i = b.schema().index_of("email").unwrap();
+        cols[i] = Arc::new(StringArray::from(vec!["moved@example.com"; b.num_rows()]));
+        Ok(RecordBatch::try_new(b.schema(), cols).unwrap())
+    });
+    m.update(&env.ident, by_email(&k), Some(id_filter(|id| id == 1003)), set_email).await.unwrap();
+    assert_eq!(lookup_rows(&env, &k).await.0, vec![(3, 31)]);
+    assert_eq!(lookup_rows(&env, &["moved@example.com"]).await.0, vec![(1003, 10031)]);
+    assert_eq!(scan_rows(&env, Some(&["moved@example.com"])).await, vec![(1003, 10031)]);
+    assert_eq!(scan_rows(&env, None).await.len(), 2000);
+}
+
+#[tokio::test]
+async fn update_v3_maintains_index() {
+    update_maintains_index(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn update_v2_maintains_index() {
+    update_maintains_index(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn predicate_delete_without_index_and_lagging_index() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..1000, 250).await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    mgr.create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 2 })
+        .await
+        .unwrap();
+    // Unindexed append → index lags; mutation must not advance it.
+    append(&env, 1000..1200, 200).await;
+    let m = mutator(&env);
+    let o = m
+        .delete(&env.ident, Selection::Predicate(Reference::new("amount").less_than(Datum::long(50))), None)
+        .await
+        .unwrap();
+    assert_eq!(o.rows, 5);
+    let k = ["user1@example.com", "user4@example.com", "user5@example.com"];
+    assert_eq!(scan_rows(&env, Some(&k)).await, vec![(5, 50), (1001, 10010), (1004, 10040), (1005, 10050)]);
+    let (got, stats) = lookup_rows(&env, &k).await;
+    assert_eq!(got, scan_rows(&env, Some(&k)).await);
+    assert_eq!(stats.catchup_files, 1, "{stats:?}");
+    // Refresh still works incrementally (the delete snapshot is a descendant).
+    let r = mgr.refresh_index(&env.ident, "idx_email").await.unwrap();
+    assert!(matches!(r, RefreshOutcome::Incremental { .. }), "{r:?}");
+    assert_eq!(lookup_rows(&env, &k).await.0, scan_rows(&env, Some(&k)).await);
+
+    // Delete everything.
+    let o = m.delete(&env.ident, Selection::All, None).await.unwrap();
+    assert_eq!(o.rows, 1200 - 5);
+    assert!(scan_rows(&env, None).await.is_empty());
+    assert!(lookup_rows(&env, &k).await.0.is_empty());
+    // Nothing left to delete.
+    assert_eq!(m.delete(&env.ident, Selection::All, None).await.unwrap().rows, 0);
+}
+
+/// Committer that commits an unrelated append before the first real commit, forcing one
+/// conflict + retry.
+#[derive(Debug)]
+struct Racing {
+    inner: CatalogSwapCommitter,
+    raced: std::sync::atomic::AtomicBool,
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+}
+
+#[async_trait::async_trait]
+impl TableCommitter for Racing {
+    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+        if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let env_like = Env {
+                _dir: tempfile::tempdir().unwrap(),
+                catalog: self.catalog.clone(),
+                ident: self.ident.clone(),
+            };
+            append(&env_like, 5100..5110, 10).await;
+        }
+        self.inner.commit(changes).await
+    }
+    fn atomic_multi_table(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn conflict_is_retried() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..100, 100).await;
+    let racing = Racing {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        raced: false.into(),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let o = m.delete(&env.ident, by_email(&["user1@example.com"]), None).await.unwrap();
+    assert_eq!(o.attempts, 2);
+    assert_eq!(o.rows, 1);
+    assert_eq!(scan_rows(&env, Some(&["user1@example.com"])).await, vec![]);
+    assert_eq!(scan_rows(&env, None).await.len(), 99 + 10);
+
+    // With retries disabled the conflict surfaces.
+    let racing = Racing {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        raced: false.into(),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing)).with_max_attempts(1);
+    let e = m.delete(&env.ident, by_email(&["user2@example.com"]), None).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::CatalogCommitConflicts);
+}
+
+#[tokio::test]
+async fn stale_pointers_after_rewrite_are_dropped() {
+    // Simulate compaction: rewrite all rows into new files and delete the old ones with a
+    // DV covering every row; the index still points at the old files.
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..500, 250).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 2 })
+        .await
+        .unwrap();
+    let m = mutator(&env);
+    let o = m.update(&env.ident, Selection::All, None, add_amount(0)).await.unwrap();
+    assert_eq!(o.rows, 500);
+    let k = ["user42@example.com"];
+    let (got, stats) = lookup_rows(&env, &k).await;
+    assert_eq!(got, vec![(42, 420)]);
+    assert_eq!(stats.deleted_rows, 1, "{stats:?}");
+    assert_eq!(scan_rows(&env, None).await.len(), 500);
+}
+
+#[cfg(feature = "rest-multi-commit")]
+#[tokio::test]
+async fn rest_commit_request_shape_and_status_mapping() {
+    use iceberg::{TableRequirement, TableUpdate};
+    use iceberg_index_ext::rest_commit::RestCommitter;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let change = TableChange {
+        ident: TableIdent::new(NamespaceIdent::new("ns".into()), "t".into()),
+        requirements: vec![TableRequirement::RefSnapshotIdMatch {
+            r#ref: "main".into(),
+            snapshot_id: Some(5),
+        }],
+        updates: vec![TableUpdate::SetProperties {
+            updates: HashMap::from([("a".into(), "b".into())]),
+        }],
+    };
+    let body = RestCommitter::request_body(std::slice::from_ref(&change)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["table-changes"][0]["identifier"]["namespace"][0], "ns");
+    assert_eq!(v["table-changes"][0]["requirements"][0]["type"], "assert-ref-snapshot-id");
+    assert_eq!(v["table-changes"][0]["requirements"][0]["snapshot-id"], 5);
+    assert_eq!(v["table-changes"][0]["updates"][0]["action"], "set-properties");
+
+    // Minimal HTTP server: first request 204, second 409.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut seen = vec![];
+        for status in ["204 No Content", "409 Conflict"] {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let mut n = 0;
+            loop {
+                n += s.read(&mut buf[n..]).await.unwrap();
+                let txt = String::from_utf8_lossy(&buf[..n]);
+                if let Some(h) = txt.find("\r\n\r\n") {
+                    let len: usize = txt
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                        .unwrap_or(0);
+                    if n >= h + 4 + len {
+                        break;
+                    }
+                }
+            }
+            seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let resp = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            s.write_all(resp.as_bytes()).await.unwrap();
+        }
+        seen
+    });
+    let c = RestCommitter::new(&format!("http://{addr}"), Some("wh")).with_token("tok").with_retries(0);
+    assert!(c.url().ends_with("/v1/wh/transactions/commit"));
+    c.commit(vec![change.clone()]).await.unwrap();
+    let e = c.commit(vec![change]).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::CatalogCommitConflicts);
+    let seen = server.await.unwrap();
+    assert!(seen[0].starts_with("POST /v1/wh/transactions/commit"), "{}", seen[0]);
+    let lower = seen[0].to_ascii_lowercase();
+    assert!(lower.contains("idempotency-key:"));
+    assert!(lower.contains("authorization: bearer tok"));
+}
+
+/// Committer that applies the commit and then reports a failure (lost response).
+#[derive(Debug)]
+struct LostResponse {
+    inner: CatalogSwapCommitter,
+    conflict: bool,
+}
+
+#[async_trait::async_trait]
+impl TableCommitter for LostResponse {
+    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+        self.inner.commit(changes).await?;
+        let kind = if self.conflict {
+            ErrorKind::CatalogCommitConflicts
+        } else {
+            ErrorKind::Unexpected
+        };
+        Err(iceberg::Error::new(kind, "response lost"))
+    }
+    fn atomic_multi_table(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn applied_commit_with_error_is_not_reapplied() {
+    for conflict in [true, false] {
+        let env = setup(FormatVersion::V3).await;
+        append(&env, 0..100, 100).await;
+        let c = LostResponse {
+            inner: CatalogSwapCommitter::new(env.catalog.clone()),
+            conflict,
+        };
+        let m = RowMutator::new(env.catalog.clone(), Arc::new(c));
+        let o = m.update(&env.ident, by_email(&["user1@example.com"]), None, add_amount(1)).await.unwrap();
+        assert_eq!((o.rows, o.attempts), (1, 1));
+        // Exactly one increment despite the error.
+        assert_eq!(scan_rows(&env, Some(&["user1@example.com"])).await, vec![(1, 11)]);
+    }
+}
+
+#[tokio::test]
+async fn swap_committer_detects_concurrent_transaction() {
+    let env = setup(FormatVersion::V3).await;
+    let t = append(&env, 0..10, 10).await;
+    let mut snap = iceberg_index_ext::snapshot::SnapshotBuilder::new(&t);
+    snap.set_summary_property("x", "y");
+    let change = snap.build().await.unwrap();
+    // A normal Transaction commits in between (moves the metadata location, not `main`).
+    let tx = Transaction::new(&t);
+    let tx = tx.update_table_properties().set("k".into(), "v".into()).apply(tx).unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+    let e = CatalogSwapCommitter::new(env.catalog.clone()).commit(vec![change.clone()]).await;
+    // The change is staged on fresh metadata, so it applies cleanly and keeps the property.
+    e.unwrap();
+    let t = env.catalog.load_table(&env.ident).await.unwrap();
+    assert_eq!(t.metadata().properties().get("k").map(String::as_str), Some("v"));
+    // Replaying the same change now fails its ref requirement.
+    let e = CatalogSwapCommitter::new(env.catalog.clone()).commit(vec![change]).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::CatalogCommitConflicts);
+}
+
+/// Commit an equality delete file on `id` deleting `ids` (not through the index path).
+async fn equality_delete(env: &Env, ids: &[i64]) {
+    use iceberg::arrow::arrow_schema_to_schema;
+    use iceberg::writer::base_writer::equality_delete_writer::{EqualityDeleteFileWriterBuilder, EqualityDeleteWriterConfig};
+    use iceberg_index_ext::snapshot::SnapshotBuilder;
+
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap();
+    let del_schema = Arc::new(arrow_schema_to_schema(config.projected_arrow_schema_ref()).unwrap());
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        ParquetWriterBuilder::new(WriterProperties::builder().build(), del_schema),
+        table.file_io().clone(),
+        DefaultLocationGenerator::new(table.metadata()).unwrap(),
+        DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), Some("eq".into()), DataFileFormat::Parquet),
+    );
+    let mut w = EqualityDeleteFileWriterBuilder::new(rolling, config).build(None).await.unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let batch = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
+            Arc::new(StringArray::from(vec![Some("x"); ids.len()])),
+            Arc::new(Int64Array::from(vec![0; ids.len()])),
+        ],
+    )
+    .unwrap();
+    w.write(batch).await.unwrap();
+    let files = w.close().await.unwrap();
+    let spec = table.metadata().default_partition_spec_id();
+    let mut snap = SnapshotBuilder::new(&table);
+    snap.add_delete_files(files.into_iter().map(|f| (f, spec)));
+    let change = snap.build().await.unwrap();
+    CatalogSwapCommitter::new(env.catalog.clone()).commit(vec![change]).await.unwrap();
+}
+
+async fn equality_deletes_on_index_path(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..3000, 1000).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .await
+        .unwrap();
+    let k = ["user7@example.com", "user8@example.com", "user9@example.com"];
+    // Another engine writes equality deletes on `id` (the index is not told).
+    equality_delete(&env, &[7, 2008, 999_999]).await;
+    let expected = scan_rows(&env, Some(&k)).await;
+    assert_eq!(expected.len(), 9 - 2);
+
+    // Lookup: point reads apply the equality deletes (no scan fallback).
+    let (got, stats) = lookup_rows(&env, &k).await;
+    assert_eq!(got, expected);
+    assert_eq!(stats.fallback_files, 0, "{stats:?}");
+    assert_eq!(stats.catchup_files, 0, "{stats:?}");
+    assert_eq!(stats.deleted_rows, 2, "{stats:?}");
+    assert!(stats.point_read_files >= 3, "{stats:?}");
+
+    // Mutation through the index: rows already removed by equality deletes are not targets.
+    let m = mutator(&env);
+    let o = m.delete(&env.ident, by_email(&k), Some(id_filter(|id| id < 2000))).await.unwrap();
+    assert_eq!(o.rows, 5, "ids 8, 9, 1007, 1008, 1009 (7 is already eq-deleted): {o:?}");
+    let o = m.update(&env.ident, by_email(&k), None, add_amount(1)).await.unwrap();
+    assert_eq!(o.rows, 2, "{o:?}"); // 2007, 2009 (2008 eq-deleted)
+    let expected = scan_rows(&env, Some(&k)).await;
+    assert_eq!(expected, vec![(2007, 20071), (2009, 20091)]);
+    assert_eq!(lookup_rows(&env, &k).await.0, expected);
+    assert_eq!(scan_rows(&env, None).await.len(), 3000 - 2 - 5);
+}
+
+#[tokio::test]
+async fn equality_deletes_on_index_path_v2() {
+    equality_deletes_on_index_path(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn equality_deletes_on_index_path_v3() {
+    equality_deletes_on_index_path(FormatVersion::V3).await;
+}

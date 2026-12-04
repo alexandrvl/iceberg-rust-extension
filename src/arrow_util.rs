@@ -1,0 +1,85 @@
+//! Small arrow helpers.
+
+use arrow_array::types::{Int16Type, Int32Type, Int64Type};
+use arrow_array::{Array, ArrayRef, BooleanArray, LargeStringArray, RecordBatch, RunArray, StringArray};
+use arrow_schema::{DataType, SchemaRef as ArrowSchemaRef};
+use iceberg::Result;
+use iceberg::arrow::arrow_primitive_to_literal;
+use iceberg::spec::{Datum, Literal, Type};
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+
+use crate::error::{ext, unexpected};
+
+/// Materialize a string-like column (Utf8, LargeUtf8 or RunEndEncoded<_, Utf8>) as a plain
+/// `StringArray`. Iceberg emits the `_file` metadata column run-end encoded.
+pub fn to_string_array(col: &ArrayRef) -> Result<StringArray> {
+    fn from_iter<'a>(it: impl Iterator<Item = Option<&'a str>>) -> StringArray {
+        it.collect()
+    }
+    match col.data_type() {
+        DataType::Utf8 => Ok(col.as_any().downcast_ref::<StringArray>().unwrap().clone()),
+        DataType::LargeUtf8 => Ok(from_iter(col.as_any().downcast_ref::<LargeStringArray>().unwrap().iter())),
+        DataType::RunEndEncoded(re, _) => {
+            macro_rules! ree {
+                ($t:ty) => {{
+                    let run = col.as_any().downcast_ref::<RunArray<$t>>().unwrap();
+                    let typed = run
+                        .downcast::<StringArray>()
+                        .ok_or_else(|| unexpected("run-end encoded column is not utf8"))?;
+                    Ok(from_iter(typed.into_iter()))
+                }};
+            }
+            match re.data_type() {
+                DataType::Int16 => ree!(Int16Type),
+                DataType::Int32 => ree!(Int32Type),
+                DataType::Int64 => ree!(Int64Type),
+                other => Err(unexpected(format!("unsupported run end type {other}"))),
+            }
+        }
+        other => Err(unexpected(format!("expected string column, got {other}"))),
+    }
+}
+
+/// Field id stored in arrow field metadata, if any.
+pub fn field_id(field: &arrow_schema::Field) -> Option<i32> {
+    field.metadata().get(PARQUET_FIELD_ID_META_KEY)?.parse().ok()
+}
+
+/// Reshape `batch` to `target`: pick columns by field id (falling back to name), cast types.
+pub fn conform(batch: &RecordBatch, target: &ArrowSchemaRef) -> Result<RecordBatch> {
+    let src = batch.schema();
+    let cols = target
+        .fields()
+        .iter()
+        .map(|tf| {
+            let tid = field_id(tf);
+            let idx = src
+                .fields()
+                .iter()
+                .position(|sf| tid.is_some() && field_id(sf) == tid)
+                .or_else(|| src.index_of(tf.name()).ok())
+                .ok_or_else(|| unexpected(format!("column {} missing in batch", tf.name())))?;
+            let col = batch.column(idx);
+            if col.data_type() == tf.data_type() {
+                Ok(col.clone())
+            } else {
+                arrow_cast::cast(col, tf.data_type()).map_err(ext("cast column"))
+            }
+        })
+        .collect::<Result<Vec<ArrayRef>>>()?;
+    RecordBatch::try_new_with_options(
+        target.clone(),
+        cols,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(ext("build batch"))
+}
+
+/// Keep rows whose `key_col` value equals one of `keys` (exact re-check of index hits).
+pub fn filter_by_keys(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Datum]) -> Result<RecordBatch> {
+    let idx = batch.schema().index_of(key_col).map_err(ext("key column"))?;
+    let lits = arrow_primitive_to_literal(batch.column(idx), key_type)?;
+    let wanted: Vec<Literal> = keys.iter().map(|d| Literal::Primitive(d.literal().clone())).collect();
+    let mask: BooleanArray = lits.iter().map(|l| Some(l.as_ref().is_some_and(|l| wanted.contains(l)))).collect();
+    arrow_select::filter::filter_record_batch(batch, &mask).map_err(ext("filter batch"))
+}

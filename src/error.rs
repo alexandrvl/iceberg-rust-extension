@@ -1,0 +1,20 @@
+//! Error helpers. The crate reuses [`iceberg::Error`] so callers deal with one error type.
+
+use iceberg::{Error, ErrorKind};
+
+pub(crate) fn invalid(msg: impl Into<String>) -> Error {
+    Error::new(ErrorKind::DataInvalid, msg.into())
+}
+
+pub(crate) fn unexpected(msg: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Unexpected, msg.into())
+}
+
+pub(crate) fn feature(msg: impl Into<String>) -> Error {
+    Error::new(ErrorKind::FeatureUnsupported, msg.into())
+}
+
+/// Convert any displayable foreign error (arrow, parquet, serde) into an iceberg error.
+pub(crate) fn ext<E: std::error::Error + Send + Sync + 'static>(ctx: &str) -> impl FnOnce(E) -> Error + '_ {
+    move |e| Error::new(ErrorKind::Unexpected, ctx.to_string()).with_source(e)
+}
