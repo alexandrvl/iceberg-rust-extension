@@ -34,5 +34,5 @@ pub use maintenance::{
 };
 pub use manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
 pub use mutate::{MutationOutcome, RowMutator, Selection};
-pub use query::{IndexedQuery, LookupResult, LookupStats};
+pub use query::{IndexCombine, IndexProbe, IndexedQuery, LookupResult, LookupStats};
 pub use registry::IndexDefinition;

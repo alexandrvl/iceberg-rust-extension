@@ -75,11 +75,16 @@ pub fn conform(batch: &RecordBatch, target: &ArrowSchemaRef) -> Result<RecordBat
     .map_err(ext("build batch"))
 }
 
-/// Keep rows whose `key_col` value equals one of `keys` (exact re-check of index hits).
-pub fn filter_by_keys(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Datum]) -> Result<RecordBatch> {
+/// Boolean mask of rows whose `key_col` value equals one of `keys`.
+pub fn key_mask(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Datum]) -> Result<BooleanArray> {
     let idx = batch.schema().index_of(key_col).map_err(ext("key column"))?;
     let lits = arrow_primitive_to_literal(batch.column(idx), key_type)?;
     let wanted: Vec<Literal> = keys.iter().map(|d| Literal::Primitive(d.literal().clone())).collect();
-    let mask: BooleanArray = lits.iter().map(|l| Some(l.as_ref().is_some_and(|l| wanted.contains(l)))).collect();
+    Ok(lits.iter().map(|l| Some(l.as_ref().is_some_and(|l| wanted.contains(l)))).collect())
+}
+
+/// Keep rows whose `key_col` value equals one of `keys` (exact re-check of index hits).
+pub fn filter_by_keys(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Datum]) -> Result<RecordBatch> {
+    let mask = key_mask(batch, key_col, key_type, keys)?;
     arrow_select::filter::filter_record_batch(batch, &mask).map_err(ext("filter batch"))
 }

@@ -3,11 +3,12 @@
 //! * [`IndexedCatalogProvider`] wraps `iceberg-datafusion`'s catalog provider; every base
 //!   table is exposed as an [`IndexedTableProvider`].
 //! * [`IndexedTableProvider::scan`] looks for a filter `col = lit`, `col IN (lits)` or an
-//!   `OR` of those on an indexed column. If found, the scan becomes an
-//!   [`IndexedIcebergScanExec`] (Phase-1 lookup + point reads); otherwise it delegates to
-//!   `IcebergTableScan`. Pure key filters on indexed columns are pushed down `Exact` (the
-//!   lookup re-checks keys; other plans get a `FilterExec`), so `LIMIT` reaches the indexed
-//!   scan. All other filters are `Inexact` and re-applied by DataFusion.
+//!   `OR` of those on one indexed column, an `AND` of those, or one cross-column `OR` of
+//!   them. If found, the scan becomes an [`IndexedIcebergScanExec`] (lookup + point reads);
+//!   otherwise it delegates to `IcebergTableScan`. Those filters are pushed down `Exact`
+//!   (the lookup re-checks keys; a claimed filter the lookup does not serve gets a
+//!   `FilterExec`), so `LIMIT` reaches the indexed scan. All other filters are `Inexact`
+//!   and re-applied by DataFusion.
 //! * [`IndexedSession::sql`] intercepts `CREATE INDEX`, `DROP INDEX` and `REFRESH INDEX`.
 //! * UDTF `iceberg_indexes('ns.table')` lists index definitions.
 //!
@@ -44,7 +45,7 @@ use datafusion::sql::sqlparser::ast::{self as sqlast, ObjectName, ObjectNamePart
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use futures::TryStreamExt;
-use iceberg::spec::{Datum, PrimitiveType, Type};
+use iceberg::spec::{Datum, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use iceberg_datafusion::physical_plan::convert_filters_to_predicate;
@@ -54,7 +55,7 @@ use crate::arrow_util::conform;
 use crate::commit::TableCommitter;
 use crate::manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
 use crate::mutate::{RowFilter, RowMutator, Selection, UpdateFn};
-use crate::query::{IndexedQuery, LookupStats};
+use crate::query::{IndexCombine, IndexProbe, IndexedQuery, LookupStats};
 use crate::registry::{self, IndexDefinition};
 
 /// Name marker of index tables, hidden from listings.
@@ -174,9 +175,9 @@ pub struct IndexedTableProvider {
 
 /// Index snapshot used to answer `supports_filters_pushdown` (which is synchronous).
 /// A filter is `Exact` when it is a pure key filter (`col = lit`, `col IN (..)`, `OR` of
-/// those) on an indexed column: the lookup re-checks keys exactly, and when that index is
-/// not the one used at scan time, `scan` applies the filter itself. `Exact` filters let
-/// DataFusion push `LIMIT` into the scan.
+/// those) on indexed columns, including one `OR` across columns. The lookup re-checks keys
+/// exactly. A claimed filter the lookup does not serve is applied by `scan` itself.
+/// `Exact` filters let DataFusion push `LIMIT` into the scan.
 #[derive(Debug, Default, Clone)]
 struct ExactFilters {
     schema: Option<iceberg::spec::SchemaRef>,
@@ -193,7 +194,7 @@ impl ExactFilters {
 
     fn is_exact(&self, f: &Expr) -> bool {
         let Some(schema) = &self.schema else { return false };
-        self.indexes.values().any(|def| {
+        let single = self.indexes.values().any(|def| {
             schema
                 .field_by_id(def.column_field_id)
                 .filter(|field| field.name == def.column)
@@ -202,7 +203,8 @@ impl ExactFilters {
                     _ => None,
                 })
                 .is_some()
-        })
+        });
+        single || cross_column_or(schema, &self.indexes, f).is_some()
     }
 }
 
@@ -388,13 +390,13 @@ impl TableProvider for IndexedTableProvider {
         let table = self.query.catalog().load_table(&self.ident).await.map_err(df)?;
         let indexes = registry::list_indexes(table.metadata()).map_err(df)?;
         let schema = self.schema();
-        let chosen = choose_index(&table, &indexes, filters);
-        let served = chosen.as_ref().map(|(_, _, i)| *i);
+        let planned = plan_lookup(&table, &indexes, filters);
+        let served = planned.as_ref().map(|p| p.served.clone()).unwrap_or_default();
         // Filters claimed `Exact` that the chosen lookup does not serve: apply them here.
         let residual: Vec<Expr> = filters
             .iter()
             .enumerate()
-            .filter(|(i, f)| Some(*i) != served && self.exact.is_exact(f))
+            .filter(|(i, f)| !served.contains(i) && self.exact.is_exact(f))
             .map(|(_, f)| unnormalize_col(f.clone()))
             .collect();
         let out_idx: Vec<usize> = projection.cloned().unwrap_or_else(|| (0..schema.fields().len()).collect());
@@ -411,10 +413,10 @@ impl TableProvider for IndexedTableProvider {
         // DataFusion passes `limit` only when every filter is `Exact`, so the leaf may
         // apply it directly unless a residual filter still has to run on top.
         let leaf_limit = if residual.is_empty() { limit } else { None };
-        let leaf: Arc<dyn ExecutionPlan> = match chosen {
-            Some((def, keys, _)) => {
-                Arc::new(IndexedIcebergScanExec::new(self.query.clone(), table, def, keys, Arc::new(schema.project(&read_idx)?)).with_limit(leaf_limit))
-            }
+        let leaf: Arc<dyn ExecutionPlan> = match planned {
+            Some(plan) => Arc::new(
+                IndexedIcebergScanExec::new(self.query.clone(), table, plan.probes, plan.combine, Arc::new(schema.project(&read_idx)?)).with_limit(leaf_limit),
+            ),
             // Reuse the already loaded table (no second catalog round-trip, same snapshot).
             None => {
                 IcebergStaticTableProvider::try_new_from_table(table)
@@ -504,6 +506,108 @@ impl TableProvider for IndexedTableProvider {
         Ok(Arc::new(IcebergDmlExec::new("UPDATE", &self.ident, move || {
             Box::pin(async move { Ok(mutator.update(&ident, selection, filter, transform).await?.rows) })
         })))
+    }
+}
+
+struct PlannedLookup {
+    combine: IndexCombine,
+    probes: Vec<IndexProbe>,
+    /// Filter indexes this lookup applies exactly.
+    served: Vec<usize>,
+}
+
+/// Indexed filters this scan can apply. Several single-column filters are an `AND`.
+/// One cross-column `OR` of indexed equalities is a union. Anything else is left to
+/// [`choose_index`]'s single-index fallback only for DML; this returns `None` when no
+/// index applies.
+fn plan_lookup(table: &Table, indexes: &BTreeMap<String, IndexDefinition>, filters: &[Expr]) -> Option<PlannedLookup> {
+    let schema = table.metadata().current_schema();
+    let mut cross = Vec::new();
+    for (i, f) in filters.iter().enumerate() {
+        if let Some(probes) = cross_column_or(schema, indexes, f) {
+            cross.push((i, probes));
+        }
+    }
+    if cross.len() == 1 {
+        let (i, probes) = cross.pop().unwrap();
+        return Some(PlannedLookup {
+            combine: IndexCombine::Or,
+            probes,
+            served: vec![i],
+        });
+    }
+    if cross.len() > 1 {
+        return None;
+    }
+    let mut probes = Vec::new();
+    let mut served = Vec::new();
+    for (i, f) in filters.iter().enumerate() {
+        if let Some(probe) = single_probe(schema, indexes, f) {
+            probes.push(probe);
+            served.push(i);
+        }
+    }
+    if probes.is_empty() {
+        None
+    } else {
+        Some(PlannedLookup {
+            combine: IndexCombine::And,
+            probes,
+            served,
+        })
+    }
+}
+
+fn single_probe(schema: &Schema, indexes: &BTreeMap<String, IndexDefinition>, filter: &Expr) -> Option<IndexProbe> {
+    for def in indexes.values() {
+        let Some(field) = schema.field_by_id(def.column_field_id) else { continue };
+        if field.name != def.column {
+            continue;
+        }
+        let Type::Primitive(ty) = field.field_type.as_ref() else { continue };
+        if let Some(keys) = keys_from_filter(filter, &def.column, ty) {
+            return Some(IndexProbe {
+                column: def.column.clone(),
+                keys,
+                def: Some(def.clone()),
+            });
+        }
+    }
+    None
+}
+
+/// `OR` of indexed equalities on more than one column. Same-column `OR` stays a single probe.
+fn cross_column_or(schema: &Schema, indexes: &BTreeMap<String, IndexDefinition>, filter: &Expr) -> Option<Vec<IndexProbe>> {
+    let mut probes = Vec::new();
+    collect_or(schema, indexes, filter, &mut probes)?;
+    if probes.len() < 2 || probes.iter().all(|p| p.column == probes[0].column) {
+        return None;
+    }
+    let mut merged: Vec<IndexProbe> = Vec::new();
+    for probe in probes {
+        if let Some(existing) = merged.iter_mut().find(|p| p.column == probe.column) {
+            for key in probe.keys {
+                if !existing.keys.contains(&key) {
+                    existing.keys.push(key);
+                }
+            }
+        } else {
+            merged.push(probe);
+        }
+    }
+    if merged.len() < 2 { None } else { Some(merged) }
+}
+
+fn collect_or(schema: &Schema, indexes: &BTreeMap<String, IndexDefinition>, expr: &Expr, out: &mut Vec<IndexProbe>) -> Option<()> {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => {
+            collect_or(schema, indexes, left, out)?;
+            collect_or(schema, indexes, right, out)
+        }
+        other => {
+            out.push(single_probe(schema, indexes, other)?);
+            Some(())
+        }
     }
 }
 
@@ -620,12 +724,12 @@ pub fn scalar_to_datum(v: &ScalarValue, ty: &PrimitiveType) -> Option<Datum> {
 // Execution plan
 // ---------------------------------------------------------------------------------------
 
-/// Leaf plan executing an index lookup (`WHERE column IN keys`) on a base table.
+/// Leaf plan executing an index lookup (`WHERE column IN keys`, or several of those) on a base table.
 pub struct IndexedIcebergScanExec {
     query: Arc<IndexedQuery>,
     table: Table,
-    def: IndexDefinition,
-    keys: Vec<Datum>,
+    probes: Vec<IndexProbe>,
+    combine: IndexCombine,
     schema: ArrowSchemaRef,
     limit: Option<usize>,
     properties: Arc<PlanProperties>,
@@ -634,7 +738,7 @@ pub struct IndexedIcebergScanExec {
 }
 
 impl IndexedIcebergScanExec {
-    pub fn new(query: Arc<IndexedQuery>, table: Table, def: IndexDefinition, keys: Vec<Datum>, schema: ArrowSchemaRef) -> Self {
+    pub fn new(query: Arc<IndexedQuery>, table: Table, probes: Vec<IndexProbe>, combine: IndexCombine, schema: ArrowSchemaRef) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::UnknownPartitioning(1),
@@ -646,8 +750,8 @@ impl IndexedIcebergScanExec {
         Self {
             query,
             table,
-            def,
-            keys,
+            probes,
+            combine,
             schema,
             limit: None,
             properties,
@@ -667,11 +771,11 @@ impl IndexedIcebergScanExec {
     }
 
     pub fn index(&self) -> &IndexDefinition {
-        &self.def
+        self.probes[0].def.as_ref().expect("indexed scan probe")
     }
 
     pub fn keys(&self) -> &[Datum] {
-        &self.keys
+        &self.probes[0].keys
     }
 }
 
@@ -684,6 +788,7 @@ struct LookupCounters {
     fallback_files: Count,
     catchup_files: Count,
     scan_routed_files: Count,
+    indexes_probed: Count,
 }
 
 impl LookupCounters {
@@ -697,6 +802,7 @@ impl LookupCounters {
             fallback_files: c("fallback_files"),
             catchup_files: c("catchup_files"),
             scan_routed_files: c("scan_routed_files"),
+            indexes_probed: c("indexes_probed"),
         }
     }
 
@@ -708,15 +814,17 @@ impl LookupCounters {
         self.fallback_files.add(s.fallback_files);
         self.catchup_files.add(s.catchup_files);
         self.scan_routed_files.add(s.scan_routed_files);
+        self.indexes_probed.add(s.indexes_probed);
     }
 }
 
 impl fmt::Debug for IndexedIcebergScanExec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.probes.iter().map(|p| p.def.as_ref().map(|d| d.name.as_str()).unwrap_or("")).collect();
         f.debug_struct("IndexedIcebergScanExec")
             .field("table", self.table.identifier())
-            .field("index", &self.def.name)
-            .field("keys", &self.keys.len())
+            .field("indexes", &names)
+            .field("combine", &self.combine)
             .finish()
     }
 }
@@ -724,13 +832,17 @@ impl fmt::Debug for IndexedIcebergScanExec {
 impl DisplayAs for IndexedIcebergScanExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         let cols: Vec<&str> = self.schema.fields().iter().map(|f| f.name().as_str()).collect();
+        let names: Vec<&str> = self.probes.iter().map(|p| p.def.as_ref().map(|d| d.name.as_str()).unwrap_or("")).collect();
+        let columns: Vec<&str> = self.probes.iter().map(|p| p.column.as_str()).collect();
+        let keys: usize = self.probes.iter().map(|p| p.keys.len()).sum();
         write!(
             f,
-            "IndexedIcebergScanExec: table={} index={} column={} keys={} projection=[{}]",
+            "IndexedIcebergScanExec: table={} index={} column={} keys={} combine={:?} projection=[{}]",
             self.table.identifier(),
-            self.def.name,
-            self.def.column,
-            self.keys.len(),
+            names.join(","),
+            columns.join(","),
+            keys,
+            self.combine,
             cols.join(",")
         )?;
         if let Some(l) = self.limit {
@@ -771,7 +883,7 @@ impl ExecutionPlan for IndexedIcebergScanExec {
             (a, b) => a.or(b),
         };
         Some(Arc::new(
-            IndexedIcebergScanExec::new(self.query.clone(), self.table.clone(), self.def.clone(), self.keys.clone(), self.schema.clone()).with_limit(limit),
+            IndexedIcebergScanExec::new(self.query.clone(), self.table.clone(), self.probes.clone(), self.combine, self.schema.clone()).with_limit(limit),
         ))
     }
 
@@ -781,17 +893,14 @@ impl ExecutionPlan for IndexedIcebergScanExec {
         }
         let query = self.query.clone();
         let table = self.table.clone();
-        let def = self.def.clone();
-        let keys = self.keys.clone();
+        let probes = self.probes.clone();
+        let combine = self.combine;
         let schema = self.schema.clone();
         let counters = self.counters.clone();
         let limit = self.limit;
         let fut = async move {
             let cols: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-            let r = query
-                .get_by_keys_on_with_limit(&table, Some(&def), &def.column, &keys, Some(&cols), limit)
-                .await
-                .map_err(df)?;
+            let r = query.get_probes(&table, &probes, combine, Some(&cols), limit).await.map_err(df)?;
             counters.record(&r.stats);
             let batches = r.batches.iter().map(|b| conform(b, &schema).map_err(df)).collect::<DFResult<Vec<_>>>()?;
             Ok::<_, DataFusionError>(futures::stream::iter(batches.into_iter().map(Ok)))

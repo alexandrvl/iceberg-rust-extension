@@ -23,7 +23,7 @@
 //! All commits that remove files go through a [`TableCommitter`] with
 //! `assert-ref-snapshot-id`, so concurrent writers turn into conflicts that are re-planned.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch};
@@ -48,6 +48,9 @@ use crate::snapshot::{DeleteFileKey, SnapshotBuilder};
 
 /// Files whose delete sets are resolved concurrently.
 const DELETE_RESOLVE_CONCURRENCY: usize = 16;
+
+/// Sibling index compactions and expirations polled at once. Each touches its own table.
+const INDEX_MAINT_CONCURRENCY: usize = 4;
 
 /// Result of [`Maintenance::compact_index`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -150,6 +153,26 @@ impl Maintenance {
     }
 
     // ---------------------------------------------------------------- index compaction
+
+    /// Rewrite every index of `base`, up to [`INDEX_MAINT_CONCURRENCY`] at a time.
+    /// Each index commits on its own; a conflict retries that index only.
+    pub async fn compact_indexes(&self, base: &TableIdent) -> Result<BTreeMap<String, IndexCompaction>> {
+        let names: Vec<String> = IndexManager::new(self.catalog.clone())
+            .list_indexes(base)
+            .await?
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        let results = futures::stream::iter(names)
+            .map(|name| async move {
+                let stats = self.compact_index(base, &name).await?;
+                Ok::<_, iceberg::Error>((name, stats))
+            })
+            .buffer_unordered(INDEX_MAINT_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(results.into_iter().collect())
+    }
 
     /// Rewrite index `name` of `base`, dropping entries that are dead at its synced snapshot.
     pub async fn compact_index(&self, base: &TableIdent, name: &str) -> Result<IndexCompaction> {
@@ -385,9 +408,14 @@ impl Maintenance {
             out.refreshed.push((def.name.clone(), r));
         }
         out.base_expired = expire(self.catalog.as_ref(), base, &opts).await?;
-        for def in mgr.list_indexes(base).await? {
-            out.index_expired += expire(self.catalog.as_ref(), &def.index_ident()?, &opts).await?;
-        }
+        let index_idents = mgr.list_indexes(base).await?.into_iter().map(|d| d.index_ident()).collect::<Result<Vec<_>>>()?;
+        let catalog = self.catalog.as_ref();
+        let opts = &opts;
+        out.index_expired = futures::stream::iter(index_idents)
+            .map(|ident| async move { expire(catalog, &ident, opts).await })
+            .buffer_unordered(INDEX_MAINT_CONCURRENCY)
+            .try_fold(0usize, |acc, n| async move { Ok(acc + n) })
+            .await?;
         // Defensive: an index whose synced snapshot vanished anyway (concurrent writer)
         // would only be served by scans; rebuild it now.
         let table = self.catalog.load_table(base).await?;

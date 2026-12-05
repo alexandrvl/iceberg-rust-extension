@@ -82,7 +82,9 @@ s.sql("DROP INDEX IF EXISTS idx_email ON ns.orders").await?;
 
 If you run `EXPLAIN` on an indexed query, the plan shows `IndexedIcebergScanExec`. Key filters on
 indexed columns are pushed down `Exact`, so a `LIMIT` reaches the scan (`limit=N` in the plan) and
-the lookup stops reading once it has enough rows.
+the lookup stops reading once it has enough rows. An `AND` of several indexed equalities probes
+the smaller side first and intersects when that side is wide. One `OR` across indexed columns
+unions those indexes (`combine=Or` in the plan).
 
 ## How it works
 

@@ -21,8 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
-use arrow_schema::SchemaRef as ArrowSchemaRef;
-use futures::TryStreamExt;
+use futures::{TryStreamExt, future::try_join_all};
 use iceberg::arrow::{ArrowFileReader, RecordBatchPartitionSplitter, schema_to_arrow_schema};
 use iceberg::expr::{Predicate, Reference};
 use iceberg::io::FileMetadata;
@@ -46,7 +45,7 @@ use crate::commit::{TableChange, TableCommitter, is_conflict};
 use crate::delete_writer::{FileDeletes, write_deletes};
 use crate::error::{ext, invalid, unexpected};
 use crate::manager::IndexEntryWriter;
-use crate::query::{CoveredCache, OUT_FILE, OUT_POS, lookup_impl, normalize_file_col};
+use crate::query::{CoveredCache, IndexCombine, IndexProbe, OUT_FILE, OUT_POS, lookup_impl, normalize_file_col};
 use crate::registry::{self, IndexDefinition};
 use crate::snapshot::SnapshotBuilder;
 
@@ -313,7 +312,12 @@ impl RowMutator {
                 let field_id = schema.field_by_name(column).ok_or_else(|| invalid(format!("column {column} not found")))?.id;
                 let def = indexes.values().find(|d| d.column_field_id == field_id && d.column == *column);
                 let proj: Vec<&str> = cols.iter().map(String::as_str).collect();
-                let r = lookup_impl(self.catalog.as_ref(), &self.cache, table, def, column, keys, Some(&proj), true, None).await?;
+                let probe = IndexProbe {
+                    column: column.clone(),
+                    keys: keys.clone(),
+                    def: def.cloned(),
+                };
+                let r = lookup_impl(self.catalog.as_ref(), &self.cache, table, &[probe], IndexCombine::And, Some(&proj), true, None).await?;
                 for b in r.batches {
                     sink(b)?;
                 }
@@ -345,16 +349,25 @@ pub(crate) async fn commit_with_indexes(
 ) -> Result<u64> {
     let new_seq = snap.sequence_number();
     let new_id = snap.snapshot_id();
+    let advancing: Vec<IndexDefinition> = indexes.values().filter(|def| def.synced_snapshot_id == Some(current_id)).cloned().collect();
+    // One read of each new data file projects every indexed column. The previous loop opened
+    // the file once per index.
+    let produced = if new_files.is_empty() || advancing.is_empty() {
+        Vec::new()
+    } else {
+        let tables = try_join_all(advancing.iter().map(|def| async {
+            let ident = def.index_ident()?;
+            catalog.load_table(&ident).await
+        }))
+        .await?;
+        let written = index_new_files_all(table, &advancing, &tables, new_files, new_seq).await?;
+        tables.into_iter().zip(written).collect::<Vec<_>>()
+    };
     let mut index_changes = Vec::new();
     let mut index_entries = 0;
-    for def in indexes.values() {
-        if def.synced_snapshot_id != Some(current_id) {
-            continue;
-        }
-        let mut def = def.clone();
-        if !new_files.is_empty() {
-            let index_table = catalog.load_table(&def.index_ident()?).await?;
-            let (files, n) = index_new_files(table, &index_table, &def, new_files, new_seq).await?;
+    let mut produced = produced.into_iter();
+    for mut def in advancing {
+        if let Some((index_table, (files, n))) = produced.next() {
             index_entries += n;
             if !files.is_empty() {
                 let mut isnap = SnapshotBuilder::new(&index_table);
@@ -426,40 +439,62 @@ pub(crate) async fn write_data_files(table: &Table, batches: Vec<RecordBatch>) -
     }
 }
 
-/// Index entries for freshly written (uncommitted) data files: read the key column straight
-/// from each Parquet file; the row ordinal is the position.
-async fn index_new_files(base: &Table, index_table: &Table, def: &IndexDefinition, files: &[DataFile], seq: i64) -> Result<(Vec<DataFile>, u64)> {
-    let arrow: ArrowSchemaRef = Arc::new(schema_to_arrow_schema(base.metadata().current_schema())?);
-    let key_field = arrow
-        .fields()
-        .iter()
-        .find(|f| field_id(f) == Some(def.column_field_id))
-        .ok_or_else(|| invalid(format!("indexed column {} not in schema", def.column)))?
-        .clone();
-    let key_schema = Arc::new(arrow_schema::Schema::new(vec![key_field]));
-    let mut writer = IndexEntryWriter::new(index_table)?;
+/// Index entries for freshly written data files. Each file is opened once and every indexed
+/// key column is projected from that read. The row ordinal in the file is the position.
+async fn index_new_files_all(
+    base: &Table,
+    defs: &[IndexDefinition],
+    index_tables: &[Table],
+    files: &[DataFile],
+    seq: i64,
+) -> Result<Vec<(Vec<DataFile>, u64)>> {
+    let mut writers = Vec::with_capacity(defs.len());
+    for index_table in index_tables {
+        writers.push(IndexEntryWriter::new(index_table)?);
+    }
     for f in files {
         let input = base.file_io().new_input(f.file_path())?;
         let reader = ArrowFileReader::new(FileMetadata { size: f.file_size_in_bytes() }, input.reader().await?);
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await.map_err(ext("open new data file"))?;
-        let root = builder
-            .schema()
-            .fields()
-            .iter()
-            .position(|x| field_id(x) == Some(def.column_field_id))
-            .ok_or_else(|| unexpected("indexed column missing in new data file"))?;
-        let mask = ProjectionMask::roots(builder.parquet_schema(), [root]);
+        let mut roots = Vec::with_capacity(defs.len());
+        for def in defs {
+            let root = builder
+                .schema()
+                .fields()
+                .iter()
+                .position(|x| field_id(x) == Some(def.column_field_id))
+                .ok_or_else(|| unexpected("indexed column missing in new data file"))?;
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
         let mut stream = builder.with_projection(mask).build().map_err(ext("read new data file"))?;
         let mut pos = 0i64;
-        while let Some(b) = stream.try_next().await.map_err(ext("read new data file"))? {
-            let n = b.num_rows();
-            let b = conform(&b, &key_schema)?;
+        while let Some(batch) = stream.try_next().await.map_err(ext("read new data file"))? {
+            let n = batch.num_rows();
+            if n == 0 {
+                continue;
+            }
             let paths: ArrayRef = Arc::new(StringArray::from(vec![f.file_path(); n]));
             let positions: ArrayRef = Arc::new(Int64Array::from_iter_values(pos..pos + n as i64));
             let seqs: ArrayRef = Arc::new(Int64Array::from(vec![seq; n]));
-            writer.write(b.column(0), paths, positions, seqs).await?;
+            for (writer, def) in writers.iter_mut().zip(defs) {
+                let key = batch
+                    .columns()
+                    .iter()
+                    .zip(batch.schema().fields())
+                    .find(|(_, field)| field_id(field) == Some(def.column_field_id))
+                    .map(|(col, _)| col.clone())
+                    .ok_or_else(|| unexpected("indexed column missing in new data file"))?;
+                writer.write(&key, paths.clone(), positions.clone(), seqs.clone()).await?;
+            }
             pos += n as i64;
         }
     }
-    writer.close().await
+    let mut out = Vec::with_capacity(writers.len());
+    for writer in writers {
+        out.push(writer.close().await?);
+    }
+    Ok(out)
 }

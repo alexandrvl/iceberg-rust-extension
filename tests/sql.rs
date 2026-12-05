@@ -276,11 +276,34 @@ async fn limit_is_pushed_into_indexed_scan() {
     assert_eq!(got.len(), 3);
     assert!(got.iter().all(|i| *i > 1000 && all.contains(i)), "{got:?}");
 
-    // Two indexed key filters: the one with fewer keys drives the lookup, the other is
-    // applied on top (it was claimed Exact).
+    // Two indexed key filters are both served in the leaf. The fewer-key side is probed
+    // first; a small hit set re-checks the other keys instead of opening the second index.
     collect(&s, "CREATE INDEX idx_id ON ns.orders (id)").await;
     let q = "SELECT id FROM ice.ns.orders WHERE email IN ('user7@example.com', 'user8@example.com') AND id IN (7, 1008, 5) LIMIT 5";
+    let plan = explain(&s, q).await;
+    assert!(
+        plan.contains("IndexedIcebergScanExec")
+            && plan.contains("combine=And")
+            && plan.contains("limit=5")
+            && plan.contains("idx_email")
+            && plan.contains("idx_id"),
+        "{plan}"
+    );
     assert_eq!(ids(&collect(&s, q).await), vec![7, 1008]);
     let q = "SELECT id, amount FROM ice.ns.orders WHERE id = 2007 AND email = 'user8@example.com'";
     assert!(collect(&s, q).await.iter().all(|b| b.num_rows() == 0));
+
+    // Cross-column OR unions both indexes and is Exact, so LIMIT enters the leaf.
+    // id 7 is user7, so it is not already in user8 (8, 1008, 2008).
+    let q = "SELECT id FROM ice.ns.orders WHERE id = 7 OR email = 'user8@example.com' LIMIT 3";
+    let plan = explain(&s, q).await;
+    assert!(
+        plan.contains("IndexedIcebergScanExec") && plan.contains("combine=Or") && plan.contains("limit=3"),
+        "{plan}"
+    );
+    let got = ids(&collect(&s, q).await);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(got.iter().all(|i| [7, 8, 1008, 2008].contains(i)), "{got:?}");
+    let q = "SELECT id FROM ice.ns.orders WHERE id = 7 OR email = 'user8@example.com'";
+    assert_eq!(ids(&collect(&s, q).await), vec![7, 8, 1008, 2008]);
 }

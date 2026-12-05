@@ -309,16 +309,27 @@ SQL / API Request: `WHERE email = 'alice@x.com'` (Optional `LIMIT N`)
 
 - **`IndexedCatalogProvider` / `IndexedSchemaProvider`.** These wrap the `iceberg-datafusion`
   providers and hide the index tables.
-- **`IndexedTableProvider`.** Uses an index for `col = lit`, `col IN (..)`, and an `OR` of those.
-  When several indexes apply, the one with the fewest keys wins. Otherwise the call is delegated to
-  `IcebergTableScan`.
-- **`LIMIT`.** Pure key filters on indexed columns are pushed down `Exact` (decided from the index
-  definitions when the provider is created); all other filters stay `Inexact`. With only `Exact`
-  filters DataFusion passes `limit` to `scan` and `IndexedIcebergScanExec` implements
-  `with_fetch`. The lookup re-checks keys exactly, stops point reads once it has `limit` rows
-  (dropping the stream cancels in-flight reads), and skips catch-up when it is not needed.
-  `Exact` filters the chosen lookup does not serve (a second indexed column, or an index dropped
-  after planning) are applied by a `FilterExec` that `scan` adds itself, with the limit above it. `EXPLAIN` shows `IndexedIcebergScanExec`, together with lookup metrics.
+- **`IndexedTableProvider`.** Uses an index for `col = lit`, `col IN (..)`, and an `OR` of those
+  on one column. An `AND` of several such filters probes the fewest keys first (column name
+  breaks a tie). At most 64 pointers and the other keys are re-checked on those rows, so a
+  point lookup does not open a second index. More than 64 and the other indexes are probed
+  together; pointer sets are intersected per file. A file a lagging index does not cover is
+  served from the indexes that do, and the missing key is re-checked. One cross-column `OR`
+  (`email = a OR id = 42`) unions both indexes, but only point-reads a file every probed index
+  covers. A side with more than 4096 index rows is not point-read: the lookup scans the planned
+  snapshot with the full predicate. An `OR` that includes a non-indexed predicate, or more than
+  one cross-column `OR`, is left to `IcebergTableScan`. `DELETE` / `UPDATE` still pick one index,
+  the fewest keys, and apply the rest as a row filter.
+- **`LIMIT`.** Pure key filters on indexed columns, including one cross-column `OR` of them, are
+  pushed down `Exact` (decided from the index definitions when the provider is created); all
+  other filters stay `Inexact`. With only `Exact` filters DataFusion passes `limit` to `scan`
+  and `IndexedIcebergScanExec` implements `with_fetch`. The lookup re-checks every probe before
+  a row counts toward the limit, stops point reads once it has `limit` rows (dropping the stream
+  cancels in-flight reads), and skips catch-up when it is not needed. An `Exact` filter the
+  lookup does not serve (an index dropped after planning, or a key filter beside a cross-column
+  `OR`) is applied by a `FilterExec` that `scan` adds itself, with the limit above it. `EXPLAIN`
+  shows `IndexedIcebergScanExec` (`combine=And` or `combine=Or`), together with lookup metrics
+  including `indexes_probed`.
 - **DDL.** DataFusion doesn't plan index DDL for external tables, so `IndexedSession::sql` parses
   the statement first and handles these itself:
   - `CREATE INDEX [IF NOT EXISTS] i ON t (c) WITH (buckets = N)`
@@ -738,8 +749,26 @@ The tests cover:
   ~2 µs once the plan is cached. The REST create request has no
   format-version field, so the test passes the `format-version` table property (without it,
   Polaris creates v2 tables)
+- multi-index (debug `cargo test`, `MemoryCatalog`, local FS, measured 2026-12-05 13:30 Europe/Tallinn):
+  an identity update of 4,000 rows with three indexes synced to that snapshot wrote 12,000 index
+  entries in 111 ms. That time includes rewriting the data files. Each new data file is opened
+  once and every indexed column is projected from that read; the entry count is still
+  `rows × indexes`. A separate earlier measurement of the per-index reopen loop (`write_rows` of
+  32,000 new rows, three indexes, 96,000 entries, one data file, no rewrite of a previous
+  generation) was 494 ms. The two writes are different APIs and different row counts, so they
+  are not a ratio. On the read side, `aa = 'a'` (200 hits) AND `id = 8` on 400 rows / 8 files
+  probed both indexes and point-read 1 row (`index_us` 10,620, `point_read_us` 487). The same
+  shape with the unique column ordered first probed one index. A one-column lookup still probes
+  one index.
 
 ### Still open
+- `DELETE` / `UPDATE` still use one index. A wide `AND` point-reads that index's hits and filters
+  the other keys afterward.
+- Index refresh stays one index at a time. Each refresh commits the base table's index property,
+  so refreshing siblings together would conflict. Compaction and snapshot expiry of sibling index
+  tables run up to 4 at a time.
+- A cross-column `OR` wider than 4096 index rows scans the planned snapshot. Two cross-column
+  `OR` filters in one query do too.
 - A cold 1-key lookup of a single-row-group file with no offset index (Trino 484 `optimize`)
   reads one footer more than a scan (~67 KB at 200k rows: 5.83 MB vs 5.76 MB). There is no page
   index to skip, so the data read cannot be smaller than the scan. Warm lookups on the cached

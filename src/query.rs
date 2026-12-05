@@ -21,11 +21,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{Array, Int64Array, RecordBatch};
+use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch};
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future::try_join_all};
 use iceberg::arrow::{ArrowReaderBuilder, schema_to_arrow_schema};
-use iceberg::expr::{Bind, BoundPredicate, Reference};
+use iceberg::expr::{Bind, BoundPredicate, Predicate, Reference};
 use iceberg::metadata_columns::{
     RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS, RESERVED_FIELD_ID_DELETE_FILE_PATH, get_metadata_field_id, is_metadata_column_name,
 };
@@ -38,7 +38,7 @@ use iceberg::table::Table;
 use iceberg::transform::create_transform_function;
 use iceberg::{Catalog, Result, Runtime, TableIdent};
 
-use crate::arrow_util::{conform, field_id, filter_by_keys, to_string_array};
+use crate::arrow_util::{conform, field_id, filter_by_keys, key_mask, to_string_array};
 use crate::deletes::{DeleteResolver, equality_field_ids, supports_point_read};
 use crate::error::{invalid, unexpected};
 use crate::manager::{covered_files, synced_is_ancestor};
@@ -84,6 +84,9 @@ pub struct LookupStats {
     /// fetch fewer bytes than a scan of that file. The lookup scans the cached plan and does
     /// not read the index.
     pub layout_scan: bool,
+    /// Index tables actually read. An `AND` stops after the first probe when that probe
+    /// already returned at most [`INTERSECT_MAX_POINTERS`] pointers.
+    pub indexes_probed: usize,
 }
 
 /// Result of a lookup.
@@ -162,10 +165,50 @@ impl IndexedQuery {
         lookup_with_limit(self.catalog.as_ref(), &self.cache, table, def, column, keys, projection, limit).await
     }
 
+    /// `AND` or `OR` of indexed equality probes on an already loaded table.
+    /// A single probe is the same lookup as [`Self::get_by_keys_on_with_limit`].
+    pub async fn get_probes(
+        &self,
+        table: &Table,
+        probes: &[IndexProbe],
+        combine: IndexCombine,
+        projection: Option<&[&str]>,
+        limit: Option<usize>,
+    ) -> Result<LookupResult> {
+        lookup_impl(self.catalog.as_ref(), &self.cache, table, probes, combine, projection, false, limit).await
+    }
+
     pub fn catalog(&self) -> &Arc<dyn Catalog> {
         &self.catalog
     }
 }
+
+/// One equality / `IN` probe. `def` is read when it is set and still an ancestor of the
+/// snapshot; otherwise the keys are only re-checked on rows the other probes found.
+#[derive(Debug, Clone)]
+pub struct IndexProbe {
+    pub column: String,
+    pub keys: Vec<Datum>,
+    pub def: Option<IndexDefinition>,
+}
+
+/// How several [`IndexProbe`]s combine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexCombine {
+    /// A row must match every probe. Pointer sets are intersected when the first probe is wide.
+    And,
+    /// A row may match any probe. Pointer sets are unioned.
+    Or,
+}
+
+/// An `AND` probe that already names at most this many pointers is point-read and the other
+/// keys are re-checked. Another index lookup costs a bucket read, which is more than filtering
+/// a few pages.
+pub const INTERSECT_MAX_POINTERS: usize = 64;
+
+/// An `OR` side with more pointers than this is not point-read. The lookup scans the snapshot
+/// with the full predicate instead of unioning a low-cardinality key.
+pub const UNION_MAX_POINTERS: usize = 4096;
 
 /// Core lookup on a loaded table, with an explicit (optional) index definition.
 pub async fn lookup(
@@ -177,7 +220,12 @@ pub async fn lookup(
     keys: &[Datum],
     projection: Option<&[&str]>,
 ) -> Result<LookupResult> {
-    lookup_impl(catalog, cache, table, def, column, keys, projection, false, None).await
+    let probe = IndexProbe {
+        column: column.to_string(),
+        keys: keys.to_vec(),
+        def: def.cloned(),
+    };
+    lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, None).await
 }
 
 /// [`lookup`] returning at most `limit` rows (any `limit` of them). Point reads stop once
@@ -193,7 +241,21 @@ pub async fn lookup_with_limit(
     projection: Option<&[&str]>,
     limit: Option<usize>,
 ) -> Result<LookupResult> {
-    lookup_impl(catalog, cache, table, def, column, keys, projection, false, limit).await
+    let probe = IndexProbe {
+        column: column.to_string(),
+        keys: keys.to_vec(),
+        def: def.cloned(),
+    };
+    lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, limit).await
+}
+
+/// Column resolved for one [`IndexProbe`], plus the definition when it may be read.
+struct ReadyProbe {
+    column: String,
+    keys: Vec<Datum>,
+    key_type: Type,
+    field_id: i32,
+    def: Option<IndexDefinition>,
 }
 
 /// Name of the row-position output columns of [`lookup_impl`] with `with_positions`.
@@ -207,28 +269,49 @@ pub(crate) async fn lookup_impl(
     catalog: &dyn Catalog,
     cache: &CoveredCache,
     table: &Table,
-    def: Option<&IndexDefinition>,
-    column: &str,
-    keys: &[Datum],
+    probes: &[IndexProbe],
+    combine: IndexCombine,
     projection: Option<&[&str]>,
     with_positions: bool,
     limit: Option<usize>,
 ) -> Result<LookupResult> {
+    if probes.is_empty() {
+        return Err(invalid("lookup has no probes"));
+    }
     let schema = table.metadata().current_schema().clone();
-    let key_field = schema
-        .field_by_name(column)
-        .ok_or_else(|| invalid(format!("column {column} not found")))?
-        .clone();
-    let key_type: Type = key_field.field_type.as_ref().clone();
+    let mut ready = Vec::with_capacity(probes.len());
+    for probe in probes {
+        let field = schema
+            .field_by_name(&probe.column)
+            .ok_or_else(|| invalid(format!("column {} not found", probe.column)))?
+            .clone();
+        let Type::Primitive(_) = field.field_type.as_ref() else {
+            return Err(invalid(format!("column {} is not a primitive", probe.column)));
+        };
+        let key_type = field.field_type.as_ref().clone();
+        let def = probe.def.clone().filter(|d| d.column == probe.column && d.column_field_id == field.id);
+        ready.push(ReadyProbe {
+            column: probe.column.clone(),
+            keys: probe.keys.clone(),
+            key_type,
+            field_id: field.id,
+            def,
+        });
+    }
+    if combine == IndexCombine::Or {
+        ready.retain(|p| !p.keys.is_empty());
+    }
 
-    // Output columns; the key column is always read for the re-check, then projected away.
+    // Output columns; every probe column is read for the re-check, then projected away.
     let out_cols: Vec<String> = match projection {
         Some(p) => p.iter().map(|s| s.to_string()).collect(),
         None => schema.as_struct().fields().iter().map(|f| f.name.clone()).collect(),
     };
     let mut read_cols = out_cols.clone();
-    if !read_cols.iter().any(|c| c == column) {
-        read_cols.push(column.to_string());
+    for probe in &ready {
+        if !read_cols.iter().any(|c| c == &probe.column) {
+            read_cols.push(probe.column.clone());
+        }
     }
     let read_schema = arrow_schema_for(table, &read_cols)?;
     let out_schema = arrow_schema_for(table, &out_cols)?;
@@ -248,18 +331,29 @@ pub(crate) async fn lookup_impl(
             stats,
         });
     };
-    if keys.is_empty() || limit == Some(0) {
+    let no_match = ready.is_empty() || (combine == IndexCombine::And && ready.iter().any(|p| p.keys.is_empty()));
+    if no_match || limit == Some(0) {
         return Ok(LookupResult {
             schema: out_schema_x,
             batches: vec![],
             stats,
         });
     }
-    let key_pred = Reference::new(column).is_in(keys.iter().cloned());
-
-    // Index unusable → plain filtered scan.
-    let usable = def.filter(|d| d.column_field_id == key_field.id && synced_is_ancestor(table, d, current.snapshot_id()));
-    let Some(def) = usable else {
+    for probe in &mut ready {
+        if let Some(def) = &probe.def
+            && !synced_is_ancestor(table, def, current.snapshot_id())
+        {
+            probe.def = None;
+        }
+    }
+    let key_pred = combine_predicate(&ready, combine);
+    // An OR is only indexed when every side has a usable index. An AND uses whatever
+    // indexes are usable and re-checks the rest.
+    let mut usable: Vec<usize> = ready.iter().enumerate().filter(|(_, p)| p.def.is_some()).map(|(i, _)| i).collect();
+    if combine == IndexCombine::Or && usable.len() != ready.len() {
+        usable.clear();
+    }
+    if usable.is_empty() {
         let stream = table
             .scan()
             .snapshot_id(current.snapshot_id())
@@ -270,9 +364,9 @@ pub(crate) async fn lookup_impl(
             .await?;
         let mut stream = stream;
         let mut batches = Vec::new();
-        let mut rows = 0;
+        let mut rows = 0usize;
         while let Some(b) = stream.try_next().await? {
-            let b = recheck(&normalize_file_col(&b)?, &read_schema_x, column, &key_type, keys)?;
+            let b = recheck_probes(&normalize_file_col(&b)?, &read_schema_x, &ready, combine)?;
             rows += b.num_rows();
             batches.push(b);
             if limit.is_some_and(|l| rows >= l) {
@@ -280,7 +374,7 @@ pub(crate) async fn lookup_impl(
             }
         }
         return finish(batches, &out_schema_x, stats, limit);
-    };
+    }
     // 1. The snapshot's unfiltered plan (cached per snapshot, see [`SnapshotPlan`]).
     // Built before the index read: a dominant file with no offset index is cheaper to scan
     // from this plan than to point-read after paying for the index.
@@ -289,57 +383,92 @@ pub(crate) async fn lookup_impl(
     let plan_started = Instant::now();
     let (snap_plan, plan_source) = cache.plan(table, &current).await?;
     let plan_us = plan_started.elapsed().as_micros() as u64;
+    stats.plan_cached = plan_source == PlanSource::Cached;
+    stats.plan_incremental = plan_source == PlanSource::Incremental;
+    stats.plan_us = plan_us;
+    let snap_schema = current.schema(table.metadata())?;
+    let field_ids = project_field_ids(&snap_schema, &plan_cols)?;
+    let bound_pred = key_pred.bind(snap_schema, true)?;
+    let retarget = |t: &FileScanTask| retarget_task(t, &field_ids, &bound_pred);
     if !snap_plan.point_selective {
-        stats.plan_cached = plan_source == PlanSource::Cached;
-        stats.plan_incremental = plan_source == PlanSource::Incremental;
-        stats.plan_us = plan_us;
         stats.layout_scan = true;
-        let snap_schema = current.schema(table.metadata())?;
-        let field_ids = project_field_ids(&snap_schema, &plan_cols)?;
-        let bound_pred = key_pred.bind(snap_schema, true)?;
-        let tasks = snap_plan
-            .tasks
-            .values()
-            .map(|t| retarget_task(t, &field_ids, &bound_pred))
-            .collect::<Result<Vec<_>>>()?;
+        let tasks = snap_plan.tasks.values().map(retarget).collect::<Result<Vec<_>>>()?;
         stats.scan_routed_files = tasks.len();
-        let scan_started = Instant::now();
-        let mut stream = read_tasks(table, tasks)?;
-        let mut batches = Vec::new();
-        let mut rows = 0usize;
-        while let Some(b) = stream.try_next().await? {
-            let b = recheck(&normalize_file_col(&b)?, &read_schema_x, column, &key_type, keys)?;
-            rows += b.num_rows();
-            batches.push(b);
-            if limit.is_some_and(|l| rows >= l) {
-                break;
-            }
-        }
-        stats.data_scan_us = scan_started.elapsed().as_micros() as u64;
+        let (batches, scan_us) = scan_recheck(table, tasks, &ready, combine, &read_schema_x, limit).await?;
+        stats.data_scan_us = scan_us;
         stats.footer_hits = cache.metadata.hits().saturating_sub(footer_hits_before);
         stats.footer_misses = cache.metadata.misses().saturating_sub(footer_misses_before);
         return finish(batches, &out_schema_x, stats, limit);
     }
 
-    stats.used_index = true;
-    // 2. Index pointers. Overlaps nothing here: the plan is already done, and skipping it
-    // above is what keeps a non-selective layout from reading the index at all.
+    usable.sort_by(|&a, &b| ready[a].keys.len().cmp(&ready[b].keys.len()).then(ready[a].column.cmp(&ready[b].column)));
+    // 2. Index pointers. The first probe decides whether another index is worth reading.
     let index_started = Instant::now();
-    let (pointers, index_plan_cached) = index_pointers(catalog, cache, table, def, keys).await?;
-    let index_us = index_started.elapsed().as_micros() as u64;
-    let covered = cache.covered(table, def).await?;
-    stats.plan_cached = plan_source == PlanSource::Cached;
-    stats.plan_incremental = plan_source == PlanSource::Incremental;
-    stats.index_plan_cached = index_plan_cached;
-    stats.plan_us = plan_us;
-    stats.index_us = index_us;
+    let cap = if combine == IndexCombine::Or { Some(UNION_MAX_POINTERS) } else { None };
+    let mut loaded: Vec<Option<LoadedProbe>> = (0..ready.len()).map(|_| None).collect();
+    let first = usable[0];
+    let first_probe = load_probe(catalog, cache, table, ready[first].def.as_ref().unwrap(), &ready[first].keys, cap).await?;
+    let mut overflow = first_probe.overflow;
+    loaded[first] = Some(first_probe);
+    stats.indexes_probed = 1;
+    let probe_rest = match combine {
+        IndexCombine::And => loaded[first].as_ref().is_some_and(|p| p.rows() > INTERSECT_MAX_POINTERS),
+        IndexCombine::Or => !overflow,
+    };
+    if probe_rest && usable.len() > 1 {
+        let rest: Vec<usize> = usable.iter().copied().skip(1).collect();
+        let more = try_join_all(
+            rest.iter()
+                .map(|&i| load_probe(catalog, cache, table, ready[i].def.as_ref().unwrap(), &ready[i].keys, cap)),
+        )
+        .await?;
+        for (i, probe) in rest.into_iter().zip(more) {
+            overflow |= probe.overflow;
+            loaded[i] = Some(probe);
+            stats.indexes_probed += 1;
+        }
+    }
+    stats.index_us = index_started.elapsed().as_micros() as u64;
+    if overflow {
+        // A disjunct matched too many rows to point-read. Scan the planned files instead.
+        let tasks = snap_plan.tasks.values().map(retarget).collect::<Result<Vec<_>>>()?;
+        stats.scan_routed_files = tasks.len();
+        let (batches, scan_us) = scan_recheck(table, tasks, &ready, combine, &read_schema_x, limit).await?;
+        stats.data_scan_us = scan_us;
+        stats.footer_hits = cache.metadata.hits().saturating_sub(footer_hits_before);
+        stats.footer_misses = cache.metadata.misses().saturating_sub(footer_misses_before);
+        return finish(batches, &out_schema_x, stats, limit);
+    }
+    let mut kept: Option<usize> = None;
+    if combine == IndexCombine::And
+        && let Some((keep, n)) = loaded
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.as_ref().map(|p| (i, p.rows())))
+            .min_by_key(|(_, n)| *n)
+        && n <= INTERSECT_MAX_POINTERS
+    {
+        kept = Some(keep);
+        for (i, slot) in loaded.iter_mut().enumerate() {
+            if i != keep {
+                *slot = None;
+            }
+        }
+    }
+    let active: Vec<LoadedProbe> = loaded.into_iter().flatten().collect();
+    stats.used_index = true;
+    stats.index_plan_cached = active.iter().all(|p| p.plan_cached);
+    let (pointers, covered) = take_pointers(active, combine);
     stats.index_hits = pointers.values().map(|s| s.len()).sum();
-    // Tasks are retargeted to this lookup's projection and key predicate, so fallback and
-    // catch-up reads keep row-group/page pruning and the row filter.
-    let snap_schema = current.schema(table.metadata())?;
-    let field_ids = project_field_ids(&snap_schema, &plan_cols)?;
-    let bound_pred = key_pred.bind(snap_schema, true)?;
-    let retarget = |t: &FileScanTask| retarget_task(t, &field_ids, &bound_pred);
+    // Route page-vs-scan estimates on the probe whose pointers we kept, or the fewest-key probe
+    // when several sets were intersected or unioned.
+    let drive_i = kept.unwrap_or(usable[0]);
+    let key_field = schema
+        .field_by_id(ready[drive_i].field_id)
+        .ok_or_else(|| unexpected("probe field missing"))?
+        .clone();
+    let route_keys = ready[drive_i].keys.clone();
+    let keys: &[Datum] = &route_keys;
 
     // 3. Each candidate file is served by exactly one path: point read (covered files) or
     // filtered scan (uncovered = catch-up, or not point-readable). Pointers into uncovered
@@ -440,7 +569,7 @@ pub(crate) async fn lookup_impl(
             PointRead::Rows(b) => {
                 stats.point_read_files += 1;
                 for b in b {
-                    let b = recheck(&b, &read_schema_x, column, &key_type, keys)?;
+                    let b = recheck_probes(&b, &read_schema_x, &ready, combine)?;
                     rows += b.num_rows();
                     batches.push(b);
                 }
@@ -474,27 +603,29 @@ pub(crate) async fn lookup_impl(
     let catchup: Vec<FileScanTask> = if uncovered.is_empty() {
         vec![]
     } else {
-        let bounds = snap_plan.column_bounds(table, key_field.id).await?;
+        let mut bounds = Vec::with_capacity(ready.len());
+        for probe in &ready {
+            bounds.push(snap_plan.column_bounds(table, probe.field_id).await?);
+        }
         uncovered
             .into_iter()
-            .filter(|t| may_contain(&bounds, t.data_file_path(), keys))
+            .filter(|t| {
+                let path = t.data_file_path();
+                match combine {
+                    IndexCombine::And => bounds.iter().zip(&ready).all(|(b, p)| may_contain(b, path, &p.keys)),
+                    IndexCombine::Or => bounds.iter().zip(&ready).any(|(b, p)| may_contain(b, path, &p.keys)),
+                }
+            })
             .map(retarget)
             .collect::<Result<_>>()?
     };
     stats.catchup_files = catchup.len();
     fallback.extend(catchup);
     if !fallback.is_empty() {
-        let scan_started = Instant::now();
-        let mut stream = read_tasks(table, fallback)?;
-        while let Some(b) = stream.try_next().await? {
-            let b = recheck(&normalize_file_col(&b)?, &read_schema_x, column, &key_type, keys)?;
-            rows += b.num_rows();
-            batches.push(b);
-            if enough(rows) {
-                break;
-            }
-        }
-        stats.data_scan_us = scan_started.elapsed().as_micros() as u64;
+        let left = limit.map(|l| l.saturating_sub(rows));
+        let (more, scan_us) = scan_recheck(table, fallback, &ready, combine, &read_schema_x, left).await?;
+        batches.extend(more);
+        stats.data_scan_us = scan_us;
     }
     stats.footer_hits = cache.metadata.hits().saturating_sub(footer_hits_before);
     stats.footer_misses = cache.metadata.misses().saturating_sub(footer_misses_before);
@@ -1326,9 +1457,68 @@ fn retarget_task(t: &FileScanTask, field_ids: &[i32], pred: &BoundPredicate) -> 
     )
 }
 
-/// Exact key re-check of fetched rows, conformed to `read_schema`.
-fn recheck(b: &RecordBatch, read_schema: &ArrowSchemaRef, column: &str, key_type: &Type, keys: &[Datum]) -> Result<RecordBatch> {
-    filter_by_keys(&conform(b, read_schema)?, column, key_type, keys)
+/// Re-check every probe. `And` keeps the intersection; `Or` keeps a row that matches any probe.
+fn recheck_probes(batch: &RecordBatch, read_schema: &ArrowSchemaRef, probes: &[ReadyProbe], combine: IndexCombine) -> Result<RecordBatch> {
+    let batch = conform(batch, read_schema)?;
+    if probes.len() == 1 {
+        let p = &probes[0];
+        return filter_by_keys(&batch, &p.column, &p.key_type, &p.keys);
+    }
+    match combine {
+        IndexCombine::And => {
+            let mut batch = batch;
+            for p in probes {
+                batch = filter_by_keys(&batch, &p.column, &p.key_type, &p.keys)?;
+            }
+            Ok(batch)
+        }
+        IndexCombine::Or => {
+            let mut keep = vec![false; batch.num_rows()];
+            for p in probes {
+                let mask = key_mask(&batch, &p.column, &p.key_type, &p.keys)?;
+                for (i, v) in mask.iter().enumerate() {
+                    if v == Some(true) {
+                        keep[i] = true;
+                    }
+                }
+            }
+            let mask: BooleanArray = keep.into_iter().map(Some).collect();
+            arrow_select::filter::filter_record_batch(&batch, &mask).map_err(crate::error::ext("filter batch"))
+        }
+    }
+}
+
+fn combine_predicate(probes: &[ReadyProbe], combine: IndexCombine) -> Predicate {
+    let mut preds = probes.iter().map(|p| Reference::new(&p.column).is_in(p.keys.iter().cloned()));
+    let first = preds.next().expect("lookup has no probes");
+    match combine {
+        IndexCombine::And => preds.fold(first, Predicate::and),
+        IndexCombine::Or => preds.fold(first, Predicate::or),
+    }
+}
+
+/// Read planned tasks and re-check probes. Returns batches and the scan time in microseconds.
+async fn scan_recheck(
+    table: &Table,
+    tasks: Vec<FileScanTask>,
+    probes: &[ReadyProbe],
+    combine: IndexCombine,
+    read_schema: &ArrowSchemaRef,
+    limit: Option<usize>,
+) -> Result<(Vec<RecordBatch>, u64)> {
+    let started = Instant::now();
+    let mut stream = read_tasks(table, tasks)?;
+    let mut batches = Vec::new();
+    let mut rows = 0usize;
+    while let Some(b) = stream.try_next().await? {
+        let b = recheck_probes(&normalize_file_col(&b)?, read_schema, probes, combine)?;
+        rows += b.num_rows();
+        batches.push(b);
+        if limit.is_some_and(|l| rows >= l) {
+            break;
+        }
+    }
+    Ok((batches, started.elapsed().as_micros() as u64))
 }
 
 /// Project re-checked batches to the output schema, dropping empty ones and cutting at `limit`.
@@ -1355,44 +1545,169 @@ fn finish(batches: Vec<RecordBatch>, out_schema: &ArrowSchemaRef, stats: LookupS
     })
 }
 
+/// Pointers from one index probe, plus whether the read stopped early.
+struct LoadedProbe {
+    pointers: BTreeMap<String, BTreeSet<i64>>,
+    covered: Arc<HashSet<String>>,
+    plan_cached: bool,
+    overflow: bool,
+}
+
+impl LoadedProbe {
+    fn rows(&self) -> usize {
+        self.pointers.values().map(|s| s.len()).sum()
+    }
+}
+
+async fn load_probe(
+    catalog: &dyn Catalog,
+    cache: &CoveredCache,
+    table: &Table,
+    def: &IndexDefinition,
+    keys: &[Datum],
+    max_pointers: Option<usize>,
+) -> Result<LoadedProbe> {
+    let (pointers, plan_cached, overflow) = index_pointers(catalog, cache, table, def, keys, max_pointers).await?;
+    let covered = cache.covered(table, def).await?;
+    Ok(LoadedProbe {
+        pointers,
+        covered,
+        plan_cached,
+        overflow,
+    })
+}
+
+/// One probe is moved out unchanged. Several probes become the intersection (`And`) or the
+/// union (`Or`) over files every probed index covers.
+fn take_pointers(mut probed: Vec<LoadedProbe>, combine: IndexCombine) -> (BTreeMap<String, BTreeSet<i64>>, HashSet<String>) {
+    if probed.len() == 1 {
+        let one = probed.pop().unwrap();
+        return (one.pointers, one.covered.as_ref().clone());
+    }
+    match combine {
+        IndexCombine::And => merge_and(&probed),
+        IndexCombine::Or => merge_or(&probed),
+    }
+}
+
+fn merge_and(probed: &[LoadedProbe]) -> (BTreeMap<String, BTreeSet<i64>>, HashSet<String>) {
+    let mut covered = HashSet::new();
+    for p in probed {
+        covered.extend(p.covered.iter().cloned());
+    }
+    let mut paths = BTreeSet::new();
+    for p in probed {
+        paths.extend(p.pointers.keys().cloned());
+    }
+    let mut pointers = BTreeMap::new();
+    for path in paths {
+        if !covered.contains(&path) {
+            let mut acc = BTreeSet::new();
+            for p in probed {
+                if let Some(set) = p.pointers.get(&path) {
+                    acc.extend(set.iter().copied());
+                }
+            }
+            if !acc.is_empty() {
+                pointers.insert(path, acc);
+            }
+            continue;
+        }
+        let mut acc: Option<BTreeSet<i64>> = None;
+        for p in probed {
+            if !p.covered.contains(&path) {
+                continue;
+            }
+            let set = p.pointers.get(&path).cloned().unwrap_or_default();
+            acc = Some(match acc {
+                None => set,
+                Some(prev) => prev.intersection(&set).copied().collect(),
+            });
+            if acc.as_ref().is_some_and(|s| s.is_empty()) {
+                acc = None;
+                break;
+            }
+        }
+        if let Some(set) = acc.filter(|s| !s.is_empty()) {
+            pointers.insert(path, set);
+        }
+    }
+    (pointers, covered)
+}
+
+fn merge_or(probed: &[LoadedProbe]) -> (BTreeMap<String, BTreeSet<i64>>, HashSet<String>) {
+    let mut covered: Option<HashSet<String>> = None;
+    for p in probed {
+        let set: HashSet<String> = p.covered.iter().cloned().collect();
+        covered = Some(match covered {
+            None => set,
+            Some(prev) => prev.intersection(&set).cloned().collect(),
+        });
+    }
+    let covered = covered.unwrap_or_default();
+    let mut paths = BTreeSet::new();
+    for p in probed {
+        paths.extend(p.pointers.keys().cloned());
+    }
+    let mut pointers = BTreeMap::new();
+    for path in paths {
+        if !covered.contains(&path) {
+            continue;
+        }
+        let mut acc = BTreeSet::new();
+        for p in probed {
+            if let Some(set) = p.pointers.get(&path) {
+                acc.extend(set.iter().copied());
+            }
+        }
+        if !acc.is_empty() {
+            pointers.insert(path, acc);
+        }
+    }
+    (pointers, covered)
+}
+
 /// Read pointers for `keys` from the index table: `file_path -> {pos}`.
 /// Uses the cached index table handle; a cached handle may point at index files that index
 /// compaction replaced and expiry deleted since, so a failed read is retried once on a fresh load.
+/// `max_pointers` stops the read once more than that many index rows were seen (`overflow`).
 async fn index_pointers(
     catalog: &dyn Catalog,
     cache: &CoveredCache,
     table: &Table,
     def: &IndexDefinition,
     keys: &[Datum],
-) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool)> {
+    max_pointers: Option<usize>,
+) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool, bool)> {
     let (index_table, cached) = cache.index_table(catalog, table, def).await?;
     let key = index_cache_key(table, def);
-    match read_index_pointers(cache, &index_table, def, key.as_ref(), keys).await {
+    match read_index_pointers(cache, &index_table, def, key.as_ref(), keys, max_pointers).await {
         Err(_) if cached => {
             cache.forget_index_table(table, def);
             let (fresh, _) = cache.index_table(catalog, table, def).await?;
             let key = index_cache_key(table, def);
-            read_index_pointers(cache, &fresh, def, key.as_ref(), keys).await
+            read_index_pointers(cache, &fresh, def, key.as_ref(), keys, max_pointers).await
         }
         other => other,
     }
 }
 
-/// `(pointers, index plan was cached)`. The plan is the full file list; only the buckets
-/// `keys` hash to are opened, and the key predicate prunes pages inside those files.
+/// `(pointers, index plan was cached, overflow)`. The plan is the full file list; only the
+/// buckets `keys` hash to are opened, and the key predicate prunes pages inside those files.
 async fn read_index_pointers(
     cache: &CoveredCache,
     index_table: &Table,
     def: &IndexDefinition,
     key: Option<&CoveredKey>,
     keys: &[Datum],
-) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool)> {
+    max_pointers: Option<usize>,
+) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool, bool)> {
     let (tasks, plan_cached) = match key {
         Some(key) => cache.index_tasks(index_table, key).await?,
         None => (Arc::new(plan_index_tasks(index_table).await?), false),
     };
-    let pointers = pointers_from_tasks(index_table, def, &tasks, keys).await?;
-    Ok((pointers, plan_cached))
+    let (pointers, overflow) = pointers_from_tasks(index_table, def, &tasks, keys, max_pointers).await?;
+    Ok((pointers, plan_cached, overflow))
 }
 
 async fn plan_index_tasks(index_table: &Table) -> Result<Vec<FileScanTask>> {
@@ -1410,10 +1725,16 @@ async fn plan_index_tasks(index_table: &Table) -> Result<Vec<FileScanTask>> {
         .await
 }
 
-async fn pointers_from_tasks(index_table: &Table, def: &IndexDefinition, tasks: &[FileScanTask], keys: &[Datum]) -> Result<BTreeMap<String, BTreeSet<i64>>> {
+async fn pointers_from_tasks(
+    index_table: &Table,
+    def: &IndexDefinition,
+    tasks: &[FileScanTask],
+    keys: &[Datum],
+    max_pointers: Option<usize>,
+) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool)> {
     let mut out: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     if tasks.is_empty() {
-        return Ok(out);
+        return Ok((out, false));
     }
     let buckets = key_buckets(def.buckets, keys)?;
     let schema = index_table.metadata().current_schema().clone();
@@ -1424,9 +1745,10 @@ async fn pointers_from_tasks(index_table: &Table, def: &IndexDefinition, tasks: 
         .map(|task| retarget_task(task, &[FIELD_FILE, FIELD_POS], &predicate))
         .collect::<Result<Vec<_>>>()?;
     if selected.is_empty() {
-        return Ok(out);
+        return Ok((out, false));
     }
     let mut stream = read_tasks(index_table, selected)?;
+    let mut seen = 0usize;
     while let Some(batch) = stream.try_next().await? {
         let files = to_string_array(batch.column_by_name(COL_FILE).ok_or_else(|| unexpected("file_path"))?)?;
         let pos = batch
@@ -1436,10 +1758,14 @@ async fn pointers_from_tasks(index_table: &Table, def: &IndexDefinition, tasks: 
         for i in 0..batch.num_rows() {
             if files.is_valid(i) {
                 out.entry(files.value(i).to_string()).or_default().insert(pos.value(i));
+                seen += 1;
+                if max_pointers.is_some_and(|m| seen > m) {
+                    return Ok((out, true));
+                }
             }
         }
     }
-    Ok(out)
+    Ok((out, false))
 }
 
 /// Bucket ids of `keys`, or `None` when a key cannot be bucketed and every index file must
