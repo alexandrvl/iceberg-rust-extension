@@ -411,3 +411,49 @@ async fn empty_base_table_index() {
     assert_eq!((r.stats.catchup_files, r.stats.index_hits), (0, 1));
     assert_eq!(ids(&r.batches), vec![1]);
 }
+
+async fn index_data_files(env: &Env, name: &str) -> usize {
+    let defs = IndexManager::new(env.catalog.clone()).list_indexes(&env.ident).await.unwrap();
+    let def = defs.into_iter().find(|d| d.name == name).unwrap();
+    let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
+    let tasks: Vec<_> = idx.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    tasks
+        .iter()
+        .map(|t| t.data_file_path().to_string())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+/// Repeated appends leave many index files in each bucket. A multi-key lookup, including a
+/// miss, still matches a plain scan. The per-bucket predicate is what keeps that read from
+/// cloning the full key set onto every file.
+#[tokio::test]
+async fn many_uncompacted_index_files_match_scan() {
+    let env = setup().await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    append(&env, 0..40, 40).await;
+    mgr.create_index(
+        &env.ident,
+        "idx_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for i in 0..12 {
+        let start = 40 + i * 30;
+        append(&env, start..start + 30, 30).await;
+        mgr.refresh_index(&env.ident, "idx_email").await.unwrap();
+    }
+    let files = index_data_files(&env, "idx_email").await;
+    assert!(files > 8, "index files = {files}");
+    let q = IndexedQuery::new(env.catalog.clone());
+    let k = ["user7@example.com", "user40@example.com", "missing@example.com"];
+    let r = q.get_by_keys(&env.ident, "email", &keys(&k), None).await.unwrap();
+    assert!(r.stats.used_index, "{:?}", r.stats);
+    assert!(r.stats.index_hits > 0, "{:?}", r.stats);
+    assert_eq!(ids(&r.batches), scan_ids(&env, &k).await);
+}

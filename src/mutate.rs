@@ -193,6 +193,13 @@ impl RowMutator {
         &self.catalog
     }
 
+    /// Whether a cached index plan for this base table has a bucket with more than `limit`
+    /// files. A miss is false and does not read manifests.
+    #[cfg(feature = "server")]
+    pub(crate) fn cached_index_bucket_over(&self, base_uuid: &str, limit: usize) -> bool {
+        self.cache.cached_index_bucket_over(base_uuid, limit)
+    }
+
     /// DELETE. With a `filter`, rows passed to it carry all table columns; use
     /// [`Self::delete_with_filter_columns`] to read only the columns the filter needs.
     pub async fn delete(&self, ident: &TableIdent, selection: Selection, filter: Option<RowFilter>) -> Result<MutationOutcome> {

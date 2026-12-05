@@ -501,8 +501,8 @@ indexes collect dead entries.
     been rewritten.
   - **Pointer remap:** synced indexes get entries for the new files in the same commit.
 - **`compact_index`** rewrites the index table, keeping only entries that are live at the synced
-  snapshot. Files with equality deletes keep all their entries. If nothing is dead, it makes no
-  commit.
+  snapshot. Files with equality deletes keep all their entries. It makes no commit when nothing
+  is dead and no bucket has more than `INDEX_BUCKET_FILE_LIMIT` (8) files.
 - **`expire_snapshots`** refreshes all indexes first, then expires snapshots on the base and index
   tables. Any index whose synced snapshot disappeared is rebuilt.
 - **`remove_orphan_files`** deletes files under the base and index table locations that no
