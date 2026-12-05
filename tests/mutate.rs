@@ -610,8 +610,9 @@ async fn plan_cache_matches_scan(version: FormatVersion) {
 
     // Append (index lags): new snapshot misses, new rows are found by catch-up.
     append(&env, 3000..4000, 1000).await;
+    // The plan is built incrementally from the cached parent plan (append-only chain).
     let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
-    assert!(!r.stats.plan_cached, "{:?}", r.stats);
+    assert!(!r.stats.plan_cached && r.stats.plan_incremental, "{:?}", r.stats);
     assert_eq!(r.stats.catchup_files, 1, "{:?}", r.stats);
     assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user7@example.com"])).await);
     assert_eq!(rows(&r.batches).len(), 4);
@@ -623,14 +624,34 @@ async fn plan_cache_matches_scan(version: FormatVersion) {
         .await
         .unwrap();
     assert_eq!(o.rows, 1);
+    // A delete in the chain forces a full plan (deletes must be attached to old tasks).
     let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
-    assert!(!r.stats.plan_cached, "{:?}", r.stats);
+    assert!(!r.stats.plan_cached && !r.stats.plan_incremental, "{:?}", r.stats);
     assert_eq!(r.stats.stale_pointers, 0, "{:?}", r.stats);
     assert_eq!(rows(&r.batches), vec![(7, 70), (2007, 20070), (3007, 30070)]);
     assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user7@example.com"])).await);
     let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
     assert!(r.stats.plan_cached, "{:?}", r.stats);
     assert_eq!(rows(&r.batches), vec![(7, 70), (2007, 20070), (3007, 30070)]);
+
+    // Two appends after a cached plan whose key bounds were loaded: the incremental plan
+    // keeps the deletes of old files, carries the bounds over, and prunes catch-up by them.
+    append(&env, 4000..5000, 1000).await;
+    let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await; // loads bounds
+    assert!(r.stats.plan_incremental, "{:?}", r.stats);
+    append(&env, 5000..6000, 1000).await;
+    append(&env, 6000..7000, 1000).await;
+    let r = get(vec!["user7@example.com", "user8@example.com"], None).await;
+    assert!(r.stats.plan_incremental, "{:?}", r.stats);
+    assert_eq!(r.stats.catchup_files, 3, "{:?}", r.stats);
+    assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user7@example.com", "user8@example.com"])).await);
+    assert!(!rows(&r.batches).contains(&(1007, 10070)));
+    // Full plan of the same snapshot on a fresh engine returns the same rows.
+    let fresh = IndexedQuery::new(env.catalog.clone());
+    let d = [Datum::string("user7@example.com"), Datum::string("user8@example.com")];
+    let f = fresh.get_by_keys(&env.ident, "email", &d, None).await.unwrap();
+    assert!(!f.stats.plan_incremental, "{:?}", f.stats);
+    assert_eq!(rows(&f.batches), rows(&r.batches));
 }
 
 #[tokio::test]

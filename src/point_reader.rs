@@ -180,12 +180,14 @@ pub async fn should_scan(
         return Ok(false);
     }
     let (_, meta) = open(file_io, path, file_size, cache).await?;
-    let Some(roots) = project(meta.schema(), target) else { return Ok(false) };
+    if project(meta.schema(), target).is_none() {
+        return Ok(false);
+    }
     let Some(key_root) = meta.schema().fields().iter().position(|f| field_id(f) == Some(route.key_field_id)) else {
         return Ok(false);
     };
     let sel = select(meta.metadata(), positions);
-    Ok(!sel.row_groups.is_empty() && prefer_scan(meta.metadata(), &roots, key_root, &sel, route))
+    Ok(!sel.row_groups.is_empty() && prefer_scan(meta.metadata(), key_root, &sel, route))
 }
 
 /// Opens `path` and returns its reader metadata, from `cache` when present.
@@ -195,7 +197,12 @@ async fn open(file_io: &FileIO, path: &str, file_size: u64, cache: Option<&Metad
     if let Some(m) = cache.and_then(|c| c.get(path)) {
         return Ok((reader, m));
     }
-    let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+    // Only the offset index (page locations) is used: row selection and the routing estimate
+    // need no page min/max, and the column index of a string key column is often the larger
+    // half of the page index on a cold read.
+    let options = ArrowReaderOptions::new()
+        .with_column_index_policy(PageIndexPolicy::Skip)
+        .with_offset_index_policy(PageIndexPolicy::Optional);
     let m = ArrowReaderMetadata::load_async(&mut reader, options)
         .await
         .map_err(ext("open parquet data file"))?;
@@ -296,11 +303,17 @@ fn may_contain(stats: Option<&Statistics>, keys: &[Datum]) -> bool {
     }
 }
 
-/// Estimated bytes of a point read (distinct pages holding the positions, all projected leaf
-/// columns; a whole chunk when there is no offset index) versus the key column of the row
-/// groups a filtered scan cannot prune by min/max (a lower bound of the scan's reads: it
-/// ignores bloom filters and the matching pages of the other columns).
-fn prefer_scan(meta: &ParquetMetaData, roots: &[usize], key_root: usize, sel: &SelectionPlan, route: ScanRouting<'_>) -> bool {
+/// Compares the key-column bytes of both paths: the point read's distinct key pages holding
+/// the positions (a whole chunk when there is no offset index) versus the key column of the
+/// row groups a filtered scan cannot prune by min/max.
+///
+/// The other projected columns cancel out: the scan has to read at least the pages that hold
+/// the matching rows, which are exactly the pages the point read fetches (whole chunks of the
+/// same row groups when there is no offset index). Counting them only on the point side made
+/// files without a small-page offset index (Trino's layout) always route to the scan, which
+/// then read more than the point read would have. The scan side stays a lower bound (it
+/// ignores bloom filters and page-level pruning).
+fn prefer_scan(meta: &ParquetMetaData, key_root: usize, sel: &SelectionPlan, route: ScanRouting<'_>) -> bool {
     let schema = meta.file_metadata().schema_descr();
     let offsets = meta.offset_index();
     let leaf_root: Vec<usize> = (0..schema.num_columns()).map(|l| schema.get_column_root_idx(l)).collect();
@@ -315,8 +328,7 @@ fn prefer_scan(meta: &ParquetMetaData, roots: &[usize], key_root: usize, sel: &S
     for (&rg, rel) in sel.row_groups.iter().zip(&sel.per_rg) {
         let rg_meta = meta.row_group(rg);
         for (leaf, col) in rg_meta.columns().iter().enumerate() {
-            let root = leaf_root[leaf];
-            if !roots.contains(&root) && root != key_root {
+            if leaf_root[leaf] != key_root {
                 continue;
             }
             let pages = offsets.and_then(|o| o.get(rg)).and_then(|r| r.get(leaf)).map(|o| o.page_locations());

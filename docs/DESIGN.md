@@ -248,7 +248,18 @@ The tests cover:
   lookup's projection and bound key predicate (the `FileScanTask` builder is public; its fields
   are not), and catch-up files are pruned locally from the key column's bounds. Pointer liveness
   is checked against the unpruned plan, so `stale_pointers` counts only files that left the
-  snapshot (`LookupStats::plan_cached`; `tests/mutate.rs` `plan_cache_*`)
+  snapshot (`LookupStats::plan_cached`; `tests/mutate.rs` `plan_cache_*`). A miss whose cached
+  plan belongs to an ancestor reached only through `append` snapshots (same schema and name
+  mapping, at most 32 steps) is built incrementally: the parent's tasks plus the `ADDED` entries
+  of the manifests those appends wrote, with no deletes on the new tasks (appends add none, and
+  older deletes never apply to newer data), and loaded key bounds carried over
+  (`LookupStats::plan_incremental`). Any other operation in the chain falls back to a full plan
+- routing estimate compares key-column bytes only (point-read key pages, or whole key chunks
+  without an offset index, against the scan's unpruned key chunks): the other projected columns
+  cost both paths the same matching pages, so counting them only on the point side routed files
+  without a small-page offset index (Trino's layout) to a scan that read more. Footers are loaded
+  with the offset index only (the column index is unused), which cuts the fixed cold cost
+  (`tests/index_core.rs` `routing_without_offset_index_keeps_point_read`)
 - e2e (`tests/e2e_trino.rs`, SeaweedFS + Polaris + Trino 484) on v2 and v3: Trino INSERT/DELETE/
   UPDATE row counts, Trino UPDATE of non-key and key columns against a lagging index, `$files`
   delete-file checks (v3: Puffin DVs, at most one per data file; v2: Parquet position deletes;
@@ -260,15 +271,15 @@ The tests cover:
   Polaris creates v2 tables)
 
 ### Still open
-- A plan-cache miss (the first lookup after any commit) plans the whole snapshot without a
-  filter; building a child plan incrementally from the parent's cached plan is not done.
-- Lookup cost on files that other engines wrote. After Trino `optimize` (Trino's Parquet layout
-  has large pages and no small-page offset index), the point read is routed to the scan. A cold
-  1-key lookup then reads more bytes than the plain filtered scan (60.5 MB vs 54.7 MB), and the
-  printed e2e timings show indexed lookups slower than the scan, even on our own layout (about
-  0.5–0.9x on a warm SeaweedFS). The e2e asserts bytes only on the layout the test itself writes.
-  About 9.7 MB of fixed cold cost (manifests, index table, footer and page index) also limits
-  the byte ratio.
+- A plan-cache miss after a non-append commit (delete, overwrite, replace/compaction, or a schema
+  change) still plans the whole snapshot without a filter; only append-only chains are incremental.
+- Lookup cost on files that other engines wrote. The routing fix (key-column-only estimate) and
+  the offset-index-only footer load have not yet been re-measured on the e2e after Trino
+  `optimize` (previously 60.5 MB indexed vs 54.7 MB scan, cold 1 key). The e2e still asserts bytes
+  only on the layout the test writes; the printed warm timings (about 0.5–0.9x on SeaweedFS) are
+  not addressed and not yet profiled (likely candidates: the index-table scan and per-file
+  footer round trips rather than bytes). Remaining fixed cold cost (manifests, index table, footers) still
+  limits the byte ratio.
 - The REST test runs only when `ICEBERG_REST_URI` is set; it is not wired into CI and has not been
   run against Lakekeeper (only `apache/iceberg-rest-fixture`).
 - Cross-checking our DVs with Spark and iceberg-java readers.

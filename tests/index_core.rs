@@ -62,10 +62,13 @@ fn email(i: i64) -> String {
 /// Append rows `ids` as one data file per `chunk` rows, small row groups to exercise
 /// multi-row-group point reads.
 async fn append(env: &Env, ids: std::ops::Range<i64>, chunk: usize) -> Table {
+    append_with(env, ids, chunk, WriterProperties::builder().set_max_row_group_row_count(Some(64)).build()).await
+}
+
+async fn append_with(env: &Env, ids: std::ops::Range<i64>, chunk: usize, props: WriterProperties) -> Table {
     let table = env.catalog.load_table(&env.ident).await.unwrap();
     let schema = table.metadata().current_schema().clone();
     let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
-    let props = WriterProperties::builder().set_max_row_group_row_count(Some(64)).build();
     let ids: Vec<i64> = ids.collect();
     let mut files = vec![];
     for part in ids.chunks(chunk) {
@@ -197,6 +200,33 @@ async fn scan_routing_matches_scan() {
         .await
         .unwrap();
     assert_eq!((r.num_rows(), r.stats.scan_routed_files), (3, 0), "{:?}", r.stats);
+}
+
+/// Files without an offset index and without page/chunk stats (like other engines' layouts
+/// where min/max cannot prune): a point read costs whole chunks, but so does the scan, so
+/// the default routing keeps the point read; results equal the plain scan either way.
+#[tokio::test]
+async fn routing_without_offset_index_keeps_point_read() {
+    use parquet::file::properties::EnabledStatistics;
+    let env = setup().await;
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(4096))
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_offset_index_disabled(true)
+        .build();
+    append_with(&env, 0..20_000, 5000, props).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .await
+        .unwrap();
+    let k = [email(7)];
+    let k: Vec<&str> = k.iter().map(String::as_str).collect();
+    let expected = scan_ids(&env, &k).await;
+    assert_eq!(expected.len(), 20);
+    let q = IndexedQuery::new(env.catalog.clone()).with_scan_routing(Some(0));
+    let r = q.get_by_keys(&env.ident, "email", &keys(&k), None).await.unwrap();
+    assert_eq!((r.stats.scan_routed_files, r.stats.point_read_files), (0, 4), "{:?}", r.stats);
+    assert_eq!(ids(&r.batches), expected);
 }
 
 #[tokio::test]

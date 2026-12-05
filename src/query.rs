@@ -27,7 +27,7 @@ use iceberg::arrow::{ArrowReaderBuilder, schema_to_arrow_schema};
 use iceberg::expr::{Bind, BoundPredicate, Reference};
 use iceberg::metadata_columns::{RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS, get_metadata_field_id, is_metadata_column_name};
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{Datum, ManifestContentType, ManifestFile, Schema, SnapshotRef, Type};
+use iceberg::spec::{DataContentType, DataFile, Datum, ManifestContentType, ManifestFile, ManifestStatus, NameMapping, Operation, Schema, SnapshotRef, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog, Result, Runtime, TableIdent};
 
@@ -56,6 +56,9 @@ pub struct LookupStats {
     /// Whether the base snapshot's file plan came from the per-snapshot plan cache
     /// (no manifest reads). Always `false` when no index is used.
     pub plan_cached: bool,
+    /// Whether a plan-cache miss was served by extending a cached ancestor's plan with the
+    /// files that append-only snapshots added since (only the new manifests are read).
+    pub plan_incremental: bool,
 }
 
 /// Result of a lookup.
@@ -262,8 +265,9 @@ pub(crate) async fn lookup_impl(
         index_pointers(catalog, cache, table, def, keys),
         cache.covered(table, def)
     )?;
-    let (snap_plan, plan_cached) = snap_plan;
-    stats.plan_cached = plan_cached;
+    let (snap_plan, plan_source) = snap_plan;
+    stats.plan_cached = plan_source == PlanSource::Cached;
+    stats.plan_incremental = plan_source == PlanSource::Incremental;
     stats.index_hits = pointers.values().map(|s| s.len()).sum();
     // Tasks are retargeted to this lookup's projection and key predicate, so fallback and
     // catch-up reads keep row-group/page pruning and the row filter.
@@ -505,16 +509,19 @@ impl CoveredCache {
         Ok((t, false))
     }
 
-    /// Unfiltered plan of `snapshot`, and whether it came from the cache. A snapshot is
-    /// immutable, so its plan never goes stale. Only the latest planned snapshot is kept per
-    /// table, and concurrent misses on one snapshot share a single load.
-    async fn plan(&self, table: &Table, snapshot: &SnapshotRef) -> Result<(Arc<SnapshotPlan>, bool)> {
+    /// Unfiltered plan of `snapshot`, and where it came from. A snapshot is immutable, so its
+    /// plan never goes stale. Only the latest planned snapshot is kept per table, and
+    /// concurrent misses on one snapshot share a single load. A miss first tries to extend
+    /// the replaced plan when it belongs to an ancestor reached through appends only.
+    async fn plan(&self, table: &Table, snapshot: &SnapshotRef) -> Result<(Arc<SnapshotPlan>, PlanSource)> {
         let uuid = table.metadata().uuid().to_string();
+        let mut previous: Option<Arc<SnapshotPlan>> = None;
         let cell = {
             let mut map = self.plans.lock().unwrap();
             match map.get(&uuid) {
                 Some((id, cell)) if *id == snapshot.snapshot_id() => cell.clone(),
-                _ => {
+                other => {
+                    previous = other.and_then(|(_, c)| c.get().cloned());
                     if map.len() >= Self::MAX_ENTRIES && !map.contains_key(&uuid) {
                         // Evict one other table, not all of them.
                         if let Some(k) = map.keys().next().cloned() {
@@ -528,12 +535,24 @@ impl CoveredCache {
             }
         };
         if let Some(p) = cell.get() {
-            return Ok((p.clone(), true));
+            return Ok((p.clone(), PlanSource::Cached));
         }
+        // Stays `Cached` when a concurrent miss on the same snapshot did the load.
+        let mut source = PlanSource::Cached;
         let p = cell
-            .get_or_try_init(|| async { SnapshotPlan::load(table, snapshot).await.map(Arc::new) })
-            .await?;
-        Ok((p.clone(), false))
+            .get_or_try_init(|| async {
+                source = PlanSource::Full;
+                if let Some(parent) = previous
+                    && let Some(p) = SnapshotPlan::extend(table, snapshot, &parent).await?
+                {
+                    source = PlanSource::Incremental;
+                    return Ok(Arc::new(p));
+                }
+                SnapshotPlan::load(table, snapshot).await.map(Arc::new)
+            })
+            .await?
+            .clone();
+        Ok((p, source))
     }
 
     fn forget_index_table(&self, table: &Table, def: &IndexDefinition) {
@@ -557,9 +576,24 @@ impl CoveredCache {
 pub(crate) struct SnapshotPlan {
     pub(crate) tasks: HashMap<String, FileScanTask>,
     snapshot: SnapshotRef,
+    /// Table name mapping the tasks were built with; an incremental plan requires it unchanged.
+    name_mapping: Option<Arc<NameMapping>>,
     /// Key-column bounds per field id, loaded on first need (only lookups with catch-up
     /// candidates pay for the second manifest pass; iceberg's manifest cache is `pub(crate)`).
     bounds: std::sync::Mutex<HashMap<i32, Arc<tokio::sync::OnceCell<Arc<ColumnBounds>>>>>,
+}
+
+/// Where a lookup's snapshot plan came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanSource {
+    Cached,
+    Incremental,
+    Full,
+}
+
+/// The table's default name mapping, as `plan_files` attaches it to tasks.
+fn name_mapping(table: &Table) -> Result<Option<Arc<NameMapping>>> {
+    Ok(table.metadata().table_properties().default_name_mapping()?.map(Arc::new))
 }
 
 /// `file path -> (lower, upper)` of one column.
@@ -579,8 +613,115 @@ impl SnapshotPlan {
         Ok(Self {
             tasks,
             snapshot: snapshot.clone(),
+            name_mapping: name_mapping(table)?,
             bounds: Default::default(),
         })
+    }
+
+    /// Plan of `snapshot` built from `parent`'s plan when every snapshot between them is an
+    /// `append`: the parent's tasks plus the `ADDED` entries of the manifests those appends
+    /// wrote, so only the new manifests are read instead of the whole snapshot. `None` when
+    /// the shortcut does not apply (not a descendant, a non-append in between, a schema or
+    /// name-mapping change, delete manifests or removed entries in the new manifests); the
+    /// caller then plans the snapshot in full.
+    ///
+    /// Appends add no delete files, and existing delete files never apply to newer data
+    /// files (position and equality deletes only cover data with a lower or equal sequence
+    /// number; DVs name their data file), so new tasks carry no deletes and the parent's
+    /// tasks keep theirs. The tasks are built the way `plan_files` builds them (full schema
+    /// projection, no predicate); `iceberg::scan`'s plan context is `pub(crate)`.
+    async fn extend(table: &Table, snapshot: &SnapshotRef, parent: &SnapshotPlan) -> Result<Option<Self>> {
+        const MAX_CHAIN: usize = 32;
+        let meta = table.metadata();
+        let parent_id = parent.snapshot.snapshot_id();
+        if snapshot.schema_id() != parent.snapshot.schema_id() || name_mapping(table)? != parent.name_mapping {
+            return Ok(None);
+        }
+        // Snapshots added since the parent, all appends.
+        let mut chain = HashSet::new();
+        let mut cur = snapshot.clone();
+        while cur.snapshot_id() != parent_id {
+            if chain.len() >= MAX_CHAIN || cur.summary().operation != Operation::Append {
+                return Ok(None);
+            }
+            chain.insert(cur.snapshot_id());
+            let Some(next) = cur.parent_snapshot_id().and_then(|id| meta.snapshot_by_id(id)) else {
+                return Ok(None);
+            };
+            cur = next.clone();
+        }
+        let schema = snapshot.schema(meta)?;
+        let field_ids: Vec<i32> = schema.as_struct().fields().iter().map(|f| f.id).collect();
+        let list = table.manifest_list_reader(snapshot).load().await?;
+        let new: Vec<ManifestFile> = list.consume_entries().into_iter().filter(|m| chain.contains(&m.added_snapshot_id)).collect();
+        if new.iter().any(|m| m.content != ManifestContentType::Data) {
+            return Ok(None);
+        }
+        let mut tasks = parent.tasks.clone();
+        let mut added: Vec<DataFile> = Vec::new();
+        let mut manifests = futures::stream::iter(new)
+            .map(|mf| {
+                let reader = table.manifest_reader();
+                async move { reader.read(&mf).await.map(|m| (mf.partition_spec_id, m)) }
+            })
+            .buffer_unordered(16);
+        while let Some((spec_id, m)) = manifests.try_next().await? {
+            let spec = meta.partition_spec_by_id(spec_id).cloned();
+            for e in m.entries() {
+                let in_chain = e.snapshot_id().is_some_and(|id| chain.contains(&id));
+                match e.status() {
+                    // Rewritten (merged) manifests also carry older live files as EXISTING.
+                    ManifestStatus::Existing => continue,
+                    ManifestStatus::Added if in_chain => {}
+                    _ => return Ok(None),
+                }
+                let f = e.data_file();
+                if f.content_type() != DataContentType::Data {
+                    return Ok(None);
+                }
+                let task = FileScanTask::builder()
+                    .with_file_size_in_bytes(e.file_size_in_bytes())
+                    .with_start(0)
+                    .with_length(e.file_size_in_bytes())
+                    .with_record_count(Some(e.record_count()))
+                    .with_first_row_id(f.first_row_id())
+                    .with_data_sequence_number(e.sequence_number())
+                    .with_data_file_path(e.file_path().to_string())
+                    .with_data_file_format(e.file_format())
+                    .with_schema(schema.clone())
+                    .with_project_field_ids(field_ids.clone())
+                    .with_predicate(None)
+                    .with_deletes(vec![])
+                    .with_partition(Some(f.partition().clone()))
+                    .with_partition_spec(spec.clone())
+                    .with_name_mapping(parent.name_mapping.clone())
+                    .with_unified_partition_type(None)
+                    .with_case_sensitive(true)
+                    .with_key_metadata(f.key_metadata().map(Box::from))
+                    .build()?;
+                tasks.insert(e.file_path().to_string(), task);
+                added.push(f.clone());
+            }
+        }
+        // Carry over key-column bounds the parent already loaded, extended with the new files.
+        let mut bounds = HashMap::new();
+        for (field_id, cell) in parent.bounds.lock().unwrap().iter() {
+            let Some(b) = cell.get() else { continue };
+            let mut b = ColumnBounds::clone(b);
+            for f in &added {
+                b.insert(
+                    f.file_path().to_string(),
+                    (f.lower_bounds().get(field_id).cloned(), f.upper_bounds().get(field_id).cloned()),
+                );
+            }
+            bounds.insert(*field_id, Arc::new(tokio::sync::OnceCell::new_with(Some(Arc::new(b)))));
+        }
+        Ok(Some(Self {
+            tasks,
+            snapshot: snapshot.clone(),
+            name_mapping: parent.name_mapping.clone(),
+            bounds: std::sync::Mutex::new(bounds),
+        }))
     }
 
     /// Bounds of column `field_id` for every live data file (single-flight, cached).
