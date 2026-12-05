@@ -33,6 +33,7 @@ use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPu
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_expr::expressions::Column as PhysColumn;
 use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -413,10 +414,20 @@ impl TableProvider for IndexedTableProvider {
         // DataFusion passes `limit` only when every filter is `Exact`, so the leaf may
         // apply it directly unless a residual filter still has to run on top.
         let leaf_limit = if residual.is_empty() { limit } else { None };
+        let partitions = match &planned {
+            Some(_) => {
+                let files = self.query.file_count(&table).await.map_err(df)?;
+                files.min(state.config().target_partitions()).max(1)
+            }
+            None => 1,
+        };
         let leaf: Arc<dyn ExecutionPlan> = match planned {
-            Some(plan) => Arc::new(
-                IndexedIcebergScanExec::new(self.query.clone(), table, plan.probes, plan.combine, Arc::new(schema.project(&read_idx)?)).with_limit(leaf_limit),
-            ),
+            Some(plan) => {
+                let exec = IndexedIcebergScanExec::new(self.query.clone(), table, plan.probes, plan.combine, Arc::new(schema.project(&read_idx)?))
+                    .with_partitions(partitions)
+                    .with_limit(leaf_limit);
+                limited_scan(exec)
+            }
             // Reuse the already loaded table (no second catalog round-trip, same snapshot).
             None => {
                 IcebergStaticTableProvider::try_new_from_table(table)
@@ -731,7 +742,10 @@ pub struct IndexedIcebergScanExec {
     probes: Vec<IndexProbe>,
     combine: IndexCombine,
     schema: ArrowSchemaRef,
+    /// Requested row limit. Applied inside `execute` only for a single partition; a
+    /// multi-partition scan reads each partition's full match set and limits once above.
     limit: Option<usize>,
+    partitions: usize,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     counters: Arc<LookupCounters>,
@@ -739,9 +753,14 @@ pub struct IndexedIcebergScanExec {
 
 impl IndexedIcebergScanExec {
     pub fn new(query: Arc<IndexedQuery>, table: Table, probes: Vec<IndexProbe>, combine: IndexCombine, schema: ArrowSchemaRef) -> Self {
+        Self::with_parts(query, table, probes, combine, schema, 1)
+    }
+
+    fn with_parts(query: Arc<IndexedQuery>, table: Table, probes: Vec<IndexProbe>, combine: IndexCombine, schema: ArrowSchemaRef, partitions: usize) -> Self {
+        let partitions = partitions.max(1);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
-            Partitioning::UnknownPartitioning(1),
+            Partitioning::UnknownPartitioning(partitions),
             EmissionType::Final,
             Boundedness::Bounded,
         ));
@@ -754,10 +773,15 @@ impl IndexedIcebergScanExec {
             combine,
             schema,
             limit: None,
+            partitions,
             properties,
             metrics,
             counters,
         }
+    }
+
+    fn with_partitions(self, partitions: usize) -> Self {
+        Self::with_parts(self.query, self.table, self.probes, self.combine, self.schema, partitions).with_limit(self.limit)
     }
 
     /// Return at most `limit` rows (the lookup stops reading once it has them).
@@ -848,7 +872,18 @@ impl DisplayAs for IndexedIcebergScanExec {
         if let Some(l) = self.limit {
             write!(f, " limit={l}")?;
         }
+        write!(f, " partitions={}", self.partitions)?;
         Ok(())
+    }
+}
+
+/// One partition applies `limit` itself. Several partitions each return their full match
+/// set; the limit is one global cut after those partitions are coalesced.
+fn limited_scan(exec: IndexedIcebergScanExec) -> Arc<dyn ExecutionPlan> {
+    if exec.partitions > 1 && exec.limit.is_some() {
+        exec.with_fetch(exec.limit).unwrap_or_else(|| Arc::new(exec))
+    } else {
+        Arc::new(exec)
     }
 }
 
@@ -874,7 +909,9 @@ impl ExecutionPlan for IndexedIcebergScanExec {
     }
 
     fn fetch(&self) -> Option<usize> {
-        self.limit
+        // A multi-partition leaf has not applied a global limit. Returning `Some` here would
+        // let DataFusion drop the `GlobalLimitExec` above it.
+        if self.partitions > 1 { None } else { self.limit }
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
@@ -882,14 +919,29 @@ impl ExecutionPlan for IndexedIcebergScanExec {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        Some(Arc::new(
-            IndexedIcebergScanExec::new(self.query.clone(), self.table.clone(), self.probes.clone(), self.combine, self.schema.clone()).with_limit(limit),
-        ))
+        let leaf = IndexedIcebergScanExec::with_parts(
+            self.query.clone(),
+            self.table.clone(),
+            self.probes.clone(),
+            self.combine,
+            self.schema.clone(),
+            self.partitions,
+        )
+        .with_limit(limit);
+        if self.partitions > 1 && limit.is_some() {
+            let coalesced = Arc::new(CoalescePartitionsExec::new(Arc::new(leaf)));
+            Some(Arc::new(GlobalLimitExec::new(coalesced, 0, limit)))
+        } else {
+            Some(Arc::new(leaf))
+        }
     }
 
     fn execute(&self, partition: usize, _context: Arc<TaskContext>) -> DFResult<SendableRecordBatchStream> {
-        if partition != 0 {
-            return Err(DataFusionError::Internal(format!("IndexedIcebergScanExec has 1 partition, got {partition}")));
+        if partition >= self.partitions {
+            return Err(DataFusionError::Internal(format!(
+                "IndexedIcebergScanExec has {} partitions, got {partition}",
+                self.partitions
+            )));
         }
         let query = self.query.clone();
         let table = self.table.clone();
@@ -897,10 +949,11 @@ impl ExecutionPlan for IndexedIcebergScanExec {
         let combine = self.combine;
         let schema = self.schema.clone();
         let counters = self.counters.clone();
-        let limit = self.limit;
+        let limit = if self.partitions <= 1 { self.limit } else { None };
+        let shard = Some((partition, self.partitions));
         let fut = async move {
             let cols: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-            let r = query.get_probes(&table, &probes, combine, Some(&cols), limit).await.map_err(df)?;
+            let r = query.get_probes_shard(&table, &probes, combine, Some(&cols), limit, shard).await.map_err(df)?;
             counters.record(&r.stats);
             let batches = r.batches.iter().map(|b| conform(b, &schema).map_err(df)).collect::<DFResult<Vec<_>>>()?;
             Ok::<_, DataFusionError>(futures::stream::iter(batches.into_iter().map(Ok)))
@@ -1008,8 +1061,8 @@ impl IndexedSession {
             .and_then(last_ident)
             .ok_or_else(|| plan_err("CREATE INDEX requires an index name"))?;
         let base = self.resolve(&ci.table_name)?;
-        if ci.unique || ci.predicate.is_some() || !ci.include.is_empty() {
-            return Err(plan_err("UNIQUE / partial / INCLUDE indexes are not supported"));
+        if ci.unique || ci.predicate.is_some() {
+            return Err(plan_err("UNIQUE / partial indexes are not supported"));
         }
         let [col] = ci.columns.as_slice() else {
             return Err(plan_err("exactly one index column is supported"));
@@ -1018,7 +1071,7 @@ impl IndexedSession {
             sqlast::Expr::Identifier(i) => i.value.clone(),
             other => return Err(plan_err(format!("index column must be a column name, got {other}"))),
         };
-        let mut opts = CreateIndexOptions::default();
+        let mut opts = CreateIndexOptions::default().with_included(ci.include.iter().map(|ident| ident.value.clone()));
         for w in &ci.with {
             match w {
                 sqlast::Expr::BinaryOp {

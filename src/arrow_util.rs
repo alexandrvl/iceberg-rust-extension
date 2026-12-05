@@ -1,5 +1,7 @@
 //! Small arrow helpers.
 
+use std::sync::Arc;
+
 use arrow_array::types::{Int16Type, Int32Type, Int64Type};
 use arrow_array::{Array, ArrayRef, BooleanArray, LargeStringArray, RecordBatch, RunArray, StringArray};
 use arrow_schema::{DataType, SchemaRef as ArrowSchemaRef};
@@ -75,6 +77,20 @@ pub fn conform(batch: &RecordBatch, target: &ArrowSchemaRef) -> Result<RecordBat
     .map_err(ext("build batch"))
 }
 
+/// Pointer columns for one data file: `file_path` is a one-value dictionary, positions are a
+/// contiguous `Int64` range, and `data_sequence_number` is one run. `n` must fit in `i32`.
+pub(crate) fn repeated_pointer_columns(path: &str, pos0: i64, n: usize, seq: i64) -> Result<(ArrayRef, ArrayRef, ArrayRef)> {
+    let n_i32 = i32::try_from(n).map_err(|_| unexpected(format!("index batch of {n} rows does not fit an int32 dictionary")))?;
+    let keys = arrow_array::Int32Array::from(vec![0i32; n]);
+    let values = Arc::new(StringArray::from(vec![path])) as ArrayRef;
+    let files = arrow_array::DictionaryArray::<Int32Type>::try_new(keys, values).map_err(ext("dictionary file path"))?;
+    let positions = arrow_array::Int64Array::from_iter_values(pos0..pos0 + n as i64);
+    let ends = arrow_array::Int32Array::from(vec![n_i32]);
+    let seqs = arrow_array::Int64Array::from(vec![seq]);
+    let seq_run = RunArray::<Int32Type>::try_new(&ends, &seqs).map_err(ext("constant sequence"))?;
+    Ok((Arc::new(files), Arc::new(positions), Arc::new(seq_run)))
+}
+
 /// Boolean mask of rows whose `key_col` value equals one of `keys`.
 pub fn key_mask(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Datum]) -> Result<BooleanArray> {
     let idx = batch.schema().index_of(key_col).map_err(ext("key column"))?;
@@ -87,4 +103,23 @@ pub fn key_mask(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Dat
 pub fn filter_by_keys(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Datum]) -> Result<RecordBatch> {
     let mask = key_mask(batch, key_col, key_type, keys)?;
     arrow_select::filter::filter_record_batch(batch, &mask).map_err(ext("filter batch"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_columns_share_one_path_and_one_sequence_run() {
+        let n = 200_000;
+        let (files, pos, seq) = repeated_pointer_columns("s3://bucket/data.parquet", 0, n, 7).unwrap();
+        let dict = files.as_any().downcast_ref::<arrow_array::DictionaryArray<Int32Type>>().unwrap();
+        assert_eq!(dict.values().len(), 1);
+        assert_eq!(dict.keys().len(), n);
+        assert_eq!(pos.len(), n);
+        let run = seq.as_any().downcast_ref::<RunArray<Int32Type>>().unwrap();
+        assert_eq!(run.len(), n);
+        assert_eq!(run.run_ends().values(), &[n as i32]);
+        assert_eq!(run.values().len(), 1);
+    }
 }

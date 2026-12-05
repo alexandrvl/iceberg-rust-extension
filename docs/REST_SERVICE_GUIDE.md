@@ -69,6 +69,13 @@ array does not commit.
 `POST /write` has no client idempotency store. Sending the same append again writes it again.
 The catalog commit still sends `RestCommitter`'s `Idempotency-Key` on its own retries.
 
+Appends to the same table can share one commit. `group_commit_linger_ms` defaults to 0, which
+commits the request on its own unless another append is already queued. Set it to 20 to wait
+that long for more appends. `group_commit_max_batch_rows` defaults to 50000. Each response keeps
+its own `rows_affected` and the shared `snapshot_id`. One bad batch fails the whole group.
+`merge_on_read` and `merge_on_write` are never grouped. Different tables are not grouped together.
+Auth and `allow_mode_override` are still decided per request.
+
 Binary column values in `records` follow arrow-json and are hexadecimal strings.
 
 ## Write modes

@@ -9,12 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use futures::{StreamExt, TryStreamExt};
+
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use iceberg::Result;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::metadata_columns::{RESERVED_FIELD_ID_POS, delete_file_path_field, delete_file_pos_field};
 use iceberg::puffin::{Blob, CompressionCodec, DELETION_VECTOR_V1, PuffinWriter};
-use iceberg::scan::FileScanTask;
+use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
 use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, PartitionKey, Schema, Struct};
 use iceberg::table::Table;
 use iceberg::writer::file_writer::location_generator::{DefaultLocationGenerator, LocationGenerator};
@@ -22,7 +24,7 @@ use iceberg::writer::file_writer::{FileWriter, FileWriterBuilder, ParquetWriterB
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 
-use crate::deletes::{encode_deletion_vector, read_deletion_vector, read_position_deletes};
+use crate::deletes::{DvCache, encode_deletion_vector, read_deletion_vector_cached, read_position_deletes};
 use crate::error::{ext, feature, invalid, unexpected};
 use crate::snapshot::DeleteFileKey;
 
@@ -42,7 +44,14 @@ pub struct DeleteWrite {
 /// Puffin magic (`PFA1`) written before the first blob.
 const PUFFIN_HEADER_LEN: i64 = 4;
 
+/// Parent deletion vectors (and leftover v2 position-delete files) fetched at once.
+pub const PARENT_DV_FETCH_CONCURRENCY: usize = 16;
+
 pub async fn write_deletes(table: &Table, files: Vec<FileDeletes>) -> Result<DeleteWrite> {
+    write_deletes_cached(table, files, &DvCache::with_budget(0)).await
+}
+
+pub(crate) async fn write_deletes_cached(table: &Table, files: Vec<FileDeletes>, cache: &DvCache) -> Result<DeleteWrite> {
     let files: Vec<FileDeletes> = files.into_iter().filter(|f| !f.positions.is_empty()).collect();
     if files.is_empty() {
         return Ok(DeleteWrite::default());
@@ -56,7 +65,7 @@ pub async fn write_deletes(table: &Table, files: Vec<FileDeletes>) -> Result<Del
     match table.metadata().format_version() {
         FormatVersion::V1 => Err(feature("row-level deletes need format version 2 or 3")),
         FormatVersion::V2 => write_position_delete_files(table, files).await,
-        FormatVersion::V3 => write_deletion_vectors(table, files).await,
+        FormatVersion::V3 => write_deletion_vectors(table, files, cache).await,
     }
 }
 
@@ -79,41 +88,79 @@ fn location(table: &Table, task: &FileScanTask, data: &Struct, name: &str) -> Re
     Ok(locgen.generate_location(pk.as_ref(), name))
 }
 
-async fn write_deletion_vectors(table: &Table, files: Vec<FileDeletes>) -> Result<DeleteWrite> {
-    let file_io = table.file_io();
+enum ParentFetch {
+    Dv(Arc<RoaringTreemap>, (String, Option<String>)),
+    Pos(BTreeSet<i64>),
+}
+
+async fn write_deletion_vectors(table: &Table, files: Vec<FileDeletes>, cache: &DvCache) -> Result<DeleteWrite> {
+    let file_io = table.file_io().clone();
     let name = format!("{}-deletes.puffin", uuid::Uuid::new_v4());
     // One Puffin file for all DVs; partitioned tables still get a single file (the DV entries
     // carry their own partition tuple), placed under the first file's partition directory.
     let (first_part, _) = partition_of(&files[0].task)?;
     let path = location(table, &files[0].task, &first_part, &name)?;
     let output = file_io.new_output(&path)?;
-    let mut writer = PuffinWriter::new(&output, HashMap::new(), false).await?;
 
+    // Parent DVs and leftover v2 position-delete files are fetched together, then one Puffin
+    // is built in file order so `content_offset` stays a running sum.
+    let mut jobs: Vec<(usize, FileScanTaskDeleteFile, String)> = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        let data_path = f.task.data_file_path().to_string();
+        for d in f.task.deletes() {
+            if d.file_type == DataContentType::PositionDeletes && matches!(d.file_format, DataFileFormat::Puffin | DataFileFormat::Parquet) {
+                jobs.push((i, d.clone(), data_path.clone()));
+            } else if d.file_type == DataContentType::PositionDeletes {
+                return Err(invalid(format!("unsupported position delete format {:?}", d.file_format)));
+            }
+        }
+    }
+    let fetched: Vec<(usize, ParentFetch)> = futures::stream::iter(jobs)
+        .map(|(i, d, data_path)| {
+            let file_io = file_io.clone();
+            async move {
+                let got = match d.file_format {
+                    DataFileFormat::Puffin => {
+                        let bitmap = read_deletion_vector_cached(&file_io, &d, cache).await?;
+                        ParentFetch::Dv(bitmap, (d.file_path.clone(), d.referenced_data_file.clone()))
+                    }
+                    DataFileFormat::Parquet => {
+                        let wanted = BTreeSet::from([data_path.clone()]);
+                        let map = read_position_deletes(&file_io, &d, &wanted).await?;
+                        ParentFetch::Pos(map.get(&data_path).cloned().unwrap_or_default())
+                    }
+                    other => return Err(invalid(format!("unsupported position delete format {other:?}"))),
+                };
+                Ok::<_, iceberg::Error>((i, got))
+            }
+        })
+        .buffer_unordered(PARENT_DV_FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
+    let mut by_file: HashMap<usize, Vec<ParentFetch>> = HashMap::new();
+    for (i, got) in fetched {
+        by_file.entry(i).or_default().push(got);
+    }
+
+    let mut writer = PuffinWriter::new(&output, HashMap::new(), false).await?;
     let mut out = DeleteWrite::default();
     let mut pending = Vec::with_capacity(files.len());
     let mut offset = PUFFIN_HEADER_LEN;
-    for f in files {
+    for (i, f) in files.into_iter().enumerate() {
         let data_path = f.task.data_file_path().to_string();
         let mut bitmap: RoaringTreemap = f.positions.iter().map(|p| *p as u64).collect();
-        for d in f.task.deletes() {
-            match (d.file_type, d.file_format) {
-                (DataContentType::PositionDeletes, DataFileFormat::Puffin) => {
-                    bitmap |= read_deletion_vector(file_io, d).await?;
-                    out.removed.push((d.file_path.clone(), d.referenced_data_file.clone()));
+        for parent in by_file.remove(&i).unwrap_or_default() {
+            match parent {
+                ParentFetch::Dv(bitmap_ref, key) => {
+                    bitmap |= bitmap_ref.as_ref();
+                    out.removed.push(key);
                 }
-                (DataContentType::PositionDeletes, DataFileFormat::Parquet) => {
-                    let wanted = BTreeSet::from([data_path.clone()]);
-                    let map = read_position_deletes(file_io, d, &wanted).await?;
-                    if let Some(pos) = map.get(&data_path) {
-                        bitmap.extend(pos.iter().filter(|p| **p >= 0).map(|p| *p as u64));
-                    }
+                ParentFetch::Pos(pos) => {
+                    bitmap.extend(pos.into_iter().filter(|p| *p >= 0).map(|p| p as u64));
                 }
-                (DataContentType::PositionDeletes, other) => {
-                    return Err(invalid(format!("unsupported position delete format {other:?}")));
-                }
-                _ => {} // equality deletes stay; data: n/a
             }
         }
+        bitmap.optimize();
         let blob = encode_deletion_vector(&bitmap)?;
         let len = blob.len() as i64;
         let cardinality = bitmap.len();

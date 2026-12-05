@@ -19,6 +19,7 @@ pub mod manager;
 pub mod mutate;
 pub mod point_reader;
 pub mod query;
+mod rebase;
 pub mod registry;
 #[cfg(feature = "rest-multi-commit")]
 pub mod rest_commit;
@@ -28,6 +29,7 @@ pub mod server;
 pub mod snapshot;
 #[cfg(feature = "datafusion-sql")]
 pub mod sql;
+mod tap;
 
 pub use commit::{CatalogSwapCommitter, TableChange, TableCommitter};
 pub use maintenance::{
@@ -37,4 +39,4 @@ pub use maintenance::{
 pub use manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
 pub use mutate::{MutationOutcome, RowMutator, Selection, WriteMode, WriteOutcome};
 pub use query::{IndexCombine, IndexProbe, IndexedQuery, LookupResult, LookupStats};
-pub use registry::IndexDefinition;
+pub use registry::{IncludedColumn, IndexDefinition};

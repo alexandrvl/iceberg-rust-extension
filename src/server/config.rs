@@ -33,6 +33,10 @@ fn default_rows() -> usize {
     10_000
 }
 
+fn default_group_rows() -> u64 {
+    50_000
+}
+
 /// `server` section.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +50,13 @@ pub struct ServerSection {
     pub max_json_bytes: usize,
     #[serde(default = "default_rows")]
     pub max_rows: usize,
+    /// How long the first append of a group waits for more requests. `0` commits alone
+    /// unless another request is already queued. `20` is the value to set when enabling.
+    #[serde(default)]
+    pub group_commit_linger_ms: u64,
+    /// Incoming rows that may share one append commit.
+    #[serde(default = "default_group_rows")]
+    pub group_commit_max_batch_rows: u64,
 }
 
 /// `rest` or `memory`.

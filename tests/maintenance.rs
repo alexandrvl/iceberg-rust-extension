@@ -167,7 +167,15 @@ fn maint(env: &Env) -> Maintenance {
 
 async fn create_idx(env: &Env) {
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 }

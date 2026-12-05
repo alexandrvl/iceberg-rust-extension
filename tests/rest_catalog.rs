@@ -186,9 +186,17 @@ async fn end_to_end(version: FormatVersion) {
     let Some(env) = setup(version).await else { return };
     append(&env, 0..3000, 1000).await;
     let mgr = IndexManager::new(env.catalog.clone());
-    mgr.create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
-        .await
-        .unwrap();
+    mgr.create_index(
+        &env.ident,
+        "idx_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let k = ["user7@example.com", "user8@example.com"];
     let (got, stats) = lookup_rows(&env, &k).await;
     assert_eq!(got, scan_rows(&env, Some(&k)).await);

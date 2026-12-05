@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch};
 use futures::{StreamExt, TryStreamExt, future::try_join_all};
 use iceberg::arrow::{ArrowFileReader, ArrowReaderBuilder, RecordBatchPartitionSplitter, arrow_primitive_to_literal, schema_to_arrow_schema};
 use iceberg::expr::{Predicate, Reference};
@@ -43,13 +43,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::arrow_util::{conform, field_id, to_string_array};
 use crate::commit::{TableChange, TableCommitter, is_conflict};
-use crate::delete_writer::{FileDeletes, write_deletes};
+use crate::delete_writer::{FileDeletes, write_deletes_cached};
 use crate::error::{ext, feature, invalid, unexpected};
 use crate::manager::IndexEntryWriter;
 use crate::query::{CoveredCache, IndexCombine, IndexProbe, OUT_FILE, OUT_POS, lookup_impl, normalize_file_col};
+use crate::rebase::{AttemptErr, CommitSeed, IndexSeed};
 use crate::registry::{self, IndexDefinition};
 use crate::schema::check_indexable;
 use crate::snapshot::{DeleteFileKey, SnapshotBuilder};
+use crate::tap::{ClosedTap, DataTap, index_slices};
 
 /// How [`RowMutator::write_rows`] applies a batch of full rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +115,7 @@ pub struct RowMutator {
     committer: Arc<dyn TableCommitter>,
     cache: CoveredCache,
     max_attempts: u32,
+    target_file_size: Option<usize>,
 }
 
 impl std::fmt::Debug for RowMutator {
@@ -131,6 +134,53 @@ impl RowMutator {
             committer,
             cache: CoveredCache::default(),
             max_attempts: 4,
+            target_file_size: None,
+        }
+    }
+
+    /// Override the data-file roll size. `None` keeps Iceberg's 512 MiB default.
+    /// A batch is never split across files.
+    pub fn with_target_file_size(mut self, bytes: Option<usize>) -> Self {
+        self.target_file_size = bytes;
+        self
+    }
+
+    async fn try_rebase(&self, ident: &TableIdent, attempt: u32, rows: u64, seed: Option<Box<CommitSeed>>) -> Result<Option<WriteOutcome>> {
+        let Some(mut seed) = seed else {
+            return Ok(None);
+        };
+        seed.rows = rows;
+        if !crate::rebase::can_rebase(self.catalog.as_ref(), ident, &seed).await? {
+            return Ok(None);
+        }
+        match crate::rebase::rebase(self.catalog.as_ref(), self.committer.as_ref(), ident, &seed).await {
+            Ok((snapshot_id, index_entries)) => Ok(Some(WriteOutcome {
+                rows,
+                snapshot_id: Some(snapshot_id),
+                index_entries,
+                attempts: attempt + 1,
+            })),
+            Err(e) if is_conflict(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn try_rebase_mutation(&self, ident: &TableIdent, attempt: u32, seed: Option<Box<CommitSeed>>) -> Result<Option<MutationOutcome>> {
+        let Some(seed) = seed else {
+            return Ok(None);
+        };
+        if !crate::rebase::can_rebase(self.catalog.as_ref(), ident, &seed).await? {
+            return Ok(None);
+        }
+        match crate::rebase::rebase(self.catalog.as_ref(), self.committer.as_ref(), ident, &seed).await {
+            Ok((snapshot_id, index_entries)) => Ok(Some(MutationOutcome {
+                rows: seed.rows,
+                snapshot_id: Some(snapshot_id),
+                index_entries,
+                attempts: attempt + 1,
+            })),
+            Err(e) if is_conflict(&e) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -147,7 +197,7 @@ impl RowMutator {
     /// [`Self::delete_with_filter_columns`] to read only the columns the filter needs.
     pub async fn delete(&self, ident: &TableIdent, selection: Selection, filter: Option<RowFilter>) -> Result<MutationOutcome> {
         let cols = if filter.is_some() { None } else { Some(vec![]) };
-        self.run(ident, &selection, filter.as_ref(), None, cols.as_deref()).await
+        self.run(ident, &selection, filter.as_ref(), None, cols.as_deref()).await.map_err(|e| e.error)
     }
 
     /// DELETE reading only `filter_columns` (in table schema order, followed by `_file`,
@@ -159,11 +209,13 @@ impl RowMutator {
         filter: Option<RowFilter>,
         filter_columns: &[String],
     ) -> Result<MutationOutcome> {
-        self.run(ident, &selection, filter.as_ref(), None, Some(filter_columns)).await
+        self.run(ident, &selection, filter.as_ref(), None, Some(filter_columns))
+            .await
+            .map_err(|e| e.error)
     }
 
     pub async fn update(&self, ident: &TableIdent, selection: Selection, filter: Option<RowFilter>, transform: UpdateFn) -> Result<MutationOutcome> {
-        self.run(ident, &selection, filter.as_ref(), Some(&transform), None).await
+        self.run(ident, &selection, filter.as_ref(), Some(&transform), None).await.map_err(|e| e.error)
     }
 
     /// Insert `batches` (table schema). [`WriteMode::Append`] adds them.
@@ -192,8 +244,13 @@ impl RowMutator {
                     o.attempts = attempt;
                     return Ok(o);
                 }
-                Err(e) if is_conflict(&e) && attempt < self.max_attempts => continue,
-                Err(e) => return Err(e),
+                Err(err) if is_conflict(&err.error) && attempt < self.max_attempts => {
+                    if let Some(out) = self.try_rebase(ident, attempt, rows, err.seed).await? {
+                        return Ok(out);
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err.error),
             }
         }
     }
@@ -205,7 +262,7 @@ impl RowMutator {
         primary_key: Option<&str>,
         batches: Vec<RecordBatch>,
         rows: u64,
-    ) -> Result<WriteOutcome> {
+    ) -> std::result::Result<WriteOutcome, AttemptErr> {
         let table = self.catalog.load_table(ident).await?;
         let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
         let batches = batches.iter().map(|b| conform(b, &arrow)).collect::<Result<Vec<_>>>()?;
@@ -224,11 +281,11 @@ impl RowMutator {
             .ok_or_else(|| invalid(format!("column {pk} not found")))?
             .clone();
         let Type::Primitive(_) = field.field_type.as_ref() else {
-            return Err(invalid(format!("column {pk} is not a primitive")));
+            return Err(invalid(format!("column {pk} is not a primitive")).into());
         };
         check_indexable(&field.field_type)?;
         if registry::find_index_for_column(table.metadata(), pk)?.is_none() {
-            return Err(invalid("index_required"));
+            return Err(invalid("index_required").into());
         }
         let key_type = field.field_type.as_ref();
         let keys = collect_keys(&batches, pk, key_type)?;
@@ -272,14 +329,14 @@ impl RowMutator {
                         Ok(FileDeletes { task, positions })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let written = write_deletes(&table, deletes).await?;
+                let written = write_deletes_cached(&table, deletes, &self.cache.dv).await?;
                 let new_files = write_data_files(&table, batches).await?;
                 let mut snap = SnapshotBuilder::new(&table);
                 let new_id = snap.snapshot_id();
                 snap.add_delete_files(written.added)
                     .remove_delete_files(written.removed)
                     .add_data_files(table.metadata().default_partition_spec_id(), new_files.clone());
-                let index_entries = commit_with_indexes(
+                let index_entries = commit_seeded(
                     self.catalog.as_ref(),
                     self.committer.as_ref(),
                     &table,
@@ -287,6 +344,7 @@ impl RowMutator {
                     &indexes,
                     snap,
                     &new_files,
+                    None,
                 )
                 .await?;
                 Ok(WriteOutcome {
@@ -315,7 +373,7 @@ impl RowMutator {
         key_type: &iceberg::spec::Type,
         keys: &[Datum],
         by_file: &BTreeMap<String, BTreeSet<i64>>,
-    ) -> Result<WriteOutcome> {
+    ) -> std::result::Result<WriteOutcome, AttemptErr> {
         let schema = table.metadata().current_schema();
         let cols: Vec<String> = schema.as_struct().fields().iter().map(|f| f.name.clone()).collect();
         let tasks: Vec<FileScanTask> = table
@@ -332,10 +390,7 @@ impl RowMutator {
             .iter()
             .find(|t| affected.contains(t.data_file_path()) && (t.start() != 0 || t.length() != t.file_size_in_bytes()))
         {
-            return Err(feature(format!(
-                "merge-on-write needs whole-file scan tasks, got a split of {}",
-                t.data_file_path()
-            )));
+            return Err(feature(format!("merge-on-write needs whole-file scan tasks, got a split of {}", t.data_file_path())).into());
         }
         let mut applies_to: HashMap<DeleteFileKey, HashSet<String>> = HashMap::new();
         for t in &tasks {
@@ -388,7 +443,7 @@ impl RowMutator {
         snap.remove_data_files(removed_files)
             .remove_delete_files(removed_deletes)
             .add_data_files(table.metadata().default_partition_spec_id(), new_files.clone());
-        let index_entries = commit_with_indexes(
+        let index_entries = commit_seeded(
             self.catalog.as_ref(),
             self.committer.as_ref(),
             table,
@@ -396,6 +451,7 @@ impl RowMutator {
             indexes,
             snap,
             &new_files,
+            None,
         )
         .await?;
         Ok(WriteOutcome {
@@ -413,11 +469,15 @@ impl RowMutator {
         indexes: &BTreeMap<String, IndexDefinition>,
         batches: Vec<RecordBatch>,
         rows: u64,
-    ) -> Result<WriteOutcome> {
-        let new_files = write_data_files(table, batches).await?;
+    ) -> std::result::Result<WriteOutcome, AttemptErr> {
+        let mut tap = DataTap::open(table, self.target_file_size)?;
+        for batch in batches {
+            tap.write(batch).await?;
+        }
+        let closed = tap.close().await?;
         let mut snap = SnapshotBuilder::new(table);
         let new_id = snap.snapshot_id();
-        snap.add_data_files(table.metadata().default_partition_spec_id(), new_files.clone());
+        snap.add_data_files(table.metadata().default_partition_spec_id(), closed.files.clone());
         // Indexing `synced_snapshot_id == None` is safe only when this commit creates the
         // first snapshot: those indexes cover no earlier files. A later lag stays on catch-up.
         let sync = match current {
@@ -425,7 +485,17 @@ impl RowMutator {
             None if !indexes.is_empty() && indexes.values().all(|d| d.synced_snapshot_id.is_none()) => IndexSync::First,
             None => IndexSync::At(i64::MIN),
         };
-        let index_entries = commit_with_indexes(self.catalog.as_ref(), self.committer.as_ref(), table, sync, indexes, snap, &new_files).await?;
+        let index_entries = commit_seeded(
+            self.catalog.as_ref(),
+            self.committer.as_ref(),
+            table,
+            sync,
+            indexes,
+            snap,
+            &closed.files,
+            Some(&closed),
+        )
+        .await?;
         Ok(WriteOutcome {
             rows,
             snapshot_id: Some(new_id),
@@ -441,7 +511,7 @@ impl RowMutator {
         filter: Option<&RowFilter>,
         transform: Option<&UpdateFn>,
         columns: Option<&[String]>,
-    ) -> Result<MutationOutcome> {
+    ) -> std::result::Result<MutationOutcome, AttemptErr> {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -451,8 +521,13 @@ impl RowMutator {
                     return Ok(o);
                 }
                 // Only definite conflicts are re-planned; an unknown commit state is surfaced.
-                Err(e) if is_conflict(&e) && attempt < self.max_attempts => continue,
-                Err(e) => return Err(e),
+                Err(err) if is_conflict(&err.error) && attempt < self.max_attempts => {
+                    if let Some(out) = self.try_rebase_mutation(ident, attempt, err.seed).await? {
+                        return Ok(out);
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -464,7 +539,7 @@ impl RowMutator {
         filter: Option<&RowFilter>,
         transform: Option<&UpdateFn>,
         columns: Option<&[String]>,
-    ) -> Result<MutationOutcome> {
+    ) -> std::result::Result<MutationOutcome, AttemptErr> {
         let table = self.catalog.load_table(ident).await?;
         let Some(current) = table.metadata().current_snapshot().cloned() else {
             return Ok(MutationOutcome::default());
@@ -481,36 +556,52 @@ impl RowMutator {
             (None, Some(c)) => all_cols.into_iter().filter(|n| c.contains(n)).collect(),
         };
         let mut by_file: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
-        let mut rows: Vec<RecordBatch> = Vec::new();
         let mut count = 0u64;
-        let mut sink = |b: RecordBatch| -> Result<()> {
-            let b = match filter {
-                None => b,
-                Some(f) => {
-                    let mask = f(&b)?;
-                    // NULL = no match (SQL semantics).
-                    let mask: BooleanArray = mask.iter().map(|v| Some(v == Some(true))).collect();
-                    arrow_select::filter::filter_record_batch(&b, &mask).map_err(ext("apply row filter"))?
-                }
-            };
-            let files = to_string_array(b.column_by_name(OUT_FILE).ok_or_else(|| unexpected("_file"))?)?;
-            let pos = b
-                .column_by_name(OUT_POS)
-                .and_then(|c| c.as_any().downcast_ref::<Int64Array>().cloned())
-                .ok_or_else(|| unexpected("_pos"))?;
-            for i in 0..b.num_rows() {
-                if by_file.entry(files.value(i).to_string()).or_default().insert(pos.value(i)) {
-                    count += 1;
-                }
-            }
-            if transform.is_some() && b.num_rows() > 0 {
-                rows.push(b);
-            }
-            Ok(())
+        let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
+        let mut tap = if transform.is_some() {
+            Some(DataTap::open(&table, self.target_file_size)?)
+        } else {
+            None
         };
-        let tasks = self
-            .matched_rows(&table, current.snapshot_id(), selection, &indexes, &read_cols, &mut sink)
-            .await?;
+        let tasks = if transform.is_some() {
+            let (tasks, mut stream) = self.open_match_stream(&table, current.snapshot_id(), selection, &indexes, &read_cols).await?;
+            while let Some(b) = stream.try_next().await? {
+                let b = match filter {
+                    None => b,
+                    Some(f) => {
+                        let mask = f(&b)?;
+                        let mask: BooleanArray = mask.iter().map(|v| Some(v == Some(true))).collect();
+                        arrow_select::filter::filter_record_batch(&b, &mask).map_err(ext("apply row filter"))?
+                    }
+                };
+                record_positions(&b, &mut by_file, &mut count)?;
+                if let (Some(t), Some(tap)) = (transform, tap.as_mut())
+                    && b.num_rows() > 0
+                {
+                    let input = conform(&b, &arrow)?;
+                    let out = t(&input)?;
+                    if out.num_rows() != input.num_rows() {
+                        return Err(invalid("update transform must return one row per input row").into());
+                    }
+                    tap.write(conform(&out, &arrow)?).await?;
+                }
+            }
+            tasks
+        } else {
+            let mut sink = |b: RecordBatch| -> Result<()> {
+                let b = match filter {
+                    None => b,
+                    Some(f) => {
+                        let mask = f(&b)?;
+                        let mask: BooleanArray = mask.iter().map(|v| Some(v == Some(true))).collect();
+                        arrow_select::filter::filter_record_batch(&b, &mask).map_err(ext("apply row filter"))?
+                    }
+                };
+                record_positions(&b, &mut by_file, &mut count)
+            };
+            self.matched_rows(&table, current.snapshot_id(), selection, &indexes, &read_cols, &mut sink)
+                .await?
+        };
         if count == 0 {
             return Ok(MutationOutcome::default());
         }
@@ -526,46 +617,107 @@ impl RowMutator {
                 Ok(FileDeletes { task, positions })
             })
             .collect::<Result<Vec<_>>>()?;
-        let written = write_deletes(&table, deletes).await?;
+        let written = write_deletes_cached(&table, deletes, &self.cache.dv).await?;
 
         let mut snap = SnapshotBuilder::new(&table);
         snap.add_delete_files(written.added).remove_delete_files(written.removed);
 
-        // 3. New rows.
-        let mut new_files = Vec::new();
-        if let Some(t) = transform {
-            let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
-            let mut updated = Vec::with_capacity(rows.len());
-            for b in &rows {
-                let input = conform(b, &arrow)?;
-                let out = t(&input)?;
-                if out.num_rows() != input.num_rows() {
-                    return Err(invalid("update transform must return one row per input row"));
-                }
-                updated.push(conform(&out, &arrow)?);
-            }
-            new_files = write_data_files(&table, updated).await?;
-            snap.add_data_files(table.metadata().default_partition_spec_id(), new_files.clone());
+        // 3. New rows were streamed into the tap as each matched batch arrived.
+        let closed = match tap {
+            Some(tap) => Some(tap.close().await?),
+            None => None,
+        };
+        if let Some(closed) = &closed {
+            snap.add_data_files(table.metadata().default_partition_spec_id(), closed.files.clone());
         }
 
         // 4. Index maintenance + commit.
         let new_id = snap.snapshot_id();
-        let index_entries = commit_with_indexes(
+        let new_files = closed.as_ref().map(|c| c.files.as_slice()).unwrap_or(&[]);
+        let index_entries = commit_seeded(
             self.catalog.as_ref(),
             self.committer.as_ref(),
             &table,
             IndexSync::At(current.snapshot_id()),
             &indexes,
             snap,
-            &new_files,
+            new_files,
+            closed.as_ref(),
         )
-        .await?;
+        .await
+        .map_err(|mut err| {
+            if let Some(seed) = err.seed.as_mut() {
+                seed.rows = count;
+            }
+            err
+        })?;
         Ok(MutationOutcome {
             rows: count,
             snapshot_id: Some(new_id),
             index_entries,
             attempts: 0,
         })
+    }
+
+    /// Like [`Self::matched_rows`], as a stream so an UPDATE can write each batch before the next.
+    async fn open_match_stream(
+        &self,
+        table: &Table,
+        snapshot_id: i64,
+        selection: &Selection,
+        indexes: &BTreeMap<String, IndexDefinition>,
+        cols: &[String],
+    ) -> Result<(HashMap<String, FileScanTask>, futures::stream::BoxStream<'static, Result<RecordBatch>>)> {
+        let schema = table.metadata().current_schema();
+        let predicate = match_predicate(selection);
+        let plan = || {
+            let mut b = table
+                .scan()
+                .snapshot_id(snapshot_id)
+                .select(cols.iter().map(String::as_str).chain([OUT_FILE, OUT_POS]));
+            if let Some(p) = &predicate {
+                b = b.with_filter(p.clone());
+            }
+            b.build()
+        };
+        let tasks: HashMap<String, FileScanTask> = plan()?
+            .plan_files()
+            .await?
+            .map_ok(|t| (t.data_file_path().to_string(), t))
+            .try_collect()
+            .await?;
+        let stream: futures::stream::BoxStream<'static, Result<RecordBatch>> = match selection {
+            Selection::Keys { column, keys } => {
+                let field_id = schema.field_by_name(column).ok_or_else(|| invalid(format!("column {column} not found")))?.id;
+                let def = indexes.values().find(|d| d.column_field_id == field_id && d.column == *column);
+                let proj: Vec<&str> = cols.iter().map(String::as_str).collect();
+                let probe = IndexProbe {
+                    column: column.clone(),
+                    keys: keys.clone(),
+                    def: def.cloned(),
+                };
+                // The lookup already materialized its batches. Hand them out one at a time so the
+                // transform does not keep a second copy of every matched row.
+                let r = lookup_impl(
+                    self.catalog.as_ref(),
+                    &self.cache,
+                    table,
+                    &[probe],
+                    IndexCombine::And,
+                    Some(&proj),
+                    true,
+                    None,
+                    None,
+                )
+                .await?;
+                Box::pin(futures::stream::iter(r.batches.into_iter().map(Ok)))
+            }
+            _ => {
+                let stream = plan()?.to_arrow().await?;
+                Box::pin(stream.map(|b| b.and_then(|b| normalize_file_col(&b))))
+            }
+        };
+        Ok((tasks, stream))
     }
 
     /// Feed rows of the selection (`cols` + `_file` + `_pos`) to `sink`; return the planned
@@ -612,7 +764,18 @@ impl RowMutator {
                     keys: keys.clone(),
                     def: def.cloned(),
                 };
-                let r = lookup_impl(self.catalog.as_ref(), &self.cache, table, &[probe], IndexCombine::And, Some(&proj), true, None).await?;
+                let r = lookup_impl(
+                    self.catalog.as_ref(),
+                    &self.cache,
+                    table,
+                    &[probe],
+                    IndexCombine::And,
+                    Some(&proj),
+                    true,
+                    None,
+                    None,
+                )
+                .await?;
                 for b in r.batches {
                     sink(b)?;
                 }
@@ -625,6 +788,28 @@ impl RowMutator {
             }
         }
         Ok(tasks)
+    }
+}
+
+fn record_positions(batch: &RecordBatch, by_file: &mut BTreeMap<String, BTreeSet<i64>>, count: &mut u64) -> Result<()> {
+    let files = to_string_array(batch.column_by_name(OUT_FILE).ok_or_else(|| unexpected("_file"))?)?;
+    let pos = batch
+        .column_by_name(OUT_POS)
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>().cloned())
+        .ok_or_else(|| unexpected("_pos"))?;
+    for i in 0..batch.num_rows() {
+        if by_file.entry(files.value(i).to_string()).or_default().insert(pos.value(i)) {
+            *count += 1;
+        }
+    }
+    Ok(())
+}
+
+fn match_predicate(selection: &Selection) -> Option<Predicate> {
+    match selection {
+        Selection::All => None,
+        Selection::Predicate(p) => Some(p.clone()),
+        Selection::Keys { column, keys } => Some(Reference::new(column.as_str()).is_in(keys.iter().cloned())),
     }
 }
 
@@ -641,7 +826,24 @@ pub(crate) enum IndexSync {
 /// commit; then commit (index tables first unless the committer is atomic). An error after
 /// which the snapshot is nevertheless found in `main` counts as success, so non-idempotent
 /// changes are never re-planned. Returns the number of index entries written.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_with_indexes(
+    catalog: &dyn Catalog,
+    committer: &dyn TableCommitter,
+    table: &Table,
+    sync: IndexSync,
+    indexes: &BTreeMap<String, IndexDefinition>,
+    snap: SnapshotBuilder<'_>,
+    new_files: &[DataFile],
+    tapped: Option<&ClosedTap>,
+) -> Result<u64> {
+    commit_seeded(catalog, committer, table, sync, indexes, snap, new_files, tapped)
+        .await
+        .map_err(|e| e.error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_seeded(
     catalog: &dyn Catalog,
     committer: &dyn TableCommitter,
     table: &Table,
@@ -649,7 +851,8 @@ pub(crate) async fn commit_with_indexes(
     indexes: &BTreeMap<String, IndexDefinition>,
     mut snap: SnapshotBuilder<'_>,
     new_files: &[DataFile],
-) -> Result<u64> {
+    tapped: Option<&ClosedTap>,
+) -> std::result::Result<u64, AttemptErr> {
     let new_seq = snap.sequence_number();
     let new_id = snap.snapshot_id();
     let advancing: Vec<IndexDefinition> = indexes
@@ -671,18 +874,32 @@ pub(crate) async fn commit_with_indexes(
             catalog.load_table(&ident).await
         }))
         .await?;
-        let written = index_new_files_all(table, &advancing, &tables, new_files, new_seq).await?;
+        let written = match tapped {
+            Some(closed) => index_from_tap(&advancing, &tables, closed, new_seq).await?,
+            None => index_new_files_all(table, &advancing, &tables, new_files, new_seq).await?,
+        };
         tables.into_iter().zip(written).collect::<Vec<_>>()
     };
     let mut index_changes = Vec::new();
     let mut index_entries = 0;
+    let mut index_seeds = Vec::new();
     let mut produced = produced.into_iter();
     for mut def in advancing {
         if let Some((index_table, (files, n))) = produced.next() {
             index_entries += n;
             if !files.is_empty() {
                 let mut isnap = SnapshotBuilder::new(&index_table);
-                isnap.add_data_files(index_table.metadata().default_partition_spec_id(), files);
+                let spec_id = index_table.metadata().default_partition_spec_id();
+                index_seeds.push(IndexSeed {
+                    ident: index_table.identifier().clone(),
+                    snapshot_id: isnap.snapshot_id(),
+                    files: files.clone(),
+                    spec_id,
+                    schema_id: index_table.metadata().current_schema_id(),
+                    parent_snapshot_id: index_table.metadata().current_snapshot_id(),
+                    def: def.clone(),
+                });
+                isnap.add_data_files(spec_id, files);
                 index_changes.push(isnap.build().await?);
             }
         }
@@ -692,13 +909,36 @@ pub(crate) async fn commit_with_indexes(
             updates: HashMap::from([(def.property_key(), def.to_property_value()?)]),
         });
     }
+    let meta = table.metadata();
+    let seed = CommitSeed {
+        parent_snapshot_id: meta.current_snapshot_id(),
+        schema_id: meta.current_schema_id(),
+        spec_ids: meta.partition_specs_iter().map(|s| s.spec_id()).collect(),
+        added_data: snap.added_data().to_vec(),
+        added_deletes: snap.added_deletes().to_vec(),
+        removed_deletes: snap.removed_deletes().iter().cloned().collect(),
+        removed_data: snap.removed_data().iter().cloned().collect(),
+        touched: crate::rebase::touch_set(
+            &snap.added_data().iter().map(|(f, _)| f.clone()).collect::<Vec<_>>(),
+            &snap.removed_data().iter().cloned().collect::<Vec<_>>(),
+            snap.added_deletes(),
+        ),
+        base_snapshot_id: new_id,
+        indexes: index_seeds,
+        summary: Vec::new(),
+        rows: 0,
+    };
     let base_change = snap.build().await?;
     match commit_changes(committer, index_changes, base_change).await {
         Ok(()) => Ok(index_entries),
         // The commit may have been applied although we got an error (lost response,
         // retried request answered with 409): check for our snapshot id first.
         Err(_) if snapshot_landed(catalog, table.identifier(), new_id).await => Ok(index_entries),
-        Err(e) => Err(e),
+        Err(error) if crate::commit::is_conflict(&error) => Err(AttemptErr {
+            error,
+            seed: Some(Box::new(seed)),
+        }),
+        Err(error) => Err(AttemptErr { error, seed: None }),
     }
 }
 
@@ -750,6 +990,29 @@ pub(crate) async fn write_data_files(table: &Table, batches: Vec<RecordBatch>) -
     }
 }
 
+async fn index_from_tap(defs: &[IndexDefinition], index_tables: &[Table], closed: &ClosedTap, seq: i64) -> Result<Vec<(Vec<DataFile>, u64)>> {
+    let mut out = Vec::with_capacity(defs.len());
+    for (def, index_table) in defs.iter().zip(index_tables) {
+        let mut writer = IndexEntryWriter::new(index_table)?;
+        for slice in index_slices(closed, seq, def)? {
+            writer.write_with(&slice.key, slice.path, slice.positions, slice.seqs, &slice.includes).await?;
+        }
+        out.push(writer.close().await?);
+    }
+    Ok(out)
+}
+
+fn column_of(batch: &RecordBatch, id: i32) -> Result<ArrayRef> {
+    batch
+        .schema()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .find(|(field, _)| field_id(field) == Some(id))
+        .map(|(_, col)| col.clone())
+        .ok_or_else(|| unexpected(format!("field {id} missing in new data file")))
+}
+
 /// Index entries for freshly written data files. Each file is opened once and every indexed
 /// key column is projected from that read. The row ordinal in the file is the position.
 async fn index_new_files_all(
@@ -769,14 +1032,18 @@ async fn index_new_files_all(
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await.map_err(ext("open new data file"))?;
         let mut roots = Vec::with_capacity(defs.len());
         for def in defs {
-            let root = builder
-                .schema()
-                .fields()
-                .iter()
-                .position(|x| field_id(x) == Some(def.column_field_id))
-                .ok_or_else(|| unexpected("indexed column missing in new data file"))?;
-            if !roots.contains(&root) {
-                roots.push(root);
+            let mut ids = vec![def.column_field_id];
+            ids.extend(def.included.iter().map(|c| c.field_id));
+            for id in ids {
+                let root = builder
+                    .schema()
+                    .fields()
+                    .iter()
+                    .position(|x| field_id(x) == Some(id))
+                    .ok_or_else(|| unexpected(format!("field {id} missing in new data file")))?;
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
             }
         }
         let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
@@ -787,18 +1054,11 @@ async fn index_new_files_all(
             if n == 0 {
                 continue;
             }
-            let paths: ArrayRef = Arc::new(StringArray::from(vec![f.file_path(); n]));
-            let positions: ArrayRef = Arc::new(Int64Array::from_iter_values(pos..pos + n as i64));
-            let seqs: ArrayRef = Arc::new(Int64Array::from(vec![seq; n]));
+            let (paths, positions, seqs) = crate::arrow_util::repeated_pointer_columns(f.file_path(), pos, n, seq)?;
             for (writer, def) in writers.iter_mut().zip(defs) {
-                let key = batch
-                    .columns()
-                    .iter()
-                    .zip(batch.schema().fields())
-                    .find(|(_, field)| field_id(field) == Some(def.column_field_id))
-                    .map(|(col, _)| col.clone())
-                    .ok_or_else(|| unexpected("indexed column missing in new data file"))?;
-                writer.write(&key, paths.clone(), positions.clone(), seqs.clone()).await?;
+                let key = column_of(&batch, def.column_field_id)?;
+                let includes = def.included.iter().map(|c| column_of(&batch, c.field_id)).collect::<Result<Vec<_>>>()?;
+                writer.write_with(&key, paths.clone(), positions.clone(), seqs.clone(), &includes).await?;
             }
             pos += n as i64;
         }

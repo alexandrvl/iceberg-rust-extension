@@ -3,13 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-use arrow_schema::SchemaRef as ArrowSchemaRef;
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{Field, SchemaRef as ArrowSchemaRef};
 use futures::{StreamExt, TryStreamExt};
 use iceberg::arrow::{ArrowReaderBuilder, RecordBatchPartitionSplitter, schema_to_arrow_schema};
 use iceberg::metadata_columns::{RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS};
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{DataFile, DataFileFormat, Schema};
+use iceberg::spec::{DataFile, DataFileFormat, PartitionKey, Schema, Struct};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -23,7 +23,7 @@ use parquet::file::properties::WriterProperties;
 
 use crate::arrow_util::{conform, to_string_array};
 use crate::error::{ext, invalid};
-use crate::registry::{self, DEFINITION_VERSION, IndexDefinition};
+use crate::registry::{self, DEFINITION_VERSION, DEFINITION_VERSION_COVERING, IncludedColumn, IndexDefinition};
 use crate::schema::{self, COL_FILE, COL_KEY, COL_POS, COL_SEQ};
 
 /// Marker properties on index tables.
@@ -33,15 +33,42 @@ pub const PROP_INDEX_NAME: &str = "ext.index.name";
 /// Default number of buckets of an index table.
 pub const DEFAULT_BUCKETS: u32 = 16;
 
+/// Buffered Arrow bytes per index bucket before that bucket is sorted and flushed.
+pub const INDEX_BUCKET_FLUSH_BYTES: usize = 4 << 20;
+
 /// Options for [`IndexManager::create_index`].
 #[derive(Debug, Clone)]
 pub struct CreateIndexOptions {
     pub buckets: u32,
+    /// Top-level primitive columns stored beside the key. Empty keeps definition version 1.
+    pub included: Vec<String>,
+    #[doc(hidden)]
+    pub page_index: bool,
+    #[doc(hidden)]
+    pub flush_bytes: usize,
+    #[doc(hidden)]
+    pub max_row_group_rows: Option<usize>,
+    #[doc(hidden)]
+    pub page_row_limit: Option<usize>,
 }
 
 impl Default for CreateIndexOptions {
     fn default() -> Self {
-        Self { buckets: DEFAULT_BUCKETS }
+        Self {
+            buckets: DEFAULT_BUCKETS,
+            included: Vec::new(),
+            page_index: true,
+            flush_bytes: INDEX_BUCKET_FLUSH_BYTES,
+            max_row_group_rows: None,
+            page_row_limit: None,
+        }
+    }
+}
+
+impl CreateIndexOptions {
+    pub fn with_included(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.included = columns.into_iter().map(Into::into).collect();
+        self
     }
 }
 
@@ -91,9 +118,14 @@ impl IndexManager {
             .ok_or_else(|| invalid(format!("column {column} not found in {base}")))?
             .clone();
         schema::check_indexable(&field.field_type)?;
+        let included = resolve_included(table.metadata().current_schema().as_ref(), column, &opts.included)?;
 
         let mut def = IndexDefinition {
-            version: DEFINITION_VERSION,
+            version: if included.is_empty() {
+                DEFINITION_VERSION
+            } else {
+                DEFINITION_VERSION_COVERING
+            },
             name: name.to_string(),
             column: column.to_string(),
             column_field_id: field.id,
@@ -103,8 +135,9 @@ impl IndexManager {
             generation: 0,
             synced_snapshot_id: None,
             synced_sequence_number: 0,
+            included,
         };
-        let entries = self.build_generation(&table, &mut def).await?;
+        let entries = self.build_generation(&table, &mut def, &opts).await?;
         self.save_definition(base, &def).await?;
         let _ = entries;
         Ok(def)
@@ -132,7 +165,7 @@ impl IndexManager {
             .collect();
         let files = tasks.len();
         let index_table = self.catalog.load_table(&def.index_ident()?).await?;
-        let (data_files, entries) = write_index_entries(&table, &index_table, &def, tasks).await?;
+        let (data_files, entries) = write_index_entries(&table, &index_table, &def, tasks, &CreateIndexOptions::default()).await?;
         if !data_files.is_empty() {
             commit_append(self.catalog.as_ref(), &index_table, data_files).await?;
         }
@@ -170,7 +203,7 @@ impl IndexManager {
         let mut def = old.clone();
         def.generation += 1;
         def.index_table = format!("{}__idx_{}_g{}", table.identifier().name(), def.name, def.generation);
-        let entries = self.build_generation(table, &mut def).await?;
+        let entries = self.build_generation(table, &mut def, &CreateIndexOptions::default()).await?;
         self.save_definition(table.identifier(), &def).await?;
         let old_ident = old.index_ident()?;
         if self.catalog.table_exists(&old_ident).await? {
@@ -180,16 +213,16 @@ impl IndexManager {
     }
 
     /// Create the index table named in `def` and fill it from `table`'s current snapshot.
-    async fn build_generation(&self, table: &Table, def: &mut IndexDefinition) -> Result<u64> {
-        let key_type = table
-            .metadata()
-            .current_schema()
+    async fn build_generation(&self, table: &Table, def: &mut IndexDefinition, opts: &CreateIndexOptions) -> Result<u64> {
+        let base_schema = table.metadata().current_schema();
+        let key_type = base_schema
             .field_by_id(def.column_field_id)
             .ok_or_else(|| invalid(format!("indexed column {} was dropped", def.column)))?
             .field_type
             .as_ref()
             .clone();
-        let idx_schema = schema::index_schema(&key_type)?;
+        let included = schema::included_fields(base_schema.as_ref(), &def.included)?;
+        let idx_schema = schema::index_schema_with(&key_type, &included)?;
         let creation = TableCreation::builder()
             .name(def.index_table.clone())
             .schema(idx_schema.clone())
@@ -208,7 +241,7 @@ impl IndexManager {
             return Ok(0);
         };
         let tasks = plan_index_source(table, def, current.snapshot_id()).await?;
-        let (files, entries) = write_index_entries(table, &index_table, def, tasks).await?;
+        let (files, entries) = write_index_entries(table, &index_table, def, tasks, opts).await?;
         if !files.is_empty() {
             commit_append(self.catalog.as_ref(), &index_table, files).await?;
         }
@@ -267,11 +300,38 @@ pub(crate) async fn covered_files(table: &Table, def: &IndexDefinition) -> Resul
         .await
 }
 
+fn resolve_included(schema: &Schema, key: &str, names: &[String]) -> Result<Vec<IncludedColumn>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if name == key {
+            return Err(invalid(format!("included column {name} is the index key")));
+        }
+        if !seen.insert(name.as_str()) {
+            return Err(invalid(format!("included column {name} is duplicated")));
+        }
+        if matches!(name.as_str(), COL_KEY | COL_FILE | COL_POS | COL_SEQ) {
+            return Err(invalid(format!("included column {name} collides with an index column")));
+        }
+        let field = schema.field_by_name(name).ok_or_else(|| invalid(format!("included column {name} not found")))?;
+        if !field.field_type.is_primitive() {
+            return Err(crate::error::feature(format!("included column {name} is not a top-level primitive")));
+        }
+        out.push(IncludedColumn {
+            name: name.clone(),
+            field_id: field.id,
+        });
+    }
+    Ok(out)
+}
+
 async fn plan_index_source(table: &Table, def: &IndexDefinition, snapshot_id: i64) -> Result<Vec<FileScanTask>> {
+    let mut cols = vec![def.column.as_str(), RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS];
+    cols.extend(def.included.iter().map(|c| c.name.as_str()));
     table
         .scan()
         .snapshot_id(snapshot_id)
-        .select([def.column.as_str(), RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS])
+        .select(cols)
         .build()?
         .plan_files()
         .await?
@@ -280,7 +340,13 @@ async fn plan_index_source(table: &Table, def: &IndexDefinition, snapshot_id: i6
 }
 
 /// Scan `tasks` of the base table and write `(key, file, pos, seq)` rows into the index table.
-async fn write_index_entries(base: &Table, index_table: &Table, def: &IndexDefinition, tasks: Vec<FileScanTask>) -> Result<(Vec<DataFile>, u64)> {
+async fn write_index_entries(
+    base: &Table,
+    index_table: &Table,
+    def: &IndexDefinition,
+    tasks: Vec<FileScanTask>,
+    opts: &CreateIndexOptions,
+) -> Result<(Vec<DataFile>, u64)> {
     if tasks.is_empty() {
         return Ok((vec![], 0));
     }
@@ -288,7 +354,7 @@ async fn write_index_entries(base: &Table, index_table: &Table, def: &IndexDefin
         .iter()
         .map(|t| (t.data_file_path().to_string(), t.data_sequence_number().unwrap_or(0)))
         .collect();
-    let mut writer = IndexEntryWriter::new(index_table)?;
+    let mut writer = IndexEntryWriter::with_options(index_table, opts)?;
     let stream = futures::stream::iter(tasks.into_iter().map(Ok)).boxed();
     let mut batches = ArrowReaderBuilder::new(base.file_io().clone(), Runtime::current())
         .build()
@@ -308,29 +374,66 @@ async fn write_index_entries(base: &Table, index_table: &Table, def: &IndexDefin
             .map(|f| f.and_then(|f| seq_by_file.get(f).copied()).unwrap_or(0))
             .collect::<Vec<_>>()
             .into();
-        writer.write(key, Arc::new(files), pos, Arc::new(seq)).await?;
+        let includes: Vec<ArrayRef> = def
+            .included
+            .iter()
+            .map(|c| {
+                batch
+                    .column_by_name(&c.name)
+                    .cloned()
+                    .ok_or_else(|| invalid(format!("included column {} missing in scan output", c.name)))
+            })
+            .collect::<Result<_>>()?;
+        if includes.is_empty() {
+            writer.write(key, Arc::new(files), pos, Arc::new(seq)).await?;
+        } else {
+            writer.write_with(key, Arc::new(files), pos, Arc::new(seq), &includes).await?;
+        }
     }
     writer.close().await
 }
 
-/// Writes `(index_key, file_path, pos, data_sequence_number)` rows into an index table:
-/// each batch is sorted by key and split by bucket partition.
+/// Writes index rows. Each bucket is buffered, sorted on flush, and written with a column
+/// index. A file is globally ordered by `index_key` when one flush covers that bucket;
+/// a later flush of the same bucket can overlap, and readers fall back when page ranges do.
 pub(crate) struct IndexEntryWriter {
     idx_arrow: ArrowSchemaRef,
     splitter: RecordBatchPartitionSplitter,
     writer: FanoutWriter<DataFileWriterBuilder<ParquetWriterBuilder, DefaultLocationGenerator, DefaultFileNameGenerator>>,
     entries: u64,
+    buckets: HashMap<Struct, BucketBuf>,
+    flush_bytes: usize,
+}
+
+struct BucketBuf {
+    key: PartitionKey,
+    batches: Vec<RecordBatch>,
+    bytes: usize,
 }
 
 impl IndexEntryWriter {
     pub(crate) fn new(index_table: &Table) -> Result<Self> {
+        Self::with_options(index_table, &CreateIndexOptions::default())
+    }
+
+    pub(crate) fn with_options(index_table: &Table, opts: &CreateIndexOptions) -> Result<Self> {
         let idx_schema: Arc<Schema> = index_table.metadata().current_schema().clone();
         let idx_arrow: ArrowSchemaRef = Arc::new(schema_to_arrow_schema(&idx_schema)?);
         let spec = index_table.metadata().default_partition_spec().clone();
         let splitter = RecordBatchPartitionSplitter::try_new_with_computed_values(idx_schema.clone(), spec)?;
-        let props = WriterProperties::builder().build();
+        let mut props = WriterProperties::builder().set_statistics_enabled(if opts.page_index {
+            parquet::file::properties::EnabledStatistics::Page
+        } else {
+            parquet::file::properties::EnabledStatistics::None
+        });
+        if let Some(rows) = opts.max_row_group_rows {
+            props = props.set_max_row_group_row_count(Some(rows));
+        }
+        if let Some(rows) = opts.page_row_limit {
+            props = props.set_data_page_row_count_limit(rows);
+        }
         let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-            ParquetWriterBuilder::new(props, idx_schema.clone()),
+            ParquetWriterBuilder::new(props.build(), idx_schema.clone()),
             index_table.file_io().clone(),
             DefaultLocationGenerator::new(index_table.metadata())?,
             DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
@@ -341,27 +444,84 @@ impl IndexEntryWriter {
             splitter,
             writer,
             entries: 0,
+            buckets: HashMap::new(),
+            flush_bytes: opts.flush_bytes.max(1),
         })
     }
 
     pub(crate) async fn write(&mut self, key: &ArrayRef, files: ArrayRef, pos: ArrayRef, seq: ArrayRef) -> Result<()> {
+        self.write_with(key, files, pos, seq, &[]).await
+    }
+
+    pub(crate) async fn write_with(&mut self, key: &ArrayRef, files: ArrayRef, pos: ArrayRef, seq: ArrayRef, includes: &[ArrayRef]) -> Result<()> {
         let key_type = self.idx_arrow.field(0).data_type();
         let key: ArrayRef = if key.data_type() == key_type {
             key.clone()
         } else {
             arrow_cast::cast(key, key_type).map_err(ext("cast index key"))?
         };
-        let out = RecordBatch::try_new(self.idx_arrow.clone(), vec![key, files, pos, seq]).map_err(ext("build index batch"))?;
-        let out = sort_by_key(&conform(&out, &self.idx_arrow)?)?;
-        self.entries += out.num_rows() as u64;
-        for (pk, part) in self.splitter.split(&out)? {
-            self.writer.write(pk, part).await?;
+        let mut cols = vec![key, files, pos, seq];
+        cols.extend(includes.iter().cloned());
+        if cols.len() != self.idx_arrow.fields().len() {
+            return Err(invalid(format!(
+                "index batch has {} columns, schema has {}",
+                cols.len(),
+                self.idx_arrow.fields().len()
+            )));
+        }
+        let schema = Arc::new(arrow_schema::Schema::new(
+            self.idx_arrow
+                .fields()
+                .iter()
+                .zip(&cols)
+                .map(|(field, col)| Arc::new(Field::new(field.name(), col.data_type().clone(), field.is_nullable()).with_metadata(field.metadata().clone())))
+                .collect::<Vec<_>>(),
+        ));
+        let out = RecordBatch::try_new(schema, cols).map_err(ext("build index batch"))?;
+        if out.num_rows() == 0 {
+            return Ok(());
+        }
+        let parts = self.splitter.split(&out)?;
+        let mut full = Vec::new();
+        for (pk, part) in parts {
+            if part.num_rows() == 0 {
+                continue;
+            }
+            let bytes = part.columns().iter().map(|c| c.get_array_memory_size()).sum::<usize>();
+            let struct_key = pk.data().clone();
+            let buf = self.buckets.entry(struct_key).or_insert_with(|| BucketBuf {
+                key: pk,
+                batches: Vec::new(),
+                bytes: 0,
+            });
+            buf.bytes += bytes;
+            buf.batches.push(part);
+            if buf.bytes >= self.flush_bytes {
+                full.push(buf.key.data().clone());
+            }
+        }
+        for key in full {
+            self.flush_key(&key).await?;
         }
         Ok(())
     }
 
-    pub(crate) async fn close(self) -> Result<(Vec<DataFile>, u64)> {
-        debug_assert!([COL_KEY, COL_FILE, COL_POS, COL_SEQ].len() == 4);
+    async fn flush_key(&mut self, key: &Struct) -> Result<()> {
+        let Some(buf) = self.buckets.remove(key) else {
+            return Ok(());
+        };
+        let merged = arrow_select::concat::concat_batches(&buf.batches[0].schema(), &buf.batches).map_err(ext("concat index bucket"))?;
+        let sorted = sort_by_key(&merged)?;
+        let plain = conform(&sorted, &self.idx_arrow)?;
+        self.entries += plain.num_rows() as u64;
+        self.writer.write(buf.key, plain).await
+    }
+
+    pub(crate) async fn close(mut self) -> Result<(Vec<DataFile>, u64)> {
+        let keys: Vec<Struct> = self.buckets.keys().cloned().collect();
+        for key in keys {
+            self.flush_key(&key).await?;
+        }
         Ok((self.writer.close().await?, self.entries))
     }
 }

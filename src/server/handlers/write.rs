@@ -50,7 +50,21 @@ pub async fn write(
         WriteMode::Append => None,
         WriteMode::MergeOnRead | WriteMode::MergeOnWrite => section.primary_key.as_ref().and_then(|cols| cols.first().map(String::as_str)),
     };
-    let outcome = state.mutator.write_rows(&ident, mode, primary_key, batches).await?;
+    let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
+    let outcome = if mode == WriteMode::Append {
+        let commit_state = Arc::clone(&state);
+        let ident = ident.clone();
+        state
+            .groups
+            .append(&key, rows, batches, move |all| {
+                let commit_state = Arc::clone(&commit_state);
+                let ident = ident.clone();
+                async move { commit_state.mutator.write_rows(&ident, WriteMode::Append, None, all).await }
+            })
+            .await?
+    } else {
+        state.mutator.write_rows(&ident, mode, primary_key, batches).await?
+    };
     Ok(Json(WriteResponse {
         status: "committed",
         mode,

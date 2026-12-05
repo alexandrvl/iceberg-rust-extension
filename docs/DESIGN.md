@@ -125,9 +125,12 @@ distributed key index.
 
 - **Partition spec:** `bucket(N, index_key)`, with N = 16 by default. A point lookup touches a
   single bucket.
-- **Sort order:** `index_key ASC`. Each written batch is sorted before it is split into partitions.
-- **Lookup:** a scan of the index table with `index_key IN (...)`, pruned by manifests, buckets,
-  and min/max statistics.
+- **Sort order:** `index_key ASC`. Rows are buffered per bucket and sorted when that bucket is flushed
+  (comparison sort, default 4 MiB of buffered Arrow bytes). A flush that covers the new files is
+  globally ordered by `index_key`. Older files are not assumed to be globally sorted.
+- **Lookup:** bucket-filtered row selection on the index files (`index_key IN (...)`), pruned by
+  manifests and, when the file has a column index, by Iceberg's page selection. It is not a
+  `TableScan::to_arrow()` of the index table. A file with no column index is described in §5.3.
 - **Row group derived at read time:** only `pos` is stored. The row group comes from the row-group
   row counts in `ParquetMetaData`, which avoids keeping a second coordinate in sync.
 - **Indexable types:** int, long, string, date, uuid, binary, decimal, timestamp, and timestamptz
@@ -297,8 +300,9 @@ SQL / API Request: `WHERE email = 'alice@x.com'` (Optional `LIMIT N`)
                                      +------------------------------------+
                                      | 8. Batch Assembly & Re-check       |
                                      | - Re-evaluate predicate on rows    |
-                                     | - If LIMIT reached: early stream   |
-                                     |   exit (drops in-flight I/O)       |
+                                     | - One partition may stop at LIMIT  |
+                                     | - Else: full matches, then one     |
+                                     |   global limit after the partitions|
                                      +------------------------------------+
                                                        |
                                                        v
@@ -366,15 +370,12 @@ User SQL: `SELECT id, name FROM orders WHERE email = 'alice@x.com' LIMIT 5`
                                     |
                                     v
 +-----------------------------------------------------------------------------+
-| `lookup_with_limit(limit = 5)` Execution                                    |
-| - Looks up index bucket: returns pointers for 'alice@x.com'                 |
-| - Dispatches concurrent point reads for matching Parquet pages              |
-| - Streams decoded batches, re-checking predicates                           |
-| - Counter tracks rows returned:                                             |
-|     Row 1..5 fetched -> LIMIT satisfied!                                   |
-| - Immediate early cancellation:                                             |
-|     * Dropping stream cancels pending background page fetches               |
-|     * Catch-up scan is skipped completely if limit already met              |
+| Partitioned execution                                                   |
+| - Output partitions = min(planned file count, session target_partitions)    |
+| - Each partition reads its full match set: point files, catch-up, routed    |
+|   scans. There is no shared early-stop counter.                             |
+| - One partition still applies the limit inside the lookup.                  |
+| - Two or more partitions return every match; one global limit keeps N rows  |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -386,7 +387,9 @@ Data files are immutable, so the write strategy decides what a point update cost
 - **Position deletes and deletion vectors** record exactly the deleted positions.
 
 The v3 spec allows at most **one DV per data file per snapshot**, so readers never have to merge a
-pile of delete files. The spec also forbids adding new v2 position delete files to v3 tables.
+pile of delete files for one file. That is separate from the lookup cache, which holds decoded
+bitmaps across lookups in one `CoveredCache` (oldest-first, 64 MiB by default). The spec also
+forbids adding new v2 position delete files to v3 tables.
 
 The crate writes:
 - **v3 tables:** one Puffin file per commit, with one `deletion-vector-v1` blob per data file.
@@ -397,8 +400,9 @@ The crate writes:
 ### Mutation pipeline (`RowMutator`)
 1. **Find target rows.** Use an index lookup (`Selection::Keys`, which returns `_file`/`_pos`) or a
    predicate scan. Then apply the exact `RowFilter`.
-2. **UPDATE only:** read the matched rows, apply the transform, and write the new rows to new data
-   files.
+2. **UPDATE only:** stream matched batches through the transform into new data files. Positions for
+   the index are assigned after those files close, per partition. The new rows are not collected
+   into one vector first.
 3. **Write deletes:** DVs or position deletes for the old positions.
 4. **Update indexes.** Every index synced to the parent snapshot gets entries for the new rows, and
    its `synced_snapshot_id` moves forward in the same base commit. Lagging indexes are left alone;
@@ -422,8 +426,12 @@ The crate writes:
 - **Uncertain outcome.** A commit that returned an error may still have landed. Before re-planning,
   the mutator looks for the snapshot id in the `main` history, so a non-idempotent UPDATE is never
   applied twice. A 409 after an uncertain attempt is tagged `commit_state_unknown`.
-- **Conflict.** On a conflict, the mutation is re-planned from scratch and retried, up to
-  `max_attempts` (default 4).
+- **Conflict.** A definite 409 is rebased when every concurrent snapshot leaves this attempt's
+  data files untouched: no add, remove, or rewrite of those files, no delete file that references
+  them, no equality delete, and no schema or partition-spec change. The rebase builds a new
+  snapshot (new id, new sequence numbers) and does not reuse the failed attempt's
+  `Idempotency-Key`. Any overlap, or a maintenance commit, is re-planned from scratch. Retries
+  stop at `max_attempts` (default 4). A landed snapshot is not applied again.
 
 ### MoR Mutation Pipeline & REST Multi-Table Commit
 
@@ -477,8 +485,8 @@ DML: `UPDATE orders SET amount = 99.00 WHERE email = 'alice@x.com'`
 +-----------------------------------+   +-------------------------------------+
 | Commit Successful                 |   | Optimistic Concurrency Retry        |
 | - Base table and index table are  |   | - Reload table metadata             |
-|   atomically updated together     |   | - Verify if commit landed in main   |
-| - Zero window of index drift      |   | - Re-plan mutation & retry (max 4)  |
+|   atomically updated together     |   | - Skip if that snapshot landed      |
+| - Zero window of index drift      |   | - Disjoint rebase, else re-plan     |
 +-----------------------------------+   +-------------------------------------+
 ```
 
@@ -578,15 +586,16 @@ A. Standard Filtered Scan (No Secondary Index)
 B. iceberg-index-ext Point Read
    Query: `WHERE email = 'alice@example.com'`
    +-----------------------------------------------------------------+
-   | 1. Index Bucket: Hash('alice@x.com') -> Bucket 4                |
-   |    Read single ~4 KB index page -> returns (data_2, pos 42)     |
-   | 2. Base Footer: Loaded from MetadataCache (0 network I/O)       |
-   | 3. Parquet Page Index: pos 42 maps to Row Group 0, Page 0       |
-   | 4. Data Fetch: Read ONLY Page 0 (~8 KB chunk) over S3           |
+   | 1. Bucket filter: hash(email) selects one index partition       |
+   | 2. Index files in that bucket: equality predicate, plus         |
+   |    Iceberg's column-index page selection when the file has one  |
+   |    A file with no column index is the §5.3 case                 |
+   | 3. Pointers (file_path, pos) for the surviving index rows       |
+   | 4. Base file: footer from MetadataCache, then the pages that    |
+   |    contain those positions                                      |
    +-----------------------------------------------------------------+
-   S3 Network I/O: ~12 KB transferred (99.9% reduction)
-   Decompression: Only target Parquet page decompressed
-   Latency: 2 ms – 26 ms
+   The index read is the pages Iceberg selects in the matching bucket,
+   not one assumed 4 KB page and not a full index-table scan.
 ```
 
 ### 5.2 Measured performance & benchmark results
@@ -785,8 +794,17 @@ The tests cover:
 - Cross-checking our DVs with Spark and iceberg-java readers.
 - Equality deletes in non-Parquet files or on nested fields still force the scan path.
 - Encrypted tables are rejected.
-- A 409 rebase reuses no manifests (it does a full re-plan).
-- `IndexedIcebergScanExec` has a single output partition.
+- A disjoint 409 rebases onto the new parent. Overlap, schema or spec changes, and maintenance
+  commits still re-plan. Rebase does not reuse the failed attempt's `Idempotency-Key`.
+- `IndexedIcebergScanExec` uses `min(file count, session target_partitions)` partitions (at least
+  one). Each partition reads its full match set. A global limit is applied after that when there
+  is more than one partition. DML stays one partition.
+- Manifest bin-pack is off unless `SnapshotBuilder::with_manifest_binpack` is set. When on, it
+  packs only a manifest list longer than 30, and only manifests under 1,000 entries that share
+  content type and partition spec, and only in groups of two or more.
+- Append group commit is off unless `group_commit_linger_ms` is set (20 ms is the enable value).
+  `group_commit_max_batch_rows` defaults to 50,000. Merge writes stay one request per commit.
+- Point reads still coalesce with the existing 1 MiB reader. Deletes are not buffered across commits.
 - Orphan-file listing for object stores needs a user-supplied `FileLister`.
 - Compaction output is not binned by partition.
 - Internals should move to upstream APIs when they land: #3134 (`TransactionAction` / custom

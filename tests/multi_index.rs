@@ -148,7 +148,17 @@ fn probe(def: IndexDefinition, keys: Vec<Datum>) -> IndexProbe {
 async fn create_on(env: &Env, cols: &[(&str, &str)]) {
     let mgr = IndexManager::new(env.catalog.clone());
     for (name, col) in cols {
-        mgr.create_index(&env.ident, name, col, CreateIndexOptions { buckets: 4 }).await.unwrap();
+        mgr.create_index(
+            &env.ident,
+            name,
+            col,
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         mgr.refresh_index(&env.ident, name).await.unwrap();
     }
 }

@@ -6,6 +6,8 @@ server:
   request_timeout_secs: 30    # raise this for merge-on-write of large files
   max_json_bytes: 8388608
   max_rows: 10000
+  group_commit_linger_ms: 0   # 0 commits an append alone; 20 waits for more appends
+  group_commit_max_batch_rows: 50000
 
 catalog:
   type: rest                  # rest | memory

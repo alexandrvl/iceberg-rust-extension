@@ -44,7 +44,7 @@ Toolchain: Rust 1.95+ (edition 2024), arrow/parquet 58.4, DataFusion 54.
 use iceberg_index_ext::*;
 
 let mgr = IndexManager::new(catalog.clone());
-mgr.create_index(&ident, "idx_email", "email", CreateIndexOptions { buckets: 16 }).await?;
+mgr.create_index(&ident, "idx_email", "email", CreateIndexOptions { buckets: 16, ..Default::default() }).await?;
 
 // Uses the index if one exists on `email`; otherwise does a filtered scan.
 let q = IndexedQuery::new(catalog.clone());
@@ -73,7 +73,7 @@ Committers:
 
 ```rust
 let s = IndexedSession::with_committer(SessionContext::new(), "cat", catalog, committer).await?;
-s.sql("CREATE INDEX IF NOT EXISTS idx_email ON ns.orders (email) WITH (buckets = 16)").await?;
+s.sql("CREATE INDEX IF NOT EXISTS idx_email ON ns.orders (email) INCLUDE (amount) WITH (buckets = 16)").await?;
 s.sql("SELECT * FROM cat.ns.orders WHERE email IN ('a@x', 'b@x')").await?.show().await?;
 s.sql("UPDATE cat.ns.orders SET amount = 0 WHERE email = 'a@x'").await?;
 s.sql("REFRESH INDEX idx_email ON ns.orders").await?;
@@ -81,16 +81,21 @@ s.sql("SELECT * FROM iceberg_indexes('ns.orders')").await?;
 s.sql("DROP INDEX IF EXISTS idx_email ON ns.orders").await?;
 ```
 
-If you run `EXPLAIN` on an indexed query, the plan shows `IndexedIcebergScanExec`. Key filters on
-indexed columns are pushed down `Exact`, so a `LIMIT` reaches the scan (`limit=N` in the plan) and
-the lookup stops reading once it has enough rows. An `AND` of several indexed equalities probes
-the smaller side first and intersects when that side is wide. One `OR` across indexed columns
-unions those indexes (`combine=Or` in the plan).
+If you run `EXPLAIN` on an indexed query, the plan shows `IndexedIcebergScanExec` with
+`partitions=N` (`N` is `min(file count, target_partitions)`, at least 1). Key filters on indexed
+columns are pushed down `Exact`, so a `LIMIT` is visible as `limit=N`. One partition applies that
+limit inside the lookup. Several partitions each read their full match set, and one global limit
+keeps `N` rows. `INCLUDE` columns are definition version 2; a projection of only the key and those
+columns is answered from the index. An `AND` of several indexed equalities probes the smaller side
+first and intersects when that side is wide. One `OR` across indexed columns unions those indexes
+(`combine=Or` in the plan).
 
 ### HTTP server
 
 `iceberg-rest-server` (feature `server`) answers key lookups and full-row writes for tables named
-in a YAML file. It does not create the table or the index. See
+in a YAML file. It does not create the table or the index. Appends to one table can share a commit
+when `group_commit_linger_ms` is non-zero (default 0). `group_commit_max_batch_rows` defaults to
+50000. Merge modes stay one request per commit. See
 [docs/REST_SERVICE_GUIDE.md](docs/REST_SERVICE_GUIDE.md) and [config.example.yaml](config.example.yaml).
 
 ```sh

@@ -194,7 +194,15 @@ async fn http_auth_and_query_match_scan() {
     let env = setup().await;
     append(&env, &[0, 1, 2]).await;
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_id", "id", CreateIndexOptions { buckets: 2 })
+        .create_index(
+            &env.ident,
+            "idx_id",
+            "id",
+            CreateIndexOptions {
+                buckets: 2,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 
@@ -299,4 +307,131 @@ async fn http_auth_and_query_match_scan() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(query_pairs(&body), scan_ids(&env, &[9]).await);
     assert_eq!(query_pairs(&body), vec![(9, 1)]);
+}
+
+fn config_with(extra_server: &str, table: &str) -> ServerConfig {
+    ServerConfig::from_yaml(&format!(
+        r#"
+server:
+  listen: "127.0.0.1:8080"
+  request_timeout_secs: 30
+  max_json_bytes: 8388608
+  max_rows: 10000
+  {extra_server}
+catalog:
+  type: rest
+  uri: "http://127.0.0.1:9"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+admin_tokens: ["admin-token"]
+tables:
+  "ns.orders":
+    {table}
+"#
+    ))
+    .unwrap()
+}
+
+fn shared_app(env: &Env, cfg: ServerConfig) -> axum::Router {
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+        cfg,
+    ));
+    router(state)
+}
+
+async fn post(app: &axum::Router, body: Value) -> Value {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/tables/ns/orders/write")
+        .header("authorization", "Bearer write-token")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, StatusCode::OK, "{json}");
+    json
+}
+
+async fn snapshots(env: &Env) -> usize {
+    env.catalog.load_table(&env.ident).await.unwrap().metadata().snapshots().len()
+}
+
+#[tokio::test]
+async fn appends_share_one_snapshot_when_linger_is_set() {
+    let env = setup().await;
+    let app = shared_app(
+        &env,
+        config_with(
+            "group_commit_linger_ms: 20\n  group_commit_max_batch_rows: 50000",
+            "write_mode: append\n    allow_mode_override: false\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    );
+    let before = snapshots(&env).await;
+    let (a, b) = tokio::join!(
+        post(&app, json!({"records":[{"id":1,"email":"a@example.com","amount":1}]})),
+        post(&app, json!({"records":[{"id":2,"email":"b@example.com","amount":2}]})),
+    );
+    assert_eq!(a["snapshot_id"], b["snapshot_id"]);
+    assert_eq!(a["rows_affected"], 1);
+    assert_eq!(b["rows_affected"], 1);
+    assert_eq!(snapshots(&env).await, before + 1);
+    assert_eq!(scan_ids(&env, &[1, 2]).await, vec![(1, 1), (2, 2)]);
+}
+
+#[tokio::test]
+async fn linger_zero_appends_commit_separately() {
+    let env = setup().await;
+    let app = shared_app(
+        &env,
+        config_with(
+            "group_commit_linger_ms: 0\n  group_commit_max_batch_rows: 50000",
+            "write_mode: append\n    allow_mode_override: false\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    );
+    let a = post(&app, json!({"records":[{"id":1,"email":"a@example.com","amount":1}]})).await;
+    let b = post(&app, json!({"records":[{"id":2,"email":"b@example.com","amount":2}]})).await;
+    assert_ne!(a["snapshot_id"], b["snapshot_id"]);
+    assert_eq!(scan_ids(&env, &[1, 2]).await, vec![(1, 1), (2, 2)]);
+}
+
+#[tokio::test]
+async fn merge_is_not_grouped_with_append() {
+    let env = setup().await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(
+            &env.ident,
+            "idx_id",
+            "id",
+            CreateIndexOptions {
+                buckets: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    append(&env, &[1]).await;
+    let app = shared_app(
+        &env,
+        config_with(
+            "group_commit_linger_ms: 20\n  group_commit_max_batch_rows: 50000",
+            "write_mode: append\n    allow_mode_override: true\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    );
+    let (append_body, merge_body) = tokio::join!(
+        post(&app, json!({"records":[{"id":2,"email":"b@example.com","amount":2}]})),
+        post(&app, json!({"mode":"merge_on_read","records":[{"id":1,"email":"a@example.com","amount":9}]}),),
+    );
+    assert_eq!(append_body["mode"], "append");
+    assert_eq!(merge_body["mode"], "merge_on_read");
+    assert_ne!(append_body["snapshot_id"], merge_body["snapshot_id"]);
+    let rows = scan_ids(&env, &[1, 2]).await;
+    assert!(rows.contains(&(2, 2)), "{rows:?}");
+    assert!(rows.iter().any(|(id, amount)| *id == 1 && *amount == 9), "{rows:?}");
 }
