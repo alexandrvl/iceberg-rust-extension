@@ -65,6 +65,9 @@ pub async fn write(
     } else {
         state.mutator.write_rows(&ident, mode, primary_key, batches).await?
     };
+    if outcome.snapshot_id.is_some() {
+        super::super::state::schedule_index_compaction(&state, &loaded, &ident);
+    }
     Ok(Json(WriteResponse {
         status: "committed",
         mode,

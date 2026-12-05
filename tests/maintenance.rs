@@ -433,3 +433,69 @@ async fn orphan_files_are_removed() {
             .is_empty()
     );
 }
+
+async fn index_files_per_bucket(env: &Env) -> Vec<usize> {
+    use iceberg::spec::{Literal, PrimitiveLiteral};
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
+    let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
+    let tasks: Vec<iceberg::scan::FileScanTask> = idx.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut counts: HashMap<i32, std::collections::HashSet<String>> = HashMap::new();
+    for task in &tasks {
+        let Some(partition) = task.partition() else {
+            continue;
+        };
+        let fields = partition.fields();
+        let Some(lit) = fields.first().and_then(|f| f.as_ref()).and_then(Literal::as_primitive_literal) else {
+            continue;
+        };
+        let PrimitiveLiteral::Int(id) = lit else {
+            continue;
+        };
+        counts.entry(id).or_default().insert(task.data_file_path().to_string());
+    }
+    let mut sizes: Vec<usize> = counts.values().map(std::collections::HashSet::len).collect();
+    sizes.sort_unstable();
+    sizes
+}
+
+/// An append-only index with a bucket over 8 files is rewritten even though every entry is live.
+#[tokio::test]
+async fn live_bucket_over_file_limit_is_rewritten() {
+    let env = setup(FormatVersion::V2).await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    append(&env, 0..40, 40).await;
+    mgr.create_index(
+        &env.ident,
+        "idx_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for i in 0..12 {
+        let start = 40 + i * 30;
+        append(&env, start..start + 30, 30).await;
+        mgr.refresh_index(&env.ident, "idx_email").await.unwrap();
+    }
+    let before = index_files_per_bucket(&env).await;
+    assert!(before.iter().any(|n| *n > 8), "files per bucket before = {before:?}");
+    let rows_before = index_rows(&env).await;
+
+    let ic = maint(&env).compact_index(&env.ident, "idx_email").await.unwrap();
+    assert!(ic.committed, "{ic:?}");
+    assert_eq!(ic.entries_before, rows_before, "{ic:?}");
+    assert_eq!(ic.entries_after, ic.entries_before, "{ic:?}");
+    assert!(ic.files_after < ic.files_before, "{ic:?}");
+    let after = index_files_per_bucket(&env).await;
+    assert!(after.iter().all(|n| *n == 1), "files per bucket after = {after:?}");
+    assert_eq!(index_rows(&env).await, rows_before);
+    check_all(&env).await;
+
+    let again = maint(&env).compact_index(&env.ident, "idx_email").await.unwrap();
+    assert!(!again.committed, "{again:?}");
+    assert_eq!(index_files_per_bucket(&env).await, after);
+}

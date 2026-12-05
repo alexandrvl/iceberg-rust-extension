@@ -2,6 +2,8 @@
 //!
 //! * [`Maintenance::compact_index`] — rewrites an index table keeping only *live* entries:
 //!   pointers into files still live at the index's synced snapshot and not deleted there.
+//!   A bucket with more than [`INDEX_BUCKET_FILE_LIMIT`] files is rewritten even when every
+//!   entry is live.
 //!   Pointers are immutable, so an entry dead at the synced snapshot stays dead (a rollback
 //!   past it makes the index non-ancestral, which forces a rebuild anyway).
 //! * [`Maintenance::compact_data_files`] — rewrites base data files that carry deletes (and
@@ -42,6 +44,7 @@ use crate::deletes::DeleteResolver;
 use crate::error::{ext, feature, invalid, unexpected};
 use crate::manager::{IndexEntryWriter, IndexManager, RefreshOutcome, synced_is_ancestor};
 use crate::mutate::{IndexSync, commit_with_indexes, write_data_files};
+use crate::query::max_files_in_one_bucket;
 use crate::registry::{self, IndexDefinition};
 use crate::schema::{COL_FILE, COL_KEY, COL_POS, COL_SEQ};
 use crate::snapshot::{DeleteFileKey, SnapshotBuilder};
@@ -52,6 +55,10 @@ const DELETE_RESOLVE_CONCURRENCY: usize = 16;
 /// Sibling index compactions and expirations polled at once. Each touches its own table.
 const INDEX_MAINT_CONCURRENCY: usize = 4;
 
+/// Rewrite an index when any bucket has more data files than this, even when every entry
+/// is still live. Compaction also reads at most this many index files at once.
+pub const INDEX_BUCKET_FILE_LIMIT: usize = 8;
+
 /// Result of [`Maintenance::compact_index`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexCompaction {
@@ -59,7 +66,8 @@ pub struct IndexCompaction {
     pub entries_after: u64,
     pub files_before: usize,
     pub files_after: usize,
-    /// `false` when nothing was dead and no commit was made.
+    /// `false` when nothing was dead, no bucket exceeded [`INDEX_BUCKET_FILE_LIMIT`] files,
+    /// and no commit was made.
     pub committed: bool,
 }
 
@@ -220,19 +228,24 @@ impl Maintenance {
                 .collect())
         };
         let read = |cols: &[&str]| -> Result<_> {
-            let mut s = index_table.scan().snapshot_id(index_snapshot.snapshot_id()).select(cols.iter().copied());
-            s = s.with_row_selection_enabled(false);
-            s.build()
+            index_table
+                .scan()
+                .snapshot_id(index_snapshot.snapshot_id())
+                .select(cols.iter().copied())
+                .with_row_selection_enabled(false)
+                .with_data_file_concurrency_limit(INDEX_BUCKET_FILE_LIMIT)
+                .build()
         };
 
-        // Pass 1: count dead entries reading only (file, pos, seq); no rewrite when none.
+        // Pass 1: count dead entries reading only (file, pos, seq). Skip the rewrite when
+        // nothing is dead and no bucket is over the file limit.
         let mut stream = read(&[COL_FILE, COL_POS, COL_SEQ])?.to_arrow().await?;
         let mut dead = 0u64;
         while let Some(b) = stream.try_next().await? {
             stats.entries_before += b.num_rows() as u64;
             dead += keep_mask(&b)?.iter().filter(|k| *k != Some(true)).count() as u64;
         }
-        if dead == 0 {
+        if dead == 0 && max_files_in_one_bucket(&tasks) <= INDEX_BUCKET_FILE_LIMIT {
             stats.entries_after = stats.entries_before;
             stats.files_after = stats.files_before;
             return Ok(stats);
@@ -241,6 +254,7 @@ impl Maintenance {
         // Pass 2: rewrite the live entries. Reads the same snapshot, so counts match pass 1.
         let mut writer = IndexEntryWriter::new(&index_table)?;
         let mut stream = ArrowReaderBuilder::new(index_table.file_io().clone(), Runtime::current())
+            .with_data_file_concurrency_limit(INDEX_BUCKET_FILE_LIMIT)
             .build()
             .read(futures::stream::iter(tasks.into_iter().map(Ok)).boxed())?
             .stream();

@@ -435,3 +435,196 @@ async fn merge_is_not_grouped_with_append() {
     assert!(rows.contains(&(2, 2)), "{rows:?}");
     assert!(rows.iter().any(|(id, amount)| *id == 1 && *amount == 9), "{rows:?}");
 }
+
+fn is_index_compaction(changes: &[iceberg_index_ext::TableChange]) -> bool {
+    changes.iter().any(|change| {
+        change.updates.iter().any(|update| match update {
+            iceberg::TableUpdate::AddSnapshot { snapshot } => snapshot
+                .summary()
+                .additional_properties
+                .get("ext.index.compaction")
+                .is_some_and(|value| value == "true"),
+            _ => false,
+        })
+    })
+}
+
+/// Blocks index-compaction commits until `gate` is set. Other commits pass through.
+struct HoldCommitter {
+    inner: CatalogSwapCommitter,
+    gate: tokio::sync::watch::Receiver<bool>,
+    inflight: tokio::sync::watch::Sender<usize>,
+    inflight_count: Arc<std::sync::atomic::AtomicUsize>,
+    started: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::fmt::Debug for HoldCommitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HoldCommitter").finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl iceberg_index_ext::TableCommitter for HoldCommitter {
+    async fn commit(&self, changes: Vec<iceberg_index_ext::TableChange>) -> iceberg::Result<()> {
+        if !is_index_compaction(&changes) {
+            return self.inner.commit(changes).await;
+        }
+        use std::sync::atomic::Ordering;
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let now = self.inflight_count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inflight.send(now).ok();
+        let mut gate = self.gate.clone();
+        while !*gate.borrow() {
+            if gate.changed().await.is_err() {
+                break;
+            }
+        }
+        let result = self.inner.commit(changes).await;
+        let now = self.inflight_count.fetch_sub(1, Ordering::SeqCst) - 1;
+        self.inflight.send(now).ok();
+        result
+    }
+
+    fn atomic_multi_table(&self) -> bool {
+        self.inner.atomic_multi_table()
+    }
+}
+
+async fn index_files_per_bucket(env: &Env) -> Vec<usize> {
+    use iceberg::spec::{Literal, PrimitiveLiteral};
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_id").unwrap().unwrap();
+    let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
+    let tasks: Vec<iceberg::scan::FileScanTask> = idx.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut counts: HashMap<i32, std::collections::HashSet<String>> = HashMap::new();
+    for task in &tasks {
+        let Some(partition) = task.partition() else {
+            continue;
+        };
+        let Some(lit) = partition.fields().first().and_then(|f| f.as_ref()).and_then(Literal::as_primitive_literal) else {
+            continue;
+        };
+        let PrimitiveLiteral::Int(id) = lit else {
+            continue;
+        };
+        counts.entry(id).or_default().insert(task.data_file_path().to_string());
+    }
+    let mut sizes: Vec<usize> = counts.values().map(std::collections::HashSet::len).collect();
+    sizes.sort_unstable();
+    sizes
+}
+
+/// Crossing the file limit schedules one compaction. A second commit while it runs does not
+/// start another, and a lookup in that window matches a scan.
+#[tokio::test]
+async fn background_compaction_is_one_at_a_time() {
+    use std::sync::atomic::Ordering;
+
+    let env = setup().await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    append(&env, &[0]).await;
+    mgr.create_index(
+        &env.ident,
+        "idx_id",
+        "id",
+        CreateIndexOptions {
+            buckets: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for id in 1..=10 {
+        append(&env, &[id]).await;
+        mgr.refresh_index(&env.ident, "idx_id").await.unwrap();
+    }
+    let before = index_files_per_bucket(&env).await;
+    assert!(before.iter().any(|n| *n > 8), "files per bucket = {before:?}");
+
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let (inflight_tx, inflight_rx) = tokio::sync::watch::channel(0usize);
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let committer = HoldCommitter {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        gate: gate_rx,
+        inflight: inflight_tx,
+        inflight_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        started: Arc::clone(&started),
+    };
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(committer),
+        config_with(
+            "",
+            "write_mode: merge_on_read\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    ));
+    let app = router(state);
+    let mut inflight = inflight_rx;
+
+    let first = post(&app, json!({"records":[{"id":100,"email":"n@example.com","amount":100}]})).await;
+    assert_eq!(first["status"], "committed");
+    while *inflight.borrow() == 0 {
+        inflight.changed().await.expect("compaction commit");
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    assert_eq!(*inflight.borrow(), 1);
+
+    let second = post(&app, json!({"records":[{"id":101,"email":"m@example.com","amount":101}]})).await;
+    assert_eq!(second["status"], "committed");
+    assert_eq!(started.load(Ordering::SeqCst), 1, "a second commit must not start another compaction");
+    assert_eq!(*inflight.borrow(), 1);
+
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":[0, 100, 999],"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(query_pairs(&body), scan_ids(&env, &[0, 100, 999]).await);
+
+    gate_tx.send(true).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let files = index_files_per_bucket(&env).await;
+        if files == [1] && *inflight.borrow() == 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "compaction did not finish, files={files:?}");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), inflight.changed()).await;
+    }
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":[1, 101],"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(query_pairs(&body), scan_ids(&env, &[1, 101]).await);
+}
+
+async fn call_on(app: &axum::Router, method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let req = req
+        .header("content-type", "application/json")
+        .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, json)
+}

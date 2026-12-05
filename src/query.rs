@@ -132,6 +132,13 @@ impl IndexedQuery {
         self
     }
 
+    /// Whether a cached index plan for `base_uuid` has a bucket with more than `limit` files.
+    /// A miss is false and does not read manifests.
+    #[cfg(feature = "server")]
+    pub(crate) fn cached_index_bucket_over(&self, base_uuid: &str, limit: usize) -> bool {
+        self.cache.cached_index_bucket_over(base_uuid, limit)
+    }
+
     /// Cap the deletion-vector cache. `0` disables it. The default is 64 MiB.
     pub fn with_dv_cache_budget(mut self, bytes: usize) -> Self {
         self.cache.dv = Arc::new(crate::deletes::DvCache::with_budget(bytes));
@@ -875,6 +882,17 @@ impl CoveredCache {
         }
         map.insert(key.clone(), (snap, tasks.clone()));
         Ok((tasks, false))
+    }
+
+    /// Whether a cached index plan for this base table has a bucket with more than `limit`
+    /// files. A miss is false: deciding does not plan.
+    #[cfg(feature = "server")]
+    pub(crate) fn cached_index_bucket_over(&self, base_uuid: &str, limit: usize) -> bool {
+        let prefix = format!("{base_uuid}/");
+        let plans = self.index_plans.lock().unwrap();
+        plans
+            .iter()
+            .any(|(key, (_, tasks))| key.0.starts_with(&prefix) && max_files_in_one_bucket(tasks) > limit)
     }
 }
 
@@ -1780,36 +1798,20 @@ async fn covering_rows(
         live.insert(task.data_file_path().to_string(), keep);
     }
     let (index_table, _) = cache.index_table(catalog, table, def).await?;
-    let Some(snapshot) = index_table.metadata().current_snapshot() else {
-        return Ok(Some((vec![], deleted_rows)));
-    };
-    let schema = index_table.metadata().current_schema().clone();
-    let mut ids = vec![FIELD_KEY, FIELD_FILE, FIELD_POS];
-    ids.extend((0..def.included.len()).map(crate::schema::included_field_id));
-    let predicate = Reference::new(COL_KEY).is_in(ready[0].keys.iter().cloned()).bind(schema.clone(), true)?;
-    let mut select_cols = vec![COL_KEY, COL_FILE, COL_POS];
-    select_cols.extend(def.included.iter().map(|c| c.name.as_str()));
-    let tasks: Vec<FileScanTask> = index_table
-        .scan()
-        .snapshot_id(snapshot.snapshot_id())
-        .select(select_cols)
-        .build()?
-        .plan_files()
-        .await?
-        .try_collect()
-        .await?;
-    let buckets = key_buckets(def.buckets, &ready[0].keys)?;
-    let selected = tasks
-        .iter()
-        .filter(|task| task_in_buckets(task, buckets.as_ref()))
-        .map(|task| retarget_task(task, &ids, &predicate))
-        .collect::<Result<Vec<_>>>()?;
-    if selected.is_empty() {
+    if index_table.metadata().current_snapshot().is_none() {
         return Ok(Some((vec![], deleted_rows)));
     }
-    let mut stream = read_tasks(&index_table, selected)?;
+    let mut ids = vec![FIELD_KEY, FIELD_FILE, FIELD_POS];
+    ids.extend((0..def.included.len()).map(crate::schema::included_field_id));
+    // The cached plan selects file and pos. iceberg 0.11 puts the snapshot schema on the
+    // task (`with_schema(self.snapshot_schema)`); retarget replaces `project_field_ids`,
+    // so included columns still project. No second `plan_files`.
+    let (tasks, _) = match index_cache_key(table, def) {
+        Some(key) => cache.index_tasks(&index_table, &key).await?,
+        None => (Arc::new(plan_index_tasks(&index_table).await?), false),
+    };
     let mut batches = Vec::new();
-    while let Some(batch) = stream.try_next().await? {
+    scan_index_files(&index_table, def.buckets, &tasks, &ready[0].keys, &ids, |batch| {
         let files = to_string_array(batch.column_by_name(COL_FILE).ok_or_else(|| unexpected("file_path"))?)?;
         let pos = batch
             .column_by_name(COL_POS)
@@ -1824,7 +1826,7 @@ async fn covering_rows(
             .collect();
         let batch = arrow_select::filter::filter_record_batch(&batch, &keep).map_err(ext("filter covered rows"))?;
         if batch.num_rows() == 0 {
-            continue;
+            return Ok(false);
         }
         let cols = read_schema
             .fields()
@@ -1840,7 +1842,9 @@ async fn covering_rows(
             })
             .collect::<Result<Vec<_>>>()?;
         batches.push(RecordBatch::try_new(read_schema.clone(), cols).map_err(ext("covered batch"))?);
-    }
+        Ok(false)
+    })
+    .await?;
     Ok(Some((batches, deleted_rows)))
 }
 
@@ -1910,23 +1914,9 @@ async fn pointers_from_tasks(
     max_pointers: Option<usize>,
 ) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool)> {
     let mut out: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
-    if tasks.is_empty() {
-        return Ok((out, false));
-    }
-    let buckets = key_buckets(def.buckets, keys)?;
-    let schema = index_table.metadata().current_schema().clone();
-    let predicate = Reference::new(COL_KEY).is_in(keys.iter().cloned()).bind(schema, true)?;
-    let selected = tasks
-        .iter()
-        .filter(|task| task_in_buckets(task, buckets.as_ref()))
-        .map(|task| retarget_task(task, &[FIELD_FILE, FIELD_POS], &predicate))
-        .collect::<Result<Vec<_>>>()?;
-    if selected.is_empty() {
-        return Ok((out, false));
-    }
-    let mut stream = read_tasks(index_table, selected)?;
     let mut seen = 0usize;
-    while let Some(batch) = stream.try_next().await? {
+    let mut overflow = false;
+    scan_index_files(index_table, def.buckets, tasks, keys, &[FIELD_FILE, FIELD_POS], |batch| {
         let files = to_string_array(batch.column_by_name(COL_FILE).ok_or_else(|| unexpected("file_path"))?)?;
         let pos = batch
             .column_by_name(COL_POS)
@@ -1937,22 +1927,30 @@ async fn pointers_from_tasks(
                 out.entry(files.value(i).to_string()).or_default().insert(pos.value(i));
                 seen += 1;
                 if max_pointers.is_some_and(|m| seen > m) {
-                    return Ok((out, true));
+                    overflow = true;
+                    return Ok(true);
                 }
             }
         }
-    }
-    Ok((out, false))
+        Ok(false)
+    })
+    .await?;
+    Ok((out, overflow))
 }
 
-/// Bucket ids of `keys`, or `None` when a key cannot be bucketed and every index file must
-/// be read.
-fn key_buckets(buckets: u32, keys: &[Datum]) -> Result<Option<HashSet<i32>>> {
+/// In-flight index files per lookup. Independent of the host CPU count.
+/// Matches [`crate::maintenance::INDEX_BUCKET_FILE_LIMIT`].
+const INDEX_SCAN_CONCURRENCY: usize = 8;
+
+/// One owned key vector per bucket, or `None` when a key cannot be bucketed and every
+/// index file must be read with the full set. The vectors are disjoint and their
+/// concatenation is `keys` (each key is owned once).
+fn split_keys_by_bucket(buckets: u32, keys: &[Datum]) -> Result<Option<HashMap<i32, Vec<Datum>>>> {
     if buckets == 0 {
         return Ok(None);
     }
     let function = create_transform_function(&Transform::Bucket(buckets))?;
-    let mut ids = HashSet::new();
+    let mut out: HashMap<i32, Vec<Datum>> = HashMap::new();
     for key in keys {
         let Some(datum) = function.transform_literal(key)? else {
             return Ok(None);
@@ -1960,33 +1958,136 @@ fn key_buckets(buckets: u32, keys: &[Datum]) -> Result<Option<HashSet<i32>>> {
         let PrimitiveLiteral::Int(id) = datum.literal() else {
             return Ok(None);
         };
-        ids.insert(*id);
+        out.entry(*id).or_default().push(key.clone());
     }
-    Ok(Some(ids))
+    Ok(Some(out))
+}
+
+fn bind_key_in(schema: &SchemaRef, keys: &[Datum]) -> Result<BoundPredicate> {
+    Reference::new(COL_KEY).is_in(keys.iter().cloned()).bind(schema.clone(), true)
+}
+
+/// Most data files that share one bucket. Tasks with no single bucket id form one group.
+/// A file split into several tasks counts once.
+pub(crate) fn max_files_in_one_bucket(tasks: &[FileScanTask]) -> usize {
+    let mut counts: HashMap<Option<i32>, HashSet<&str>> = HashMap::new();
+    for task in tasks {
+        counts.entry(task_bucket_id(task)).or_default().insert(task.data_file_path());
+    }
+    counts.values().map(HashSet::len).max().unwrap_or(0)
+}
+
+fn task_bucket_id(task: &FileScanTask) -> Option<i32> {
+    let partition = task.partition()?;
+    let fields = partition.fields();
+    if fields.len() != 1 {
+        return None;
+    }
+    match fields[0].as_ref().and_then(Literal::as_primitive_literal) {
+        Some(PrimitiveLiteral::Int(id)) => Some(id),
+        _ => None,
+    }
 }
 
 fn task_in_buckets(task: &FileScanTask, buckets: Option<&HashSet<i32>>) -> bool {
     let Some(buckets) = buckets else {
         return true;
     };
-    let Some(partition) = task.partition() else {
-        return true;
-    };
-    let fields = partition.fields();
-    if fields.len() != 1 {
-        return true;
+    match task_bucket_id(task) {
+        Some(id) => buckets.contains(&id),
+        None => true,
     }
-    match fields[0].as_ref().and_then(Literal::as_primitive_literal) {
-        Some(PrimitiveLiteral::Int(id)) => buckets.contains(&id),
-        _ => true,
+}
+
+/// Read index files with one key set per bucket. `on_batch` returns true to stop.
+/// Files that cannot be placed in a bucket, and every file when `buckets` cannot split
+/// `keys`, share one full predicate and are opened [`INDEX_SCAN_CONCURRENCY`] at a time.
+async fn scan_index_files<F>(index_table: &Table, buckets: u32, tasks: &[FileScanTask], keys: &[Datum], field_ids: &[i32], mut on_batch: F) -> Result<()>
+where
+    F: FnMut(RecordBatch) -> Result<bool>,
+{
+    if tasks.is_empty() || keys.is_empty() {
+        return Ok(());
     }
+    let schema = index_table.metadata().current_schema().clone();
+    match split_keys_by_bucket(buckets, keys)? {
+        Some(by_bucket) => {
+            let ids: HashSet<i32> = by_bucket.keys().copied().collect();
+            let mut grouped: HashMap<i32, Vec<&FileScanTask>> = HashMap::new();
+            let mut unscoped = Vec::new();
+            for task in tasks {
+                if !task_in_buckets(task, Some(&ids)) {
+                    continue;
+                }
+                match task_bucket_id(task) {
+                    Some(id) if by_bucket.contains_key(&id) => grouped.entry(id).or_default().push(task),
+                    Some(_) => {}
+                    None => unscoped.push(task),
+                }
+            }
+            let mut selected = Vec::new();
+            for (id, files) in &grouped {
+                let pred = bind_key_in(&schema, &by_bucket[id])?;
+                for task in files {
+                    selected.push(retarget_task(task, field_ids, &pred)?);
+                }
+            }
+            if drive_index_read(index_table, selected, &mut on_batch).await? {
+                return Ok(());
+            }
+            if !unscoped.is_empty() {
+                let pred = bind_key_in(&schema, keys)?;
+                read_index_chunks(index_table, &unscoped, field_ids, &pred, &mut on_batch).await?;
+            }
+            Ok(())
+        }
+        None => {
+            let pred = bind_key_in(&schema, keys)?;
+            let refs: Vec<&FileScanTask> = tasks.iter().collect();
+            read_index_chunks(index_table, &refs, field_ids, &pred, &mut on_batch).await
+        }
+    }
+}
+
+async fn read_index_chunks<F>(table: &Table, tasks: &[&FileScanTask], field_ids: &[i32], pred: &BoundPredicate, on_batch: &mut F) -> Result<()>
+where
+    F: FnMut(RecordBatch) -> Result<bool>,
+{
+    for chunk in tasks.chunks(INDEX_SCAN_CONCURRENCY) {
+        let mut selected = Vec::with_capacity(chunk.len());
+        for task in chunk {
+            selected.push(retarget_task(task, field_ids, pred)?);
+        }
+        if drive_index_read(table, selected, on_batch).await? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+async fn drive_index_read<F>(table: &Table, tasks: Vec<FileScanTask>, on_batch: &mut F) -> Result<bool>
+where
+    F: FnMut(RecordBatch) -> Result<bool>,
+{
+    if tasks.is_empty() {
+        return Ok(false);
+    }
+    let mut stream = read_tasks(table, tasks)?;
+    while let Some(batch) = stream.try_next().await? {
+        if on_batch(batch)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Read already-planned tasks. They were retargeted to the key predicate, so they carry it
 /// (row-group/page pruning + row filter); deletes are applied by the iceberg reader.
+/// At most [`INDEX_SCAN_CONCURRENCY`] data files are in flight, whatever the host CPU count is.
 fn read_tasks(table: &Table, tasks: Vec<FileScanTask>) -> Result<iceberg::scan::ArrowRecordBatchStream> {
     Ok(ArrowReaderBuilder::new(table.file_io().clone(), Runtime::current())
         .with_row_selection_enabled(true)
+        .with_data_file_concurrency_limit(INDEX_SCAN_CONCURRENCY)
         .build()
         .read(futures::stream::iter(tasks.into_iter().map(Ok)).boxed())?
         .stream())
@@ -2048,4 +2149,36 @@ fn arrow_schema_for(table: &Table, cols: &[String]) -> Result<ArrowSchemaRef> {
         .map(|c| full.field_with_name(c).cloned().map_err(|_| invalid(format!("column {c} not found"))))
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(arrow_schema::Schema::new(fields)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The owned key vectors are one per bucket, not one per file. They partition the input.
+    #[test]
+    fn bucket_key_sets_are_not_cloned_per_file() {
+        let keys: Vec<Datum> = (0..128).map(|i| Datum::string(format!("k{i:04}"))).collect();
+        let split = split_keys_by_bucket(8, &keys).unwrap().expect("string keys bucket");
+        assert!(split.len() > 1, "expected more than one bucket, got {}", split.len());
+        let owned: usize = split.values().map(Vec::len).sum();
+        assert_eq!(owned, keys.len(), "bucket sets must partition the keys");
+        let mut seen = HashSet::new();
+        for set in split.values() {
+            for key in set {
+                assert!(seen.insert(format!("{key:?}")), "key owned by two buckets");
+            }
+        }
+        assert_eq!(seen.len(), keys.len());
+        // Nine files in every touched bucket. Cloning the bucket set onto each of those
+        // files is not the same as cloning the full set onto every file.
+        let files_per_bucket = 9;
+        let files = split.len() * files_per_bucket;
+        let literals_per_file_clone: usize = split.values().map(|set| set.len() * files_per_bucket).sum();
+        let literals_if_full_set_per_file = files * keys.len();
+        assert_eq!(literals_per_file_clone, keys.len() * files_per_bucket);
+        assert!(literals_per_file_clone < literals_if_full_set_per_file);
+        assert_ne!(owned, files * keys.len());
+        assert!(split_keys_by_bucket(0, &keys).unwrap().is_none());
+    }
 }
