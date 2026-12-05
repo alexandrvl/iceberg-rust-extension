@@ -94,6 +94,10 @@ property `ext.index.<name>`.
 Data files never change, so a pointer is never *wrong*, only *dead*. Dead pointers are dropped at
 read time and removed by compaction. This means no tombstones are needed.
 
+When one file holds almost all of the snapshot and that file has no Parquet offset index, a
+lookup scans the cached plan instead of reading the index. A point read cannot fetch less than
+that file, so the index would only add bytes.
+
 For the full design, the upstream facts it relies on, and the phase status, see
 [docs/DESIGN.md](docs/DESIGN.md).
 
