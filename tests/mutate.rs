@@ -21,7 +21,7 @@ use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_index_ext::commit::{CatalogSwapCommitter, TableChange, TableCommitter};
 use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
-use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexedQuery, RefreshOutcome, RowMutator, Selection};
+use iceberg_index_ext::{CreateIndexOptions, DataCompactionOptions, IndexManager, IndexedQuery, Maintenance, RefreshOutcome, RowMutator, Selection};
 use parquet::file::properties::WriterProperties;
 
 struct Env {
@@ -601,10 +601,12 @@ async fn plan_cache_matches_scan(version: FormatVersion) {
     };
 
     let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
-    assert!(!r.stats.plan_cached, "{:?}", r.stats);
+    assert!(!r.stats.plan_cached && !r.stats.index_plan_cached, "{:?}", r.stats);
+    // One hit per file, not the whole bucket: the index predicate and bucket prune both applied.
+    assert_eq!(r.stats.index_hits, 3, "{:?}", r.stats);
     assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user7@example.com"])).await);
     let r = get(vec!["user8@example.com", "user9@example.com"], None).await;
-    assert!(r.stats.plan_cached, "same snapshot: {:?}", r.stats);
+    assert!(r.stats.plan_cached && r.stats.index_plan_cached, "same snapshot: {:?}", r.stats);
     assert_eq!(r.schema.fields().len(), 3);
     assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user8@example.com", "user9@example.com"])).await);
 
@@ -624,15 +626,26 @@ async fn plan_cache_matches_scan(version: FormatVersion) {
         .await
         .unwrap();
     assert_eq!(o.rows, 1);
-    // A delete in the chain forces a full plan (deletes must be attached to old tasks).
+    // A delete is applied onto the cached plan: only the manifests that snapshot added are read.
     let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
-    assert!(!r.stats.plan_cached && !r.stats.plan_incremental, "{:?}", r.stats);
+    assert!(!r.stats.plan_cached && r.stats.plan_incremental, "{:?}", r.stats);
     assert_eq!(r.stats.stale_pointers, 0, "{:?}", r.stats);
     assert_eq!(rows(&r.batches), vec![(7, 70), (2007, 20070), (3007, 30070)]);
     assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user7@example.com"])).await);
     let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
     assert!(r.stats.plan_cached, "{:?}", r.stats);
     assert_eq!(rows(&r.batches), vec![(7, 70), (2007, 20070), (3007, 30070)]);
+
+    // A second delete replaces the v3 deletion vector and adds another v2 position delete.
+    let o = mutator(&env)
+        .delete(&env.ident, by_email(&["user7@example.com"]), Some(id_filter(|id| id == 7)))
+        .await
+        .unwrap();
+    assert_eq!(o.rows, 1);
+    let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
+    assert!(r.stats.plan_incremental, "{:?}", r.stats);
+    assert_eq!(rows(&r.batches), vec![(2007, 20070), (3007, 30070)]);
+    assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user7@example.com"])).await);
 
     // Two appends after a cached plan whose key bounds were loaded: the incremental plan
     // keeps the deletes of old files, carries the bounds over, and prunes catch-up by them.
@@ -753,4 +766,152 @@ async fn plan_cache_positions_for_dml_v2() {
 #[tokio::test]
 async fn plan_cache_positions_for_dml_v3() {
     plan_cache_positions_for_dml(FormatVersion::V3).await;
+}
+
+/// A cached plan extended across an equality delete, then across a delete plus compaction
+/// (`replace`) with no lookup in between. Both results match a filtered scan, including on a
+/// fresh engine that plans the snapshot in full.
+async fn plan_cache_delete_and_replace(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..2000, 1000).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .await
+        .unwrap();
+    let q = IndexedQuery::new(env.catalog.clone());
+    let one = [Datum::string("user4@example.com")];
+    let r = q.get_by_keys(&env.ident, "email", &one, Some(&["id", "amount"])).await.unwrap();
+    assert!(!r.stats.plan_cached, "{:?}", r.stats);
+
+    equality_delete(&env, &[4, 1004]).await;
+    let r = q.get_by_keys(&env.ident, "email", &one, Some(&["id", "amount"])).await.unwrap();
+    assert!(r.stats.plan_incremental, "equality delete: {:?}", r.stats);
+    assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user4@example.com"])).await);
+    assert!(rows(&r.batches).is_empty(), "{:?}", rows(&r.batches));
+
+    mutator(&env).delete(&env.ident, by_email(&["user5@example.com"]), None).await.unwrap();
+    Maintenance::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())))
+        .compact_data_files(&env.ident, DataCompactionOptions::default())
+        .await
+        .unwrap();
+    let keys = [Datum::string("user5@example.com"), Datum::string("user6@example.com")];
+    let r = q.get_by_keys(&env.ident, "email", &keys, Some(&["id", "amount"])).await.unwrap();
+    assert!(r.stats.plan_incremental, "delete+replace: {:?}", r.stats);
+    assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user5@example.com", "user6@example.com"])).await);
+    assert!(rows(&r.batches).iter().all(|(id, _)| *id != 5 && *id != 1005), "{:?}", rows(&r.batches));
+    let fresh = IndexedQuery::new(env.catalog.clone());
+    let full = fresh.get_by_keys(&env.ident, "email", &keys, Some(&["id", "amount"])).await.unwrap();
+    assert!(!full.stats.plan_incremental, "{:?}", full.stats);
+    assert_eq!(rows(&full.batches), rows(&r.batches));
+}
+
+#[tokio::test]
+async fn plan_cache_delete_and_replace_v2() {
+    plan_cache_delete_and_replace(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn plan_cache_delete_and_replace_v3() {
+    plan_cache_delete_and_replace(FormatVersion::V3).await;
+}
+
+/// Adding a column does not make a snapshot. The next append's snapshot carries the new schema,
+/// and the cached plan is rebound to it instead of being planned from scratch.
+async fn plan_cache_schema_append(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..1000, 1000).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .await
+        .unwrap();
+    let q = IndexedQuery::new(env.catalog.clone());
+    let keys = [Datum::string("user3@example.com")];
+    let r = q.get_by_keys(&env.ident, "email", &keys, Some(&["id", "amount"])).await.unwrap();
+    assert!(!r.stats.plan_cached, "{:?}", r.stats);
+
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .update_schema()
+        .add_column(iceberg::transaction::AddColumn::optional("note", Type::Primitive(PrimitiveType::String)))
+        .apply(tx)
+        .unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+    append_with_note(&env, 1000..1500, "fresh").await;
+
+    let r = q.get_by_keys(&env.ident, "email", &keys, Some(&["id", "amount", "note"])).await.unwrap();
+    assert!(r.stats.plan_incremental, "{:?}", r.stats);
+    assert_eq!(r.stats.catchup_files, 1, "{:?}", r.stats);
+    assert_eq!(note_rows(&r.batches), scan_notes(&env, &["user3@example.com"]).await);
+}
+
+#[tokio::test]
+async fn plan_cache_schema_append_v2() {
+    plan_cache_schema_append(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn plan_cache_schema_append_v3() {
+    plan_cache_schema_append(FormatVersion::V3).await;
+}
+
+async fn append_with_note(env: &Env, ids: std::ops::Range<i64>, note: &str) {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let ids: Vec<i64> = ids.collect();
+    let props = WriterProperties::builder().set_max_row_group_row_count(Some(64)).build();
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        ParquetWriterBuilder::new(props, schema.clone()),
+        table.file_io().clone(),
+        DefaultLocationGenerator::new(table.metadata()).unwrap(),
+        DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
+    );
+    let mut w = DataFileWriterBuilder::new(rolling).build(None).await.unwrap();
+    let batch = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(ids.clone())) as ArrayRef,
+            Arc::new(StringArray::from(ids.iter().map(|i| email(*i)).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(ids.iter().map(|i| i * 10).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(vec![note.to_string(); ids.len()])),
+        ],
+    )
+    .unwrap();
+    w.write(batch).await.unwrap();
+    let files = w.close().await.unwrap();
+    let tx = Transaction::new(&table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+}
+
+fn note_rows(batches: &[RecordBatch]) -> Vec<(i64, i64, Option<String>)> {
+    let mut v = Vec::new();
+    for b in batches {
+        let id = col_i64(b, "id");
+        let amount = col_i64(b, "amount");
+        let note = b.column_by_name("note").unwrap().as_any().downcast_ref::<StringArray>().unwrap().clone();
+        for i in 0..b.num_rows() {
+            v.push((id.value(i), amount.value(i), note.is_valid(i).then(|| note.value(i).to_string())));
+        }
+    }
+    v.sort();
+    v
+}
+
+async fn scan_notes(env: &Env, keys: &[&str]) -> Vec<(i64, i64, Option<String>)> {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let batches: Vec<RecordBatch> = table
+        .scan()
+        .select(["id", "amount", "note"])
+        .with_filter(Reference::new("email").is_in(keys.iter().map(|k| Datum::string(*k))))
+        .build()
+        .unwrap()
+        .to_arrow()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    note_rows(&batches)
 }

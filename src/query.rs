@@ -19,25 +19,32 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_schema::SchemaRef as ArrowSchemaRef;
 use futures::{StreamExt, TryStreamExt};
 use iceberg::arrow::{ArrowReaderBuilder, schema_to_arrow_schema};
 use iceberg::expr::{Bind, BoundPredicate, Reference};
-use iceberg::metadata_columns::{RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS, get_metadata_field_id, is_metadata_column_name};
-use iceberg::scan::FileScanTask;
-use iceberg::spec::{DataContentType, DataFile, Datum, ManifestContentType, ManifestFile, ManifestStatus, NameMapping, Operation, Schema, SnapshotRef, Type};
+use iceberg::metadata_columns::{
+    RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS, RESERVED_FIELD_ID_DELETE_FILE_PATH, get_metadata_field_id, is_metadata_column_name,
+};
+use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
+use iceberg::spec::{
+    DataContentType, DataFile, DataFileFormat, Datum, Literal, Manifest, ManifestContentType, ManifestEntry, ManifestFile, ManifestStatus, NameMapping,
+    PrimitiveLiteral, Schema, SchemaRef, SnapshotRef, Struct, Transform, Type,
+};
 use iceberg::table::Table;
+use iceberg::transform::create_transform_function;
 use iceberg::{Catalog, Result, Runtime, TableIdent};
 
 use crate::arrow_util::{conform, field_id, filter_by_keys, to_string_array};
 use crate::deletes::{DeleteResolver, equality_field_ids, supports_point_read};
 use crate::error::{invalid, unexpected};
 use crate::manager::{covered_files, synced_is_ancestor};
-use crate::point_reader::{MetadataCache, PointRead, PointReadOptions, ScanRouting, read_positions_with, should_scan};
+use crate::point_reader::{MetadataCache, PointRead, PointReadOptions, ScanRouting, file_has_offset_index, read_positions_with, should_scan};
 use crate::registry::{self, IndexDefinition};
-use crate::schema::{COL_FILE, COL_KEY, COL_POS};
+use crate::schema::{COL_FILE, COL_KEY, COL_POS, FIELD_FILE, FIELD_POS};
 
 /// Statistics of one indexed lookup (for tests / EXPLAIN ANALYZE).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -54,11 +61,29 @@ pub struct LookupStats {
     /// Whether an index was used at all.
     pub used_index: bool,
     /// Whether the base snapshot's file plan came from the per-snapshot plan cache
-    /// (no manifest reads). Always `false` when no index is used.
+    /// (no manifest reads).
     pub plan_cached: bool,
     /// Whether a plan-cache miss was served by extending a cached ancestor's plan with the
-    /// files that append-only snapshots added since (only the new manifests are read).
+    /// manifests added since (append, delete, overwrite, replace, or a schema change).
     pub plan_incremental: bool,
+    /// Whether the index snapshot's file plan came from the cache (no index manifest reads).
+    pub index_plan_cached: bool,
+    /// Time spent planning the base snapshot, in microseconds. Near zero on a cache hit.
+    pub plan_us: u64,
+    /// Time spent resolving index pointers, in microseconds. Zero when [`Self::layout_scan`].
+    pub index_us: u64,
+    /// Time spent point-reading data files, including footer loads, in microseconds.
+    pub point_read_us: u64,
+    /// Time spent in filtered scans (fallback, routed, and catch-up), in microseconds.
+    pub data_scan_us: u64,
+    /// Parquet footers served from [`MetadataCache`] during this lookup.
+    pub footer_hits: u64,
+    /// Parquet footers loaded from storage during this lookup.
+    pub footer_misses: u64,
+    /// The snapshot is one dominant file that has no offset index, so a point read cannot
+    /// fetch fewer bytes than a scan of that file. The lookup scans the cached plan and does
+    /// not read the index.
+    pub layout_scan: bool,
 }
 
 /// Result of a lookup.
@@ -256,18 +281,58 @@ pub(crate) async fn lookup_impl(
         }
         return finish(batches, &out_schema_x, stats, limit);
     };
-    stats.used_index = true;
+    // 1. The snapshot's unfiltered plan (cached per snapshot, see [`SnapshotPlan`]).
+    // Built before the index read: a dominant file with no offset index is cheaper to scan
+    // from this plan than to point-read after paying for the index.
+    let footer_hits_before = cache.metadata.hits();
+    let footer_misses_before = cache.metadata.misses();
+    let plan_started = Instant::now();
+    let (snap_plan, plan_source) = cache.plan(table, &current).await?;
+    let plan_us = plan_started.elapsed().as_micros() as u64;
+    if !snap_plan.point_selective {
+        stats.plan_cached = plan_source == PlanSource::Cached;
+        stats.plan_incremental = plan_source == PlanSource::Incremental;
+        stats.plan_us = plan_us;
+        stats.layout_scan = true;
+        let snap_schema = current.schema(table.metadata())?;
+        let field_ids = project_field_ids(&snap_schema, &plan_cols)?;
+        let bound_pred = key_pred.bind(snap_schema, true)?;
+        let tasks = snap_plan
+            .tasks
+            .values()
+            .map(|t| retarget_task(t, &field_ids, &bound_pred))
+            .collect::<Result<Vec<_>>>()?;
+        stats.scan_routed_files = tasks.len();
+        let scan_started = Instant::now();
+        let mut stream = read_tasks(table, tasks)?;
+        let mut batches = Vec::new();
+        let mut rows = 0usize;
+        while let Some(b) = stream.try_next().await? {
+            let b = recheck(&normalize_file_col(&b)?, &read_schema_x, column, &key_type, keys)?;
+            rows += b.num_rows();
+            batches.push(b);
+            if limit.is_some_and(|l| rows >= l) {
+                break;
+            }
+        }
+        stats.data_scan_us = scan_started.elapsed().as_micros() as u64;
+        stats.footer_hits = cache.metadata.hits().saturating_sub(footer_hits_before);
+        stats.footer_misses = cache.metadata.misses().saturating_sub(footer_misses_before);
+        return finish(batches, &out_schema_x, stats, limit);
+    }
 
-    // 1+2. The snapshot's unfiltered plan (cached per snapshot, see [`SnapshotPlan`]) and the
-    // index pointers, concurrently.
-    let (snap_plan, pointers, covered) = futures::try_join!(
-        cache.plan(table, &current),
-        index_pointers(catalog, cache, table, def, keys),
-        cache.covered(table, def)
-    )?;
-    let (snap_plan, plan_source) = snap_plan;
+    stats.used_index = true;
+    // 2. Index pointers. Overlaps nothing here: the plan is already done, and skipping it
+    // above is what keeps a non-selective layout from reading the index at all.
+    let index_started = Instant::now();
+    let (pointers, index_plan_cached) = index_pointers(catalog, cache, table, def, keys).await?;
+    let index_us = index_started.elapsed().as_micros() as u64;
+    let covered = cache.covered(table, def).await?;
     stats.plan_cached = plan_source == PlanSource::Cached;
     stats.plan_incremental = plan_source == PlanSource::Incremental;
+    stats.index_plan_cached = index_plan_cached;
+    stats.plan_us = plan_us;
+    stats.index_us = index_us;
     stats.index_hits = pointers.values().map(|s| s.len()).sum();
     // Tasks are retargeted to this lookup's projection and key predicate, so fallback and
     // catch-up reads keep row-group/page pruning and the row filter.
@@ -312,6 +377,7 @@ pub(crate) async fn lookup_impl(
     };
     let opts = PointReadOptions { cache: Some(&cache.metadata) };
     let mut routed: Vec<FileScanTask> = Vec::new();
+    let point_started = Instant::now();
     let mut outcomes = futures::stream::iter(point)
         .map(|(task, positions)| {
             let resolver = &resolver;
@@ -387,7 +453,10 @@ pub(crate) async fn lookup_impl(
         }
     }
     drop(outcomes);
+    stats.point_read_us = point_started.elapsed().as_micros() as u64;
     if enough(rows) {
+        stats.footer_hits = cache.metadata.hits().saturating_sub(footer_hits_before);
+        stats.footer_misses = cache.metadata.misses().saturating_sub(footer_misses_before);
         return finish(batches, &out_schema_x, stats, limit);
     }
     stats.fallback_files = fallback.len();
@@ -415,6 +484,7 @@ pub(crate) async fn lookup_impl(
     stats.catchup_files = catchup.len();
     fallback.extend(catchup);
     if !fallback.is_empty() {
+        let scan_started = Instant::now();
         let mut stream = read_tasks(table, fallback)?;
         while let Some(b) = stream.try_next().await? {
             let b = recheck(&normalize_file_col(&b)?, &read_schema_x, column, &key_type, keys)?;
@@ -424,7 +494,10 @@ pub(crate) async fn lookup_impl(
                 break;
             }
         }
+        stats.data_scan_us = scan_started.elapsed().as_micros() as u64;
     }
+    stats.footer_hits = cache.metadata.hits().saturating_sub(footer_hits_before);
+    stats.footer_misses = cache.metadata.misses().saturating_sub(footer_misses_before);
     finish(batches, &out_schema_x, stats, limit)
 }
 
@@ -442,6 +515,9 @@ pub struct CoveredCache {
     tables: std::sync::Mutex<HashMap<CoveredKey, Table>>,
     /// Unfiltered file plan of the latest planned snapshot, by base table uuid.
     plans: std::sync::Mutex<HashMap<String, PlanSlot>>,
+    /// Unfiltered file plan of an index snapshot, keyed like the index table handle.
+    /// The snapshot id distinguishes a reload of the same sync point.
+    index_plans: std::sync::Mutex<HashMap<CoveredKey, IndexPlanSlot>>,
     pub(crate) metadata: MetadataCache,
     /// Route indexed files whose point read is estimated to cost more than a scan by more
     /// than this many bytes; `None` disables routing.
@@ -454,6 +530,7 @@ impl Default for CoveredCache {
             inner: Default::default(),
             tables: Default::default(),
             plans: Default::default(),
+            index_plans: Default::default(),
             metadata: MetadataCache::default(),
             route_margin_bytes: Some(DEFAULT_ROUTE_MARGIN_BYTES),
         }
@@ -465,6 +542,9 @@ type CoveredKey = (String, i64);
 
 /// (snapshot id, single-flight plan cell).
 type PlanSlot = (i64, Arc<tokio::sync::OnceCell<Arc<SnapshotPlan>>>);
+
+/// (index snapshot id, unfiltered index file tasks). `None` is an empty index.
+type IndexPlanSlot = (Option<i64>, Arc<Vec<FileScanTask>>);
 
 impl CoveredCache {
     const MAX_ENTRIES: usize = 64;
@@ -512,7 +592,8 @@ impl CoveredCache {
     /// Unfiltered plan of `snapshot`, and where it came from. A snapshot is immutable, so its
     /// plan never goes stale. Only the latest planned snapshot is kept per table, and
     /// concurrent misses on one snapshot share a single load. A miss first tries to extend
-    /// the replaced plan when it belongs to an ancestor reached through appends only.
+    /// the replaced plan when it belongs to an ancestor reached through append, delete,
+    /// overwrite, or replace snapshots (see [`SnapshotPlan::extend`]).
     async fn plan(&self, table: &Table, snapshot: &SnapshotRef) -> Result<(Arc<SnapshotPlan>, PlanSource)> {
         let uuid = table.metadata().uuid().to_string();
         let mut previous: Option<Arc<SnapshotPlan>> = None;
@@ -556,13 +637,48 @@ impl CoveredCache {
     }
 
     fn forget_index_table(&self, table: &Table, def: &IndexDefinition) {
-        if let Some(synced) = def.synced_snapshot_id {
-            self.tables
-                .lock()
-                .unwrap()
-                .remove(&(format!("{}/{}", table.metadata().uuid(), def.index_table), synced));
+        if let Some(key) = index_cache_key(table, def) {
+            self.tables.lock().unwrap().remove(&key);
+            self.index_plans.lock().unwrap().remove(&key);
         }
     }
+
+    /// Live index files for the cached handle's snapshot. The first lookup reads the index
+    /// manifests; later lookups on that snapshot only open the bucket files the keys hash to.
+    async fn index_tasks(&self, index_table: &Table, key: &CoveredKey) -> Result<(Arc<Vec<FileScanTask>>, bool)> {
+        let snap = index_table.metadata().current_snapshot().map(|s| s.snapshot_id());
+        if let Some((id, tasks)) = self.index_plans.lock().unwrap().get(key)
+            && *id == snap
+        {
+            return Ok((tasks.clone(), true));
+        }
+        let tasks = match snap {
+            None => Vec::new(),
+            Some(id) => {
+                index_table
+                    .scan()
+                    .snapshot_id(id)
+                    .select([COL_FILE, COL_POS])
+                    .build()?
+                    .plan_files()
+                    .await?
+                    .try_collect()
+                    .await?
+            }
+        };
+        let tasks = Arc::new(tasks);
+        let mut map = self.index_plans.lock().unwrap();
+        if map.len() >= Self::MAX_ENTRIES && !map.contains_key(key) {
+            map.clear();
+        }
+        map.insert(key.clone(), (snap, tasks.clone()));
+        Ok((tasks, false))
+    }
+}
+
+fn index_cache_key(table: &Table, def: &IndexDefinition) -> Option<CoveredKey> {
+    def.synced_snapshot_id
+        .map(|synced| (format!("{}/{}", table.metadata().uuid(), def.index_table), synced))
 }
 
 /// Unfiltered file plan of one snapshot: every live data file's task (full schema, no
@@ -581,6 +697,9 @@ pub(crate) struct SnapshotPlan {
     /// Key-column bounds per field id, loaded on first need (only lookups with catch-up
     /// candidates pay for the second manifest pass; iceberg's manifest cache is `pub(crate)`).
     bounds: std::sync::Mutex<HashMap<i32, Arc<tokio::sync::OnceCell<Arc<ColumnBounds>>>>>,
+    /// `false` when one file holds at least 90% of the bytes and has no offset index.
+    /// A point read of that file reads as much data as a scan, so the index only adds bytes.
+    point_selective: bool,
 }
 
 /// Where a lookup's snapshot plan came from.
@@ -599,6 +718,28 @@ fn name_mapping(table: &Table) -> Result<Option<Arc<NameMapping>>> {
 /// `file path -> (lower, upper)` of one column.
 type ColumnBounds = HashMap<String, (Option<Datum>, Option<Datum>)>;
 
+/// Whether point reads can read less data than a scan of the live files.
+///
+/// Many files: the index picks one, which is already less than a scan even when that file
+/// is read whole. One file holding at least 90% of the bytes: a point read saves bytes only
+/// when the file has an offset index. The check is a tail read of that file's footer.
+async fn decide_point_selective(table: &Table, tasks: &HashMap<String, FileScanTask>) -> Result<bool> {
+    let total: u64 = tasks.values().map(|t| t.file_size_in_bytes()).sum();
+    if total == 0 {
+        return Ok(true);
+    }
+    let Some(largest) = tasks.values().max_by_key(|t| t.file_size_in_bytes()) else {
+        return Ok(true);
+    };
+    if largest.file_size_in_bytes().saturating_mul(10) < total.saturating_mul(9) {
+        return Ok(true);
+    }
+    if largest.data_file_format() != DataFileFormat::Parquet {
+        return Ok(false);
+    }
+    file_has_offset_index(table.file_io(), largest.data_file_path(), largest.file_size_in_bytes()).await
+}
+
 impl SnapshotPlan {
     async fn load(table: &Table, snapshot: &SnapshotRef) -> Result<Self> {
         let tasks = table
@@ -610,117 +751,92 @@ impl SnapshotPlan {
             .map_ok(|t| (t.data_file_path().to_string(), t))
             .try_collect::<HashMap<String, FileScanTask>>()
             .await?;
+        let point_selective = decide_point_selective(table, &tasks).await?;
         Ok(Self {
             tasks,
             snapshot: snapshot.clone(),
             name_mapping: name_mapping(table)?,
             bounds: Default::default(),
+            point_selective,
         })
     }
 
-    /// Plan of `snapshot` built from `parent`'s plan when every snapshot between them is an
-    /// `append`: the parent's tasks plus the `ADDED` entries of the manifests those appends
-    /// wrote, so only the new manifests are read instead of the whole snapshot. `None` when
-    /// the shortcut does not apply (not a descendant, a non-append in between, a schema or
-    /// name-mapping change, delete manifests or removed entries in the new manifests); the
-    /// caller then plans the snapshot in full.
+    /// Plan of `snapshot` built from `parent`'s plan. Only the manifests added by snapshots
+    /// between them are read; the parent's tasks already carry the right deletes.
     ///
-    /// Appends add no delete files, and existing delete files never apply to newer data
-    /// files (position and equality deletes only cover data with a lower or equal sequence
-    /// number; DVs name their data file), so new tasks carry no deletes and the parent's
-    /// tasks keep theirs. The tasks are built the way `plan_files` builds them (full schema
-    /// projection, no predicate); `iceberg::scan`'s plan context is `pub(crate)`.
+    /// `None` when the shortcut does not apply (not a descendant, a chain longer than 32, or a
+    /// deletion vector removed from a file that is still live and was not given a replacement).
+    /// The caller then plans the snapshot in full. `iceberg::scan`'s plan context and
+    /// `DeleteFileIndex` are `pub(crate)`, so delete association below follows the same rules.
     async fn extend(table: &Table, snapshot: &SnapshotRef, parent: &SnapshotPlan) -> Result<Option<Self>> {
         const MAX_CHAIN: usize = 32;
         let meta = table.metadata();
         let parent_id = parent.snapshot.snapshot_id();
-        if snapshot.schema_id() != parent.snapshot.schema_id() || name_mapping(table)? != parent.name_mapping {
-            return Ok(None);
-        }
-        // Snapshots added since the parent, all appends.
-        let mut chain = HashSet::new();
+        let new_mapping = name_mapping(table)?;
+        let mut newest_first = Vec::new();
         let mut cur = snapshot.clone();
         while cur.snapshot_id() != parent_id {
-            if chain.len() >= MAX_CHAIN || cur.summary().operation != Operation::Append {
+            if newest_first.len() >= MAX_CHAIN {
                 return Ok(None);
             }
-            chain.insert(cur.snapshot_id());
+            newest_first.push(cur.clone());
             let Some(next) = cur.parent_snapshot_id().and_then(|id| meta.snapshot_by_id(id)) else {
                 return Ok(None);
             };
             cur = next.clone();
         }
+        let chain: Vec<SnapshotRef> = newest_first.into_iter().rev().collect();
+        let chain_ids: HashSet<i64> = chain.iter().map(|s| s.snapshot_id()).collect();
+
         let schema = snapshot.schema(meta)?;
         let field_ids: Vec<i32> = schema.as_struct().fields().iter().map(|f| f.id).collect();
         let list = table.manifest_list_reader(snapshot).load().await?;
-        let new: Vec<ManifestFile> = list.consume_entries().into_iter().filter(|m| chain.contains(&m.added_snapshot_id)).collect();
-        if new.iter().any(|m| m.content != ManifestContentType::Data) {
-            return Ok(None);
-        }
+        let fresh: Vec<ManifestFile> = list
+            .consume_entries()
+            .into_iter()
+            .filter(|m| chain_ids.contains(&m.added_snapshot_id))
+            .collect();
+        let loaded = read_manifests(table, fresh).await?;
+
         let mut tasks = parent.tasks.clone();
-        let mut added: Vec<DataFile> = Vec::new();
-        let mut manifests = futures::stream::iter(new)
-            .map(|mf| {
-                let reader = table.manifest_reader();
-                async move { reader.read(&mf).await.map(|m| (mf.partition_spec_id, m)) }
-            })
-            .buffer_unordered(16);
-        while let Some((spec_id, m)) = manifests.try_next().await? {
-            let spec = meta.partition_spec_by_id(spec_id).cloned();
-            for e in m.entries() {
-                let in_chain = e.snapshot_id().is_some_and(|id| chain.contains(&id));
-                match e.status() {
-                    // Rewritten (merged) manifests also carry older live files as EXISTING.
-                    ManifestStatus::Existing => continue,
-                    ManifestStatus::Added if in_chain => {}
-                    _ => return Ok(None),
-                }
-                let f = e.data_file();
-                if f.content_type() != DataContentType::Data {
-                    return Ok(None);
-                }
-                let task = FileScanTask::builder()
-                    .with_file_size_in_bytes(e.file_size_in_bytes())
-                    .with_start(0)
-                    .with_length(e.file_size_in_bytes())
-                    .with_record_count(Some(e.record_count()))
-                    .with_first_row_id(f.first_row_id())
-                    .with_data_sequence_number(e.sequence_number())
-                    .with_data_file_path(e.file_path().to_string())
-                    .with_data_file_format(e.file_format())
-                    .with_schema(schema.clone())
-                    .with_project_field_ids(field_ids.clone())
-                    .with_predicate(None)
-                    .with_deletes(vec![])
-                    .with_partition(Some(f.partition().clone()))
-                    .with_partition_spec(spec.clone())
-                    .with_name_mapping(parent.name_mapping.clone())
-                    .with_unified_partition_type(None)
-                    .with_case_sensitive(true)
-                    .with_key_metadata(f.key_metadata().map(Box::from))
-                    .build()?;
-                tasks.insert(e.file_path().to_string(), task);
-                added.push(f.clone());
+        if snapshot.schema_id() != parent.snapshot.schema_id() || new_mapping != parent.name_mapping {
+            tasks = rebind_tasks(tasks, schema.clone(), new_mapping.clone(), &field_ids)?;
+        }
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        // Data files whose deletion vector was removed. If the file is still live and has no
+        // vector afterwards, the position deletes that vector had subsumed are not on the task.
+        let mut dv_lost: HashSet<String> = HashSet::new();
+        let build = TaskBuild {
+            schema: schema.clone(),
+            name_mapping: new_mapping.clone(),
+            field_ids: &field_ids,
+        };
+        for snap in &chain {
+            let mine: Vec<&ChainManifest> = loaded.iter().filter(|m| m.snapshot_id == snap.snapshot_id()).collect();
+            if !apply_data_manifests(&mut tasks, &mine, &chain_ids, &build, table, &mut added, &mut removed)? {
+                return Ok(None);
+            }
+            if !apply_delete_manifests(&mut tasks, &mine, &chain_ids, schema.clone(), new_mapping.clone(), &field_ids, &mut dv_lost)? {
+                return Ok(None);
             }
         }
-        // Carry over key-column bounds the parent already loaded, extended with the new files.
-        let mut bounds = HashMap::new();
-        for (field_id, cell) in parent.bounds.lock().unwrap().iter() {
-            let Some(b) = cell.get() else { continue };
-            let mut b = ColumnBounds::clone(b);
-            for f in &added {
-                b.insert(
-                    f.file_path().to_string(),
-                    (f.lower_bounds().get(field_id).cloned(), f.upper_bounds().get(field_id).cloned()),
-                );
+        // A removed deletion vector took the position deletes it had subsumed with it. If the
+        // file is still live and did not get a replacement vector, those positions cannot be
+        // reconstructed from the cached task.
+        for path in &dv_lost {
+            if tasks.get(path).is_some_and(|t| !task_has_dv(t)) {
+                return Ok(None);
             }
-            bounds.insert(*field_id, Arc::new(tokio::sync::OnceCell::new_with(Some(Arc::new(b)))));
         }
+        let bounds = carry_bounds(parent, &added, &removed);
+        let point_selective = decide_point_selective(table, &tasks).await?;
         Ok(Some(Self {
             tasks,
             snapshot: snapshot.clone(),
-            name_mapping: parent.name_mapping.clone(),
+            name_mapping: new_mapping,
             bounds: std::sync::Mutex::new(bounds),
+            point_selective,
         }))
     }
 
@@ -757,6 +873,392 @@ impl SnapshotPlan {
     }
 }
 
+struct ChainManifest {
+    snapshot_id: i64,
+    spec_id: i32,
+    content: ManifestContentType,
+    manifest: Manifest,
+}
+
+async fn read_manifests(table: &Table, files: Vec<ManifestFile>) -> Result<Vec<ChainManifest>> {
+    let mut out = Vec::with_capacity(files.len());
+    let mut manifests = futures::stream::iter(files)
+        .map(|mf| {
+            let reader = table.manifest_reader();
+            async move {
+                let snapshot_id = mf.added_snapshot_id;
+                let spec_id = mf.partition_spec_id;
+                let content = mf.content;
+                reader.read(&mf).await.map(|manifest| ChainManifest {
+                    snapshot_id,
+                    spec_id,
+                    content,
+                    manifest,
+                })
+            }
+        })
+        .buffer_unordered(16);
+    while let Some(loaded) = manifests.try_next().await? {
+        out.push(loaded);
+    }
+    Ok(out)
+}
+
+fn entry_in_chain(entry: &ManifestEntry, chain_ids: &HashSet<i64>) -> bool {
+    entry.snapshot_id().is_some_and(|id| chain_ids.contains(&id))
+}
+
+fn rebind_tasks(
+    tasks: HashMap<String, FileScanTask>,
+    schema: SchemaRef,
+    name_mapping: Option<Arc<NameMapping>>,
+    field_ids: &[i32],
+) -> Result<HashMap<String, FileScanTask>> {
+    tasks
+        .into_iter()
+        .map(|(path, task)| {
+            let deletes = task.deletes().to_vec();
+            rebind_task(&task, schema.clone(), name_mapping.clone(), field_ids, None, deletes).map(|task| (path, task))
+        })
+        .collect()
+}
+
+/// Schema and projection shared by every task built for one snapshot plan.
+struct TaskBuild<'a> {
+    schema: SchemaRef,
+    name_mapping: Option<Arc<NameMapping>>,
+    field_ids: &'a [i32],
+}
+
+/// `false` asks the caller to plan the snapshot in full.
+fn apply_data_manifests(
+    tasks: &mut HashMap<String, FileScanTask>,
+    manifests: &[&ChainManifest],
+    chain_ids: &HashSet<i64>,
+    build: &TaskBuild<'_>,
+    table: &Table,
+    added: &mut Vec<DataFile>,
+    removed: &mut Vec<String>,
+) -> Result<bool> {
+    for manifest in manifests.iter().copied().filter(|m| m.content == ManifestContentType::Data) {
+        let spec = table.metadata().partition_spec_by_id(manifest.spec_id).cloned();
+        for entry in manifest.manifest.entries() {
+            if !entry_in_chain(entry, chain_ids) {
+                continue;
+            }
+            // A rewritten manifest lists files added earlier in this chain as EXISTING.
+            // The manifest that originally added them is no longer in the snapshot, so this
+            // is the only copy. EXISTING entries from before the chain are already on `tasks`.
+            match entry.status() {
+                ManifestStatus::Added | ManifestStatus::Existing => {
+                    let file = entry.data_file();
+                    if file.content_type() != DataContentType::Data {
+                        return Ok(false);
+                    }
+                    let path = entry.file_path().to_string();
+                    if tasks.contains_key(&path) {
+                        continue;
+                    }
+                    tasks.insert(
+                        path,
+                        new_data_task(entry, file, spec.clone(), build.schema.clone(), build.name_mapping.clone(), build.field_ids)?,
+                    );
+                    added.push(file.clone());
+                }
+                ManifestStatus::Deleted => {
+                    let path = entry.file_path().to_string();
+                    if tasks.remove(&path).is_some() {
+                        removed.push(path);
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn new_data_task(
+    entry: &ManifestEntry,
+    file: &DataFile,
+    spec: Option<Arc<iceberg::spec::PartitionSpec>>,
+    schema: SchemaRef,
+    name_mapping: Option<Arc<NameMapping>>,
+    field_ids: &[i32],
+) -> Result<FileScanTask> {
+    FileScanTask::builder()
+        .with_file_size_in_bytes(entry.file_size_in_bytes())
+        .with_start(0)
+        .with_length(entry.file_size_in_bytes())
+        .with_record_count(Some(entry.record_count()))
+        .with_first_row_id(file.first_row_id())
+        .with_data_sequence_number(entry.sequence_number())
+        .with_data_file_path(entry.file_path().to_string())
+        .with_data_file_format(entry.file_format())
+        .with_schema(schema)
+        .with_project_field_ids(field_ids.to_vec())
+        .with_predicate(None)
+        .with_deletes(vec![])
+        .with_partition(Some(file.partition().clone()))
+        .with_partition_spec(spec)
+        .with_name_mapping(name_mapping)
+        .with_unified_partition_type(None)
+        .with_case_sensitive(true)
+        .with_key_metadata(file.key_metadata().map(Box::from))
+        .build()
+}
+
+/// `false` asks the caller to plan the snapshot in full.
+fn apply_delete_manifests(
+    tasks: &mut HashMap<String, FileScanTask>,
+    manifests: &[&ChainManifest],
+    chain_ids: &HashSet<i64>,
+    schema: SchemaRef,
+    name_mapping: Option<Arc<NameMapping>>,
+    field_ids: &[i32],
+    dv_lost: &mut HashSet<String>,
+) -> Result<bool> {
+    for manifest in manifests.iter().copied().filter(|m| m.content == ManifestContentType::Deletes) {
+        let mut removed_paths = HashSet::new();
+        let mut added = Vec::new();
+        for entry in manifest.manifest.entries() {
+            if !entry_in_chain(entry, chain_ids) {
+                continue;
+            }
+            match entry.status() {
+                ManifestStatus::Deleted => {
+                    removed_paths.insert(entry.file_path().to_string());
+                }
+                // EXISTING + in-chain: the manifest was rewritten and the original is gone.
+                ManifestStatus::Added | ManifestStatus::Existing => added.push(entry),
+            }
+        }
+        if !removed_paths.is_empty() {
+            // Key by the data file that held the vector, not by `referenced_data_file`: a
+            // deleted manifest entry often omits that field, and a path that does not match
+            // the task key would drop the vector without falling back to a full plan.
+            for (path, task) in tasks.iter() {
+                let loses_dv = task.deletes().iter().any(|d| {
+                    removed_paths.contains(&d.file_path) && d.file_type == DataContentType::PositionDeletes && d.file_format == DataFileFormat::Puffin
+                });
+                if loses_dv {
+                    dv_lost.insert(path.clone());
+                }
+            }
+            strip_delete_paths(tasks, &removed_paths, schema.clone(), name_mapping.clone(), field_ids)?;
+        }
+        for entry in added {
+            if !attach_delete(tasks, manifest.spec_id, entry, schema.clone(), name_mapping.clone(), field_ids)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn strip_delete_paths(
+    tasks: &mut HashMap<String, FileScanTask>,
+    removed: &HashSet<String>,
+    schema: SchemaRef,
+    name_mapping: Option<Arc<NameMapping>>,
+    field_ids: &[i32],
+) -> Result<()> {
+    let stale: Vec<String> = tasks
+        .iter()
+        .filter(|(_, task)| task.deletes().iter().any(|d| removed.contains(&d.file_path)))
+        .map(|(path, _)| path.clone())
+        .collect();
+    for path in stale {
+        let task = &tasks[&path];
+        let deletes: Vec<_> = task.deletes().iter().filter(|d| !removed.contains(&d.file_path)).cloned().collect();
+        let rebuilt = rebind_task(task, schema.clone(), name_mapping.clone(), field_ids, None, deletes)?;
+        tasks.insert(path, rebuilt);
+    }
+    Ok(())
+}
+
+/// `false` when the delete manifest is not one we can apply incrementally.
+fn attach_delete(
+    tasks: &mut HashMap<String, FileScanTask>,
+    spec_id: i32,
+    entry: &ManifestEntry,
+    schema: SchemaRef,
+    name_mapping: Option<Arc<NameMapping>>,
+    field_ids: &[i32],
+) -> Result<bool> {
+    let file = entry.data_file();
+    let delete = delete_scan_file(spec_id, entry, file);
+    let mut updates = Vec::new();
+    for (path, task) in tasks.iter() {
+        match delete_for_task(task, spec_id, file, entry.sequence_number(), &delete) {
+            Decision::Skip => {}
+            Decision::Bail => return Ok(false),
+            Decision::Apply(deletes) => updates.push((path.clone(), deletes)),
+        }
+    }
+    for (path, deletes) in updates {
+        let rebuilt = rebind_task(&tasks[&path], schema.clone(), name_mapping.clone(), field_ids, None, deletes)?;
+        tasks.insert(path, rebuilt);
+    }
+    Ok(true)
+}
+
+enum Decision {
+    Skip,
+    Bail,
+    Apply(Vec<FileScanTaskDeleteFile>),
+}
+
+fn delete_for_task(task: &FileScanTask, spec_id: i32, file: &DataFile, seq: Option<i64>, delete: &FileScanTaskDeleteFile) -> Decision {
+    let data_seq = task.data_sequence_number();
+    match file.content_type() {
+        DataContentType::EqualityDeletes => {
+            if !seq_gt(seq, data_seq) {
+                return Decision::Skip;
+            }
+            let applies = file.partition().fields().is_empty() || same_partition(task, spec_id, file.partition());
+            if !applies {
+                return Decision::Skip;
+            }
+            Decision::Apply(push_delete(task, delete))
+        }
+        DataContentType::PositionDeletes if is_deletion_vector(file) => deletion_vector_for_task(task, spec_id, file, seq, delete),
+        DataContentType::PositionDeletes => {
+            if task_has_dv(task) || !seq_ge(seq, data_seq) {
+                return Decision::Skip;
+            }
+            let applies = match single_referenced_path(file) {
+                Some(path) => task.data_file_path() == path,
+                None => same_partition(task, spec_id, file.partition()),
+            };
+            if !applies {
+                return Decision::Skip;
+            }
+            Decision::Apply(push_delete(task, delete))
+        }
+        DataContentType::Data => Decision::Bail,
+    }
+}
+
+fn deletion_vector_for_task(task: &FileScanTask, spec_id: i32, file: &DataFile, seq: Option<i64>, delete: &FileScanTaskDeleteFile) -> Decision {
+    let Some(referenced) = file.referenced_data_file() else {
+        return Decision::Bail;
+    };
+    if file.content_offset().is_none() || file.content_size_in_bytes().is_none() {
+        return Decision::Bail;
+    }
+    if task.data_file_path() != referenced {
+        return Decision::Skip;
+    }
+    if !same_partition(task, spec_id, file.partition()) {
+        return Decision::Bail;
+    }
+    if let Some(data_seq) = task.data_sequence_number()
+        && seq < Some(data_seq)
+    {
+        return Decision::Bail;
+    }
+    let mut deletes: Vec<_> = task
+        .deletes()
+        .iter()
+        .filter(|d| d.file_type != DataContentType::PositionDeletes)
+        .cloned()
+        .collect();
+    deletes.push(delete.clone());
+    Decision::Apply(deletes)
+}
+
+fn push_delete(task: &FileScanTask, delete: &FileScanTaskDeleteFile) -> Vec<FileScanTaskDeleteFile> {
+    let mut deletes = task.deletes().to_vec();
+    if !deletes.iter().any(|d| d.file_path == delete.file_path) {
+        deletes.push(delete.clone());
+    }
+    deletes
+}
+
+fn delete_scan_file(spec_id: i32, entry: &ManifestEntry, file: &DataFile) -> FileScanTaskDeleteFile {
+    FileScanTaskDeleteFile::builder()
+        .with_file_path(entry.file_path().to_string())
+        .with_file_size_in_bytes(entry.file_size_in_bytes())
+        .with_file_type(file.content_type())
+        .with_file_format(file.file_format())
+        .with_partition_spec_id(spec_id)
+        .with_equality_ids(file.equality_ids())
+        .with_referenced_data_file(file.referenced_data_file())
+        .with_content_offset(file.content_offset())
+        .with_content_size_in_bytes(file.content_size_in_bytes())
+        .with_record_count(Some(entry.record_count()))
+        .with_key_metadata(file.key_metadata().map(Box::from))
+        .build()
+}
+
+fn is_deletion_vector(file: &DataFile) -> bool {
+    file.content_type() == DataContentType::PositionDeletes && file.file_format() == DataFileFormat::Puffin
+}
+
+fn task_has_dv(task: &FileScanTask) -> bool {
+    task.deletes()
+        .iter()
+        .any(|d| d.file_type == DataContentType::PositionDeletes && d.file_format == DataFileFormat::Puffin)
+}
+
+fn same_partition(task: &FileScanTask, spec_id: i32, partition: &Struct) -> bool {
+    task.partition_spec().map(|spec| spec.spec_id()).unwrap_or(0) == spec_id && task.partition() == Some(partition)
+}
+
+/// Equality deletes apply when their sequence number is strictly greater than the data
+/// file's. Position deletes apply at an equal sequence number too. A missing data sequence
+/// number makes the delete apply, matching `DeleteFileIndex`.
+fn seq_gt(delete_seq: Option<i64>, data_seq: Option<i64>) -> bool {
+    match data_seq {
+        Some(seq) => delete_seq > Some(seq),
+        None => true,
+    }
+}
+
+fn seq_ge(delete_seq: Option<i64>, data_seq: Option<i64>) -> bool {
+    match data_seq {
+        Some(seq) => delete_seq >= Some(seq),
+        None => true,
+    }
+}
+
+/// The one data file a position delete names, via `referenced_data_file` or equal
+/// `file_path` bounds. `None` means the delete is partition-scoped.
+fn single_referenced_path(file: &DataFile) -> Option<String> {
+    if let Some(path) = file.referenced_data_file() {
+        return Some(path);
+    }
+    let lower = file.lower_bounds().get(&RESERVED_FIELD_ID_DELETE_FILE_PATH)?;
+    let upper = file.upper_bounds().get(&RESERVED_FIELD_ID_DELETE_FILE_PATH)?;
+    if lower != upper {
+        return None;
+    }
+    match lower.literal() {
+        PrimitiveLiteral::String(path) => Some(path.clone()),
+        _ => None,
+    }
+}
+
+fn carry_bounds(parent: &SnapshotPlan, added: &[DataFile], removed: &[String]) -> HashMap<i32, Arc<tokio::sync::OnceCell<Arc<ColumnBounds>>>> {
+    let removed: HashSet<&str> = removed.iter().map(String::as_str).collect();
+    let mut bounds = HashMap::new();
+    for (field_id, cell) in parent.bounds.lock().unwrap().iter() {
+        let Some(existing) = cell.get() else { continue };
+        let mut column = ColumnBounds::clone(existing);
+        for path in &removed {
+            column.remove(*path);
+        }
+        for file in added {
+            column.insert(
+                file.file_path().to_string(),
+                (file.lower_bounds().get(field_id).cloned(), file.upper_bounds().get(field_id).cloned()),
+            );
+        }
+        bounds.insert(*field_id, Arc::new(tokio::sync::OnceCell::new_with(Some(Arc::new(column)))));
+    }
+    bounds
+}
+
 /// Whether a file's bounds admit any of `keys`. Missing or incomparable bounds keep the file.
 /// Only skips reads: kept files are still re-checked by key.
 fn may_contain(bounds: &ColumnBounds, path: &str, keys: &[Datum]) -> bool {
@@ -781,8 +1283,15 @@ fn project_field_ids(schema: &Schema, cols: &[String]) -> Result<Vec<i32>> {
         .collect()
 }
 
-/// A cached unfiltered task with this lookup's projection and predicate.
-fn retarget_task(t: &FileScanTask, field_ids: &[i32], pred: &BoundPredicate) -> Result<FileScanTask> {
+/// A cached task with a different schema, projection, predicate, or delete list.
+fn rebind_task(
+    t: &FileScanTask,
+    schema: SchemaRef,
+    name_mapping: Option<Arc<NameMapping>>,
+    field_ids: &[i32],
+    predicate: Option<BoundPredicate>,
+    deletes: Vec<FileScanTaskDeleteFile>,
+) -> Result<FileScanTask> {
     FileScanTask::builder()
         .with_file_size_in_bytes(t.file_size_in_bytes())
         .with_start(t.start())
@@ -792,17 +1301,29 @@ fn retarget_task(t: &FileScanTask, field_ids: &[i32], pred: &BoundPredicate) -> 
         .with_data_sequence_number(t.data_sequence_number())
         .with_data_file_path(t.data_file_path().to_string())
         .with_data_file_format(t.data_file_format())
-        .with_schema(t.schema_ref())
+        .with_schema(schema)
         .with_project_field_ids(field_ids.to_vec())
-        .with_predicate(Some(pred.clone()))
-        .with_deletes(t.deletes().to_vec())
+        .with_predicate(predicate)
+        .with_deletes(deletes)
         .with_partition(t.partition().cloned())
         .with_partition_spec(t.partition_spec().cloned())
-        .with_name_mapping(t.name_mapping().cloned())
+        .with_name_mapping(name_mapping)
         .with_unified_partition_type(t.unified_partition_type().cloned())
         .with_case_sensitive(t.case_sensitive())
         .with_key_metadata(t.key_metadata().map(Box::from))
         .build()
+}
+
+/// A cached unfiltered task with this lookup's projection and predicate.
+fn retarget_task(t: &FileScanTask, field_ids: &[i32], pred: &BoundPredicate) -> Result<FileScanTask> {
+    rebind_task(
+        t,
+        t.schema_ref(),
+        t.name_mapping().cloned(),
+        field_ids,
+        Some(pred.clone()),
+        t.deletes().to_vec(),
+    )
 }
 
 /// Exact key re-check of fetched rows, conformed to `read_schema`.
@@ -843,31 +1364,69 @@ async fn index_pointers(
     table: &Table,
     def: &IndexDefinition,
     keys: &[Datum],
-) -> Result<BTreeMap<String, BTreeSet<i64>>> {
+) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool)> {
     let (index_table, cached) = cache.index_table(catalog, table, def).await?;
-    match read_pointers(&index_table, keys).await {
+    let key = index_cache_key(table, def);
+    match read_index_pointers(cache, &index_table, def, key.as_ref(), keys).await {
         Err(_) if cached => {
             cache.forget_index_table(table, def);
             let (fresh, _) = cache.index_table(catalog, table, def).await?;
-            read_pointers(&fresh, keys).await
+            let key = index_cache_key(table, def);
+            read_index_pointers(cache, &fresh, def, key.as_ref(), keys).await
         }
-        r => r,
+        other => other,
     }
 }
 
-async fn read_pointers(index_table: &Table, keys: &[Datum]) -> Result<BTreeMap<String, BTreeSet<i64>>> {
+/// `(pointers, index plan was cached)`. The plan is the full file list; only the buckets
+/// `keys` hash to are opened, and the key predicate prunes pages inside those files.
+async fn read_index_pointers(
+    cache: &CoveredCache,
+    index_table: &Table,
+    def: &IndexDefinition,
+    key: Option<&CoveredKey>,
+    keys: &[Datum],
+) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool)> {
+    let (tasks, plan_cached) = match key {
+        Some(key) => cache.index_tasks(index_table, key).await?,
+        None => (Arc::new(plan_index_tasks(index_table).await?), false),
+    };
+    let pointers = pointers_from_tasks(index_table, def, &tasks, keys).await?;
+    Ok((pointers, plan_cached))
+}
+
+async fn plan_index_tasks(index_table: &Table) -> Result<Vec<FileScanTask>> {
+    let Some(snapshot) = index_table.metadata().current_snapshot() else {
+        return Ok(Vec::new());
+    };
+    index_table
+        .scan()
+        .snapshot_id(snapshot.snapshot_id())
+        .select([COL_FILE, COL_POS])
+        .build()?
+        .plan_files()
+        .await?
+        .try_collect()
+        .await
+}
+
+async fn pointers_from_tasks(index_table: &Table, def: &IndexDefinition, tasks: &[FileScanTask], keys: &[Datum]) -> Result<BTreeMap<String, BTreeSet<i64>>> {
     let mut out: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
-    if index_table.metadata().current_snapshot().is_none() {
+    if tasks.is_empty() {
         return Ok(out);
     }
-    let mut stream = index_table
-        .scan()
-        .select([COL_FILE, COL_POS])
-        .with_filter(Reference::new(COL_KEY).is_in(keys.iter().cloned()))
-        .with_row_selection_enabled(true)
-        .build()?
-        .to_arrow()
-        .await?;
+    let buckets = key_buckets(def.buckets, keys)?;
+    let schema = index_table.metadata().current_schema().clone();
+    let predicate = Reference::new(COL_KEY).is_in(keys.iter().cloned()).bind(schema, true)?;
+    let selected = tasks
+        .iter()
+        .filter(|task| task_in_buckets(task, buckets.as_ref()))
+        .map(|task| retarget_task(task, &[FIELD_FILE, FIELD_POS], &predicate))
+        .collect::<Result<Vec<_>>>()?;
+    if selected.is_empty() {
+        return Ok(out);
+    }
+    let mut stream = read_tasks(index_table, selected)?;
     while let Some(batch) = stream.try_next().await? {
         let files = to_string_array(batch.column_by_name(COL_FILE).ok_or_else(|| unexpected("file_path"))?)?;
         let pos = batch
@@ -881,6 +1440,43 @@ async fn read_pointers(index_table: &Table, keys: &[Datum]) -> Result<BTreeMap<S
         }
     }
     Ok(out)
+}
+
+/// Bucket ids of `keys`, or `None` when a key cannot be bucketed and every index file must
+/// be read.
+fn key_buckets(buckets: u32, keys: &[Datum]) -> Result<Option<HashSet<i32>>> {
+    if buckets == 0 {
+        return Ok(None);
+    }
+    let function = create_transform_function(&Transform::Bucket(buckets))?;
+    let mut ids = HashSet::new();
+    for key in keys {
+        let Some(datum) = function.transform_literal(key)? else {
+            return Ok(None);
+        };
+        let PrimitiveLiteral::Int(id) = datum.literal() else {
+            return Ok(None);
+        };
+        ids.insert(*id);
+    }
+    Ok(Some(ids))
+}
+
+fn task_in_buckets(task: &FileScanTask, buckets: Option<&HashSet<i32>>) -> bool {
+    let Some(buckets) = buckets else {
+        return true;
+    };
+    let Some(partition) = task.partition() else {
+        return true;
+    };
+    let fields = partition.fields();
+    if fields.len() != 1 {
+        return true;
+    }
+    match fields[0].as_ref().and_then(Literal::as_primitive_literal) {
+        Some(PrimitiveLiteral::Int(id)) => buckets.contains(&id),
+        _ => true,
+    }
 }
 
 /// Read already-planned tasks. They were retargeted to the key predicate, so they carry it

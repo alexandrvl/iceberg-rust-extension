@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef as ArrowSchemaRef;
@@ -21,7 +22,8 @@ use iceberg::spec::{Datum, PrimitiveLiteral};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+use parquet::errors::ParquetError;
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::statistics::Statistics;
 
 use crate::arrow_util::{conform, field_id};
@@ -45,6 +47,8 @@ pub enum PointRead {
 pub struct MetadataCache {
     inner: Mutex<CacheInner>,
     max_bytes: usize,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 #[derive(Default)]
@@ -68,11 +72,27 @@ impl MetadataCache {
         Self {
             inner: Mutex::default(),
             max_bytes,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         }
     }
 
+    /// Footers returned from the cache since it was created.
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Footers loaded from storage since the cache was created.
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
     fn get(&self, path: &str) -> Option<ArrowReaderMetadata> {
-        self.inner.lock().unwrap().map.get(path).map(|(m, _)| m.clone())
+        let found = self.inner.lock().unwrap().map.get(path).map(|(m, _)| m.clone());
+        if found.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        found
     }
 
     fn insert(&self, path: &str, meta: ArrowReaderMetadata) {
@@ -207,9 +227,47 @@ async fn open(file_io: &FileIO, path: &str, file_size: u64, cache: Option<&Metad
         .await
         .map_err(ext("open parquet data file"))?;
     if let Some(c) = cache {
+        c.misses.fetch_add(1, Ordering::Relaxed);
         c.insert(path, m.clone());
     }
     Ok((reader, m))
+}
+
+/// Whether `path` has an offset index, from a tail read of the footer only.
+///
+/// Page indexes are not loaded: the column-chunk metadata records their offsets. A file
+/// without those offsets cannot serve a point read smaller than its column chunks.
+pub(crate) async fn file_has_offset_index(file_io: &FileIO, path: &str, file_size: u64) -> Result<bool> {
+    if file_size < 12 {
+        return Ok(false);
+    }
+    let reader = file_io.new_input(path)?.reader().await?;
+    let mut want = file_size.min(64 * 1024);
+    for _ in 0..4 {
+        let bytes = reader.read(file_size - want..file_size).await?;
+        let mut parser = ParquetMetaDataReader::new()
+            .with_column_index_policy(PageIndexPolicy::Skip)
+            .with_offset_index_policy(PageIndexPolicy::Skip);
+        match parser.try_parse_sized(&bytes, file_size) {
+            Ok(()) => {
+                let meta = parser.finish().map_err(ext("parse parquet footer"))?;
+                return Ok(meta.row_groups().iter().flat_map(|rg| rg.columns()).any(|c| c.offset_index_offset().is_some()));
+            }
+            Err(ParquetError::NeedMoreData(needed)) => {
+                let needed = needed as u64;
+                if needed <= want || needed > file_size {
+                    return Err(unexpected_footer());
+                }
+                want = needed;
+            }
+            Err(e) => return Err(ext("parse parquet footer")(e)),
+        }
+    }
+    Err(unexpected_footer())
+}
+
+fn unexpected_footer() -> iceberg::Error {
+    crate::error::unexpected("parquet footer did not parse")
 }
 
 /// Root column indexes of `file_schema` matching the fields of `target` by field id, sorted;

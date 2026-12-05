@@ -18,8 +18,13 @@
 //! Optional: `E2E_ROWS` (default 2000000), `E2E_FILES` (default 40), `E2E_S3_ENDPOINT`
 //! (default `http://localhost:18333`), `E2E_CATALOG` (default `e2e`), `E2E_CREDENTIAL`
 //! (default `root:s3cr3t`), `E2E_MIN_BYTE_RATIO` (default 5, set 0 to only report): a cold
-//! single-key indexed lookup must read at least this many times fewer S3 bytes than the
-//! filtered full scan (checked when `E2E_ROWS >= 200000`). Timings are printed, not asserted.
+//! single-key indexed lookup on the layout this test writes must read at least this many
+//! times fewer S3 bytes than the filtered full scan (checked when `E2E_ROWS >= 200000`).
+//! `E2E_MIN_FOREIGN_BYTE_RATIO` (default 1, set 0 to only report) is the cold byte check after
+//! Trino `optimize`. A single-row-group file with no offset index is scanned from the cached
+//! plan (the index cannot read less data than that scan); the cold lookup may also read one
+//! footer, so it must stay within 128 KiB of the scan. Warm lookups must read strictly fewer
+//! bytes than a scan that re-plans. Timings are printed with the phase breakdown.
 //!
 //! Also covered: Trino UPDATE (non-key and key column), `$files` delete-file checks,
 //! `ALTER TABLE ... EXECUTE optimize` and `expire_snapshots` against a lagging index. All
@@ -238,6 +243,8 @@ struct CountingStorageFactory {
     inner: OpenDalStorageFactory,
     #[serde(skip)]
     bytes: Arc<AtomicU64>,
+    #[serde(skip)]
+    reads: Arc<AtomicU64>,
 }
 
 #[typetag::serde]
@@ -246,6 +253,7 @@ impl StorageFactory for CountingStorageFactory {
         Ok(Arc::new(CountingStorage {
             inner: Some(self.inner.build(config)?),
             bytes: self.bytes.clone(),
+            reads: self.reads.clone(),
         }))
     }
 }
@@ -256,6 +264,8 @@ struct CountingStorage {
     inner: Option<Arc<dyn Storage>>,
     #[serde(skip)]
     bytes: Arc<AtomicU64>,
+    #[serde(skip)]
+    reads: Arc<AtomicU64>,
 }
 
 impl CountingStorage {
@@ -267,6 +277,7 @@ impl CountingStorage {
 struct CountingRead {
     inner: Box<dyn FileRead>,
     bytes: Arc<AtomicU64>,
+    reads: Arc<AtomicU64>,
 }
 
 #[async_trait::async_trait]
@@ -274,6 +285,7 @@ impl FileRead for CountingRead {
     async fn read(&self, range: std::ops::Range<u64>) -> iceberg::Result<bytes::Bytes> {
         let b = self.inner.read(range).await?;
         self.bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+        self.reads.fetch_add(1, Ordering::Relaxed);
         Ok(b)
     }
 }
@@ -290,12 +302,14 @@ impl Storage for CountingStorage {
     async fn read(&self, path: &str) -> iceberg::Result<bytes::Bytes> {
         let b = self.inner().read(path).await?;
         self.bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+        self.reads.fetch_add(1, Ordering::Relaxed);
         Ok(b)
     }
     async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
         Ok(Box::new(CountingRead {
             inner: self.inner().reader(path).await?,
             bytes: self.bytes.clone(),
+            reads: self.reads.clone(),
         }))
     }
     async fn write(&self, path: &str, bs: bytes::Bytes) -> iceberg::Result<()> {
@@ -339,6 +353,8 @@ struct Env {
     trino_table: String,
     /// Bytes read from S3 by this process (all `FileIO`s of `catalog`).
     bytes_read: Arc<AtomicU64>,
+    /// Range and whole-file reads from S3. One count is one `FileRead::read` or `Storage::read`.
+    reads: Arc<AtomicU64>,
 }
 
 /// Drops the index tables, the base table (purge) and the namespace when the test ends,
@@ -410,12 +426,14 @@ async fn setup(version: FormatVersion) -> Option<Env> {
         ("s3.path-style-access".to_string(), "true".to_string()),
     ]);
     let bytes_read = Arc::new(AtomicU64::new(0));
+    let reads = Arc::new(AtomicU64::new(0));
     let catalog = RestCatalogBuilder::default()
         .with_storage_factory(Arc::new(CountingStorageFactory {
             inner: OpenDalStorageFactory::S3 {
                 customized_credential_load: None,
             },
             bytes: bytes_read.clone(),
+            reads: reads.clone(),
         }))
         .load("polaris", props)
         .await
@@ -464,6 +482,7 @@ async fn setup(version: FormatVersion) -> Option<Env> {
         ident: TableIdent::new(ns, TABLE.into()),
         trino_table,
         bytes_read,
+        reads,
     })
 }
 
@@ -750,7 +769,7 @@ async fn end_to_end(version: FormatVersion) {
     // Measured ~8.8x at the defaults (2M rows, 40 files): a cold lookup pays fixed metadata
     // costs (manifests, index table, one footer + page index) that do not shrink with keys.
     let min_ratio: f64 = env_or("E2E_MIN_BYTE_RATIO", "5").parse().unwrap();
-    let (scan_bytes, idx_bytes) = cold_bytes(&env, &oracle, &mut rng).await;
+    let (scan_bytes, idx_bytes, _) = cold_bytes(&env, &oracle, &mut rng).await;
     println!("1-key cold lookup bytes: full scan {scan_bytes}, indexed {idx_bytes}");
     if rows >= 200_000 && min_ratio > 0.0 {
         assert!(
@@ -831,16 +850,27 @@ async fn end_to_end(version: FormatVersion) {
     // 7e. Trino `optimize` rewrites every data file: all index pointers go stale, lookups stay
     // correct (catch-up over the new files) until a refresh indexes them.
     let probe2 = sample_keys(&mut rng, &oracle, 30);
+    let mut optimized = false;
     match t.run(&format!("ALTER TABLE {tt} EXECUTE optimize")).await {
         Err(e) if version == FormatVersion::V3 => println!("Trino optimize on V3 failed, step skipped: {e}"),
         Err(e) => panic!("Trino optimize failed: {e}"),
         Ok(_) => {
+            optimized = true;
             let (got, stats) = lookup(&env, &q, &probe2, true).await;
-            assert!(stats.stale_pointers > 0 || stats.catchup_files > 0, "{stats:?}");
+            // A layout scan reads the new files from the plan. Otherwise the stale index
+            // shows up as stale pointers or as catch-up over the rewritten files.
+            if !stats.layout_scan {
+                assert!(stats.stale_pointers > 0 || stats.catchup_files > 0, "{stats:?}");
+            }
             assert_eq!(got, expected(&oracle, &probe2));
             mgr.refresh_index(&env.ident, "idx_email").await.unwrap();
             let (got, stats) = lookup(&env, &q, &probe2, true).await;
-            assert!(stats.used_index && stats.catchup_files == 0, "{stats:?}");
+            // A dominant file with no offset index is scanned from the plan instead of the index.
+            if stats.layout_scan {
+                assert!(!stats.used_index, "{stats:?}");
+            } else {
+                assert!(stats.used_index && stats.catchup_files == 0, "{stats:?}");
+            }
             assert_eq!(got, expected(&oracle, &probe2));
             let files = trino_files(t, &ft).await;
             assert!(files.iter().all(|f| f.content == 0), "optimize leaves no delete files: {files:?}");
@@ -878,14 +908,35 @@ async fn end_to_end(version: FormatVersion) {
     println!("after expire_snapshots: used_index = {}", stats.used_index);
     mgr.refresh_index(&env.ident, "idx_email").await.unwrap();
     let (got, stats) = lookup(&env, &q, &keys, true).await;
-    assert!(stats.used_index && stats.catchup_files == 0, "{stats:?}");
+    if stats.layout_scan {
+        assert!(!stats.used_index, "{stats:?}");
+    } else {
+        assert!(stats.used_index && stats.catchup_files == 0, "{stats:?}");
+    }
     assert_eq!(got, expected(&oracle, &keys));
     assert_eq!(t.scalar_i64(&format!("SELECT count(*) FROM {tt}")).await, oracle.len() as i64);
     assert_eq!(trino_fingerprint(t, &tt).await, oracle_fingerprint(&oracle));
 
     // 8. Performance: point lookups with vs. without the index, Trino as a reference.
-    let (scan_bytes, idx_bytes) = cold_bytes(&env, &oracle, &mut rng).await;
+    // This is Trino's layout (after `optimize`), not the small-page files the test wrote.
+    let (scan_bytes, idx_bytes, cold_stats) = cold_bytes(&env, &oracle, &mut rng).await;
     println!("1-key cold lookup bytes after Trino optimize (Trino's file layout): full scan {scan_bytes}, indexed {idx_bytes}");
+    let foreign_ratio: f64 = env_or("E2E_MIN_FOREIGN_BYTE_RATIO", "1").parse().unwrap();
+    if optimized && rows >= 200_000 && foreign_ratio > 0.0 && scan_bytes > 0 {
+        if cold_stats.layout_scan {
+            // One footer tail read on top of the same data the scan reads.
+            let slack = 128 * 1024;
+            assert!(
+                idx_bytes <= scan_bytes + slack,
+                "layout scan read {idx_bytes} B, full scan {scan_bytes} B (slack {slack})"
+            );
+        } else {
+            assert!(
+                idx_bytes as f64 * foreign_ratio <= scan_bytes as f64,
+                "after Trino optimize, indexed lookup read {idx_bytes} B, full scan {scan_bytes} B: ratio below E2E_MIN_FOREIGN_BYTE_RATIO {foreign_ratio}"
+            );
+        }
+    }
 
     println!("{:>6} | {:>12} | {:>12} | {:>12} | {:>8}", "keys", "full scan", "indexed", "trino", "speedup");
     // Warm-up (connection pools, footer reads, JIT on the Trino side); not measured.
@@ -893,6 +944,32 @@ async fn end_to_end(version: FormatVersion) {
     lookup(&env, &q, &warm, false).await;
     lookup(&env, &q, &warm, true).await;
     t.customers(&tt, &format!("email IN ({})", sql_in(&warm))).await;
+    // One warm 1-key lookup on the engine that already planned this snapshot. Bytes and range
+    // reads are what the wall-clock numbers are made of: index manifests, index pages, footers.
+    let warm_key = sample_keys(&mut rng, &oracle, 1);
+    let (warm_scan_bytes, warm_scan_reads) = {
+        let before = (env.bytes_read.load(Ordering::Relaxed), env.reads.load(Ordering::Relaxed));
+        lookup(&env, &q, &warm_key, false).await;
+        (env.bytes_read.load(Ordering::Relaxed) - before.0, env.reads.load(Ordering::Relaxed) - before.1)
+    };
+    let (warm_idx, warm_idx_bytes, warm_idx_reads) = {
+        let before = (env.bytes_read.load(Ordering::Relaxed), env.reads.load(Ordering::Relaxed));
+        let (_, stats) = lookup(&env, &q, &warm_key, true).await;
+        (
+            stats,
+            env.bytes_read.load(Ordering::Relaxed) - before.0,
+            env.reads.load(Ordering::Relaxed) - before.1,
+        )
+    };
+    println!(
+        "1-key warm after Trino optimize: scan {warm_scan_bytes} B / {warm_scan_reads} reads, indexed {warm_idx_bytes} B / {warm_idx_reads} reads, stats {warm_idx:?}"
+    );
+    if optimized && rows >= 200_000 && foreign_ratio > 0.0 && warm_scan_bytes > 0 {
+        assert!(
+            warm_idx_bytes < warm_scan_bytes,
+            "warm indexed lookup read {warm_idx_bytes} B ({warm_idx_reads} reads), scan read {warm_scan_bytes} B ({warm_scan_reads} reads)"
+        );
+    }
     for n in [1usize, 10, 100] {
         let (mut scan, mut idx, mut tri) = (vec![], vec![], vec![]);
         for _ in 0..5 {
@@ -906,7 +983,10 @@ async fn end_to_end(version: FormatVersion) {
             let s = Instant::now();
             let c = t.customers(&tt, &format!("email IN ({})", sql_in(&keys))).await;
             tri.push(s.elapsed());
-            assert!(stats.used_index && stats.fallback_files == 0, "{stats:?}");
+            assert!(stats.used_index || stats.layout_scan, "{stats:?}");
+            if stats.used_index {
+                assert_eq!(stats.fallback_files, 0, "{stats:?}");
+            }
             assert_eq!(a, b);
             assert_eq!(b, c);
             assert_eq!(b, expected(&oracle, &keys));
@@ -940,24 +1020,28 @@ async fn end_to_end(version: FormatVersion) {
 
 /// S3 bytes read by a cold 1-key lookup: `(filtered full scan, indexed)`. Each side uses a
 /// fresh `IndexedQuery`, so no footer, plan or index-table cache is warm.
-async fn cold_bytes(env: &Env, oracle: &BTreeMap<String, Customer>, rng: &mut StdRng) -> (u64, u64) {
+async fn cold_bytes(env: &Env, oracle: &BTreeMap<String, Customer>, rng: &mut StdRng) -> (u64, u64, iceberg_index_ext::LookupStats) {
     let one = sample_keys(rng, oracle, 1);
     let mut out = [0u64; 2];
     let mut rows = vec![];
+    let mut indexed = iceberg_index_ext::LookupStats::default();
     for (i, use_index) in [false, true].into_iter().enumerate() {
         let fresh = IndexedQuery::new(env.catalog.clone());
         let before = env.bytes_read.load(Ordering::Relaxed);
         let (got, stats) = lookup(env, &fresh, &one, use_index).await;
         out[i] = env.bytes_read.load(Ordering::Relaxed) - before;
-        assert_eq!(stats.used_index, use_index, "{stats:?}");
         if use_index {
+            assert!(stats.used_index || stats.layout_scan, "{stats:?}");
             println!("cold indexed lookup stats: {stats:?}");
+            indexed = stats;
+        } else {
+            assert!(!stats.used_index, "{stats:?}");
         }
         rows.push(got);
     }
     assert_eq!(rows[0], rows[1]);
     assert_eq!(rows[1], expected(oracle, &one));
-    (out[0], out[1])
+    (out[0], out[1], indexed)
 }
 
 /// One `$files` row of the base table.
