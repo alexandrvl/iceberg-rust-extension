@@ -40,6 +40,7 @@ query, mutation, or commit logic.
 | `src/mutate.rs` | `RowMutator` DELETE/UPDATE, `commit_with_indexes`, conflict retry |
 | `src/maintenance.rs` | Data and index compaction (with pointer remap), snapshot expiry, orphan files |
 | `src/sql.rs` | DataFusion providers, scan/DML exec, `IndexedSession` DDL (feature `datafusion-sql`) |
+| `src/server/` | HTTP server (feature `server`): config, bearer allowlist, query/write/index routes |
 | `src/error.rs` | Helpers `invalid`/`unexpected`/`feature`/`ext` that build `iceberg::Error` |
 | `tests/*.rs` | Integration tests on `MemoryCatalog` + `LocalFsStorageFactory` + tempdir; `tests/rest_catalog.rs` needs `ICEBERG_REST_URI` |
 
@@ -51,6 +52,7 @@ mp-env.sh -c '... cargo test --all-features --test mutate conflict_is_retried'
 mp-env.sh -c '... cargo clippy --all-features --all-targets -- -D warnings'
 mp-env.sh -c '... cargo fmt --check'
 mp-env.sh -c '... cargo check --no-default-features --features index-core'   # feature matrix
+mp-env.sh -c '... cargo check --no-default-features --features server'
 ```
 
 `CARGO_TARGET_DIR` must be on VM-local disk; builds on the host mount are very slow.

@@ -21,7 +21,7 @@ use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_index_ext::commit::{CatalogSwapCommitter, TableChange, TableCommitter};
 use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
-use iceberg_index_ext::{CreateIndexOptions, DataCompactionOptions, IndexManager, IndexedQuery, Maintenance, RefreshOutcome, RowMutator, Selection};
+use iceberg_index_ext::{CreateIndexOptions, DataCompactionOptions, IndexManager, IndexedQuery, Maintenance, RefreshOutcome, RowMutator, Selection, WriteMode};
 use parquet::file::properties::WriterProperties;
 
 struct Env {
@@ -897,6 +897,211 @@ fn note_rows(batches: &[RecordBatch]) -> Vec<(i64, i64, Option<String>)> {
     }
     v.sort();
     v
+}
+
+async fn id_batch(env: &Env, rows_in: &[(i64, &str, i64)]) -> RecordBatch {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema()).unwrap());
+    RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(rows_in.iter().map(|r| r.0).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(StringArray::from(rows_in.iter().map(|r| Some(r.1)).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(rows_in.iter().map(|r| r.2).collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap()
+}
+
+async fn index_id(env: &Env) {
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_id", "id", CreateIndexOptions { buckets: 4 })
+        .await
+        .unwrap();
+}
+
+async fn scan_ids(env: &Env, keys: Option<&[i64]>) -> Vec<(i64, i64)> {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let mut b = table.scan().select(["id", "amount"]);
+    if let Some(k) = keys {
+        b = b.with_filter(Reference::new("id").is_in(k.iter().copied().map(Datum::long)));
+    }
+    let batches: Vec<RecordBatch> = b.build().unwrap().to_arrow().await.unwrap().try_collect().await.unwrap();
+    rows(&batches)
+}
+
+async fn lookup_ids(env: &Env, keys: &[i64]) -> Vec<(i64, i64)> {
+    let q = IndexedQuery::new(env.catalog.clone());
+    let k: Vec<Datum> = keys.iter().copied().map(Datum::long).collect();
+    let r = q.get_by_keys(&env.ident, "id", &k, Some(&["id", "amount"])).await.unwrap();
+    rows(&r.batches)
+}
+
+async fn live_data_paths(env: &Env) -> Vec<String> {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut paths: Vec<_> = tasks.iter().map(|t| t.data_file_path().to_string()).collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+async fn delete_count(env: &Env) -> usize {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut paths = std::collections::BTreeSet::new();
+    for t in &tasks {
+        for d in t.deletes() {
+            paths.insert(d.file_path.clone());
+        }
+    }
+    paths.len()
+}
+
+async fn write_rows_append_matches_scan(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    let m = mutator(&env);
+    let batch = id_batch(&env, &[(4, "user4@example.com", 40), (5, "user5@example.com", 50)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+    assert!(o.index_entries > 0, "{o:?}");
+    assert_eq!(o.rows, 2);
+    assert_eq!(scan_ids(&env, None).await, vec![(0, 0), (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]);
+    assert_eq!(lookup_ids(&env, &[4, 5]).await, scan_ids(&env, Some(&[4, 5])).await);
+}
+
+async fn write_rows_merge_on_read(version: FormatVersion, fmt: DataFileFormat) {
+    let env = setup(version).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    let m = mutator(&env);
+    let batch = id_batch(&env, &[(1, "replaced@example.com", 999), (9, "new@example.com", 90)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap();
+    assert!(o.index_entries > 0, "{o:?}");
+    assert_eq!(o.rows, 2);
+    let expect = vec![(0, 0), (1, 999), (2, 20), (3, 30), (9, 90)];
+    assert_eq!(scan_ids(&env, None).await, expect);
+    assert_eq!(lookup_ids(&env, &[0, 1, 2, 3, 9]).await, scan_ids(&env, Some(&[0, 1, 2, 3, 9])).await);
+    let formats = delete_file_formats(&env).await;
+    assert!(!formats.is_empty());
+    assert!(formats.iter().all(|f| *f == fmt), "{formats:?}");
+}
+
+async fn write_rows_merge_on_write(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    let before = live_data_paths(&env).await;
+    assert_eq!(before.len(), 1, "{before:?}");
+    let m = mutator(&env);
+    let batch = id_batch(&env, &[(1, "replaced@example.com", 999), (9, "new@example.com", 90)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::MergeOnWrite, Some("id"), vec![batch]).await.unwrap();
+    assert!(o.index_entries > 0, "{o:?}");
+    let expect = vec![(0, 0), (1, 999), (2, 20), (3, 30), (9, 90)];
+    assert_eq!(scan_ids(&env, None).await, expect);
+    assert_eq!(lookup_ids(&env, &[0, 1, 2, 3, 9]).await, scan_ids(&env, Some(&[0, 1, 2, 3, 9])).await);
+    let after = live_data_paths(&env).await;
+    assert!(
+        after.iter().all(|p| !before.contains(p)),
+        "old path still live: before={before:?} after={after:?}"
+    );
+    assert_eq!(delete_count(&env).await, 0);
+}
+
+async fn write_rows_lagging_index_is_not_advanced(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    append(&env, 4..6, 10).await;
+    let m = mutator(&env);
+    let batch = id_batch(&env, &[(6, "user6@example.com", 60)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+    assert_eq!(o.index_entries, 0, "{o:?}");
+    assert_eq!(lookup_ids(&env, &[6]).await, scan_ids(&env, Some(&[6])).await);
+    assert_eq!(lookup_ids(&env, &[0, 4]).await, scan_ids(&env, Some(&[0, 4])).await);
+}
+
+#[tokio::test]
+async fn write_rows_v2() {
+    write_rows_append_matches_scan(FormatVersion::V2).await;
+    write_rows_merge_on_read(FormatVersion::V2, DataFileFormat::Parquet).await;
+    write_rows_merge_on_write(FormatVersion::V2).await;
+    write_rows_lagging_index_is_not_advanced(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn write_rows_v3() {
+    write_rows_append_matches_scan(FormatVersion::V3).await;
+    write_rows_merge_on_read(FormatVersion::V3, DataFileFormat::Puffin).await;
+    write_rows_merge_on_write(FormatVersion::V3).await;
+    write_rows_lagging_index_is_not_advanced(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn write_rows_first_snapshot_indexes_empty_table() {
+    let env = setup(FormatVersion::V3).await;
+    index_id(&env).await;
+    let m = mutator(&env);
+    let batch = id_batch(&env, &[(1, "a@example.com", 10)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+    assert!(o.index_entries > 0, "{o:?}");
+    assert_eq!(o.attempts, 1);
+    assert_eq!(lookup_ids(&env, &[1]).await, scan_ids(&env, Some(&[1])).await);
+}
+
+#[tokio::test]
+async fn write_rows_empty_input_does_not_commit() {
+    let env = setup(FormatVersion::V2).await;
+    let o = mutator(&env).write_rows(&env.ident, WriteMode::Append, None, vec![]).await.unwrap();
+    assert_eq!(o.rows, 0);
+    assert_eq!(o.snapshot_id, None);
+    assert_eq!(o.attempts, 0);
+    assert!(env.catalog.load_table(&env.ident).await.unwrap().metadata().current_snapshot().is_none());
+}
+
+#[tokio::test]
+async fn write_rows_merge_requires_an_index() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..2, 10).await;
+    let batch = id_batch(&env, &[(0, "a@example.com", 1)]).await;
+    let err = mutator(&env)
+        .write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("index_required"), "{err}");
+}
+
+#[tokio::test]
+async fn write_rows_rejects_duplicate_primary_key() {
+    let env = setup(FormatVersion::V2).await;
+    append(&env, 0..2, 10).await;
+    index_id(&env).await;
+    let batch = id_batch(&env, &[(1, "a@example.com", 1), (1, "b@example.com", 2)]).await;
+    let err = mutator(&env)
+        .write_rows(&env.ident, WriteMode::MergeOnWrite, Some("id"), vec![batch])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("duplicate primary key"), "{err}");
+}
+
+#[tokio::test]
+async fn write_rows_conflict_is_retried() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..10, 10).await;
+    let racing = Racing {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        raced: false.into(),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let batch = id_batch(&env, &[(20, "n@example.com", 1)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+    assert_eq!(o.attempts, 2);
+    let all = scan_ids(&env, None).await;
+    assert_eq!(all.iter().filter(|r| r.0 == 20).count(), 1);
+    assert_eq!(all.len(), 21);
 }
 
 async fn scan_notes(env: &Env, keys: &[&str]) -> Vec<(i64, i64, Option<String>)> {

@@ -1,0 +1,35 @@
+# Copy to the path you pass as --config.
+# ${NAME} is read from the environment. An unset name fails startup. No shell, no defaults.
+server:
+  listen: "0.0.0.0:8080"
+  workers: 4                  # tokio worker threads; omit to use the runtime default
+  request_timeout_secs: 30    # raise this for merge-on-write of large files
+  max_json_bytes: 8388608
+  max_rows: 10000
+
+catalog:
+  type: rest                  # rest | memory
+  uri: "http://polaris:8181/api/catalog"   # catalog root, no trailing /v1
+  warehouse: "e2e"
+  # Polaris: the catalog name, same string as warehouse in tests/e2e_trino.rs.
+  # A catalog with no prefix must set prefix: "" (that is /v1/transactions/commit).
+  prefix: "e2e"
+  token: "${CATALOG_TOKEN}"   # static bearer. It is not refreshed.
+  storage:
+    type: s3                  # s3 | local
+    endpoint: "http://seaweedfs:8333"
+    access_key_id: "${AWS_ACCESS_KEY_ID}"
+    secret_access_key: "${AWS_SECRET_ACCESS_KEY}"
+    region: "us-east-1"
+    path_style_access: true   # SeaweedFS and MinIO. Set false for virtual-hosted AWS S3.
+    warehouse_path: "/var/lib/iceberg"  # memory catalog, local storage
+
+admin_tokens: ["${ADMIN_TOKEN}"]
+
+tables:
+  "analytics.clickstream":
+    write_mode: append        # append | merge_on_read | merge_on_write
+    allow_mode_override: true # default true; requires primary_key, including for append
+    primary_key: ["id"]       # exactly one column
+    read_tokens: ["tok-analytics-readonly"]
+    write_tokens: ["tok-ingest-pipeline"]

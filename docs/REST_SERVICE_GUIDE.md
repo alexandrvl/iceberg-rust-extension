@@ -1,0 +1,102 @@
+# REST service
+
+`iceberg-rest-server` is a small HTTP API in front of tables that already exist. It is not the
+Iceberg REST catalog protocol. The binary is built with `--features server` and does not include
+DataFusion.
+
+The table must already exist, and a merge write needs an index on the primary key
+(`IndexManager::create_index`, or SQL `CREATE INDEX`). Name that table in `tables`. The server
+does not create either.
+
+## Config
+
+`--config PATH` wins, then `CONFIG_PATH`, then `/etc/iceberg-rest/config.yaml` when that file
+exists, then `./config.yaml`. A missing file fails startup.
+
+`${NAME}` is replaced from the environment after YAML parse. There is no shell and no
+`${NAME:-default}`. An unknown name fails startup.
+
+`catalog.uri` is the catalog root without a trailing `/v1`, for example
+`http://polaris:8181/api/catalog`. `catalog.prefix` is required for `type: rest`. On Polaris set
+it to the catalog name (the same value `tests/e2e_trino.rs` uses as the warehouse). A catalog
+with no prefix must set `prefix: ""`, which commits to `/v1/transactions/commit`. The same string
+is passed to `RestCatalog` and to `RestCommitter`. `catalog.token` is a static bearer. It is not
+refreshed when a Polaris access token expires.
+
+`catalog.storage.type: s3` maps onto `s3.endpoint`, `s3.access-key-id`, `s3.secret-access-key`,
+`s3.region`, and `s3.path-style-access`. SeaweedFS and MinIO need `path_style_access: true`.
+When access keys are set, the server also sets `s3.disable-config-load` and
+`s3.disable-ec2-metadata` so a container does not block on IMDS. `type: memory` uses local
+storage, `warehouse_path`, and `CatalogSwapCommitter`.
+
+`tables` keys are `namespace.table` with one dot. `primary_key` is one column. It is required
+for `merge_on_read` and `merge_on_write`, and also when `allow_mode_override` is true.
+
+## Tokens
+
+Compare is constant time. Health (`GET /health`, `GET /v1/health`) skips auth. Other unknown
+paths are left to the router.
+
+1. Missing or empty bearer: `401 {"error":"missing_bearer_token"}`.
+2. Table not in `tables`: `403 {"error":"table_not_exposed","table":"ns.tbl"}`. Admin tokens
+   are included. An admin token is not a catalog-wide grant.
+3. Token on no list: `401 {"error":"invalid_token"}`.
+4. Admin: read and write on every listed table.
+5. Read token on a read route, or write token on a write route.
+6. Otherwise `403 {"error":"forbidden","table":"...","action":"read"|"write"}`.
+
+A write token does not grant read. Logs record method, path, and status. They do not record
+the `Authorization` header or request bodies. Tokens stay in the config file and in process
+memory.
+
+| Route | Action |
+|---|---|
+| `POST /v1/tables/{ns}/{table}/query` | read |
+| `GET /v1/tables/{ns}/{table}/indexes` | read |
+| `POST /v1/tables/{ns}/{table}/write` | write |
+| `POST /v1/tables/{ns}/{table}/indexes/refresh` | write |
+
+Query body: `column`, `keys`, optional `select`, optional `limit`. The response `rows` array is
+capped at `min(limit, max_rows)`. `stats.matched_rows` is the lookup row count,
+`files_scanned` is point-read plus fallback plus scan-routed plus catch-up files, and
+`duration_ms` is those stages' microseconds converted to milliseconds. `used_index` is false
+when the lookup fell back to a scan.
+
+Write body: optional `mode`, required `records` (a JSON array of objects). `rows_affected` is
+the incoming row count. `snapshot_id` is null when nothing was committed. An empty `records`
+array does not commit.
+
+`POST /write` has no client idempotency store. Sending the same append again writes it again.
+The catalog commit still sends `RestCommitter`'s `Idempotency-Key` on its own retries.
+
+Binary column values in `records` follow arrow-json and are hexadecimal strings.
+
+## Write modes
+
+`append` adds every row. `merge_on_read` position-deletes live rows with the same primary key
+and appends every incoming row, including new keys. That is a delete file plus a new data
+file. `merge_on_write` rewrites each data file that holds a matching key, drops those keys,
+and writes the survivors together with the incoming rows. It does not add a delete file.
+Both merge modes need one indexed primitive column. A null or a duplicate primary key in one
+request is rejected. There is no last-write-wins.
+
+An index that is already synced to the current snapshot is advanced in the same commit.
+An index that lags is left alone; catch-up still returns the new rows, and
+`POST .../indexes/refresh` brings it forward. The one exception is the first snapshot of an
+empty table: indexes created before any data (`synced_snapshot_id` null) are filled by that
+commit.
+
+Merge-on-write reads the live rows of every affected file into memory. A large file can run
+past `request_timeout_secs` (default 30). Raise the timeout for that table's files. The JSON
+caps do not bound the Parquet read.
+
+## What a lookup costs
+
+Measured cold S3 bytes from [DESIGN.md](DESIGN.md) §5.2, on SeaweedFS with an offset index:
+85.2 MB scanned vs 9.7 MB indexed at 2M rows / 40 files, and 24.4 MB vs 1.94 MB at 200k rows /
+40 files.
+
+That does not hold for a single-row-group file with no offset index. After Trino 484
+`optimize`, a cold 1-key read is 5.83 MB indexed vs 5.76 MB scanned (`layout_scan` in the
+design status). The point read cannot fetch less than the file, so the server skips the index
+and scans the cached plan.
