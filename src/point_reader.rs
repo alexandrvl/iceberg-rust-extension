@@ -3,8 +3,13 @@
 //! Uses `with_row_groups` + `with_row_selection` with the page index enabled, so only the
 //! pages containing the requested rows are fetched. Note the parquet-rs semantics: the row
 //! selection is relative to the *selected* row groups only.
+//!
+//! `ArrowFileReader::new` already prefetches the footer with a 512 KiB hint and coalesces
+//! ranges closer than 1 MiB, so the per-file cost is one footer read plus the page reads.
+//! [`MetadataCache`] removes the footer read for files seen before.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Mutex;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef as ArrowSchemaRef;
@@ -12,10 +17,12 @@ use futures::TryStreamExt;
 use iceberg::Result;
 use iceberg::arrow::ArrowFileReader;
 use iceberg::io::{FileIO, FileMetadata};
+use iceberg::spec::{Datum, PrimitiveLiteral};
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowReaderOptions, RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
-use parquet::file::metadata::PageIndexPolicy;
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+use parquet::file::statistics::Statistics;
 
 use crate::arrow_util::{conform, field_id};
 use crate::error::ext;
@@ -27,70 +34,125 @@ pub enum PointRead {
     /// The file cannot be point-read (missing field ids / projected columns, schema
     /// evolution); the caller must fall back to a regular scan of this file.
     Unsupported,
+    /// The positions touch so many pages that a filtered scan of the file is estimated to
+    /// read fewer bytes. Nothing was read beyond the footer; the caller should scan the file.
+    PreferScan,
+}
+
+/// Cache of parsed Parquet footers + page indexes keyed by file path. Data files are
+/// immutable (a rewrite gets a new path), so entries never go stale. Bounded by the
+/// in-memory size of the metadata; evicts oldest first.
+pub struct MetadataCache {
+    inner: Mutex<CacheInner>,
+    max_bytes: usize,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    map: HashMap<String, (ArrowReaderMetadata, usize)>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl Default for MetadataCache {
+    fn default() -> Self {
+        Self::with_capacity_bytes(Self::DEFAULT_BYTES)
+    }
+}
+
+impl MetadataCache {
+    /// Default budget: 64 MiB of parsed metadata.
+    pub const DEFAULT_BYTES: usize = 64 << 20;
+
+    pub fn with_capacity_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::default(),
+            max_bytes,
+        }
+    }
+
+    fn get(&self, path: &str) -> Option<ArrowReaderMetadata> {
+        self.inner.lock().unwrap().map.get(path).map(|(m, _)| m.clone())
+    }
+
+    fn insert(&self, path: &str, meta: ArrowReaderMetadata) {
+        let size = meta.metadata().memory_size();
+        if size > self.max_bytes {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if g.map.contains_key(path) {
+            return;
+        }
+        while g.bytes + size > self.max_bytes {
+            let Some(old) = g.order.pop_front() else { break };
+            if let Some((_, s)) = g.map.remove(&old) {
+                g.bytes -= s;
+            }
+        }
+        g.bytes += size;
+        g.order.push_back(path.to_string());
+        g.map.insert(path.to_string(), (meta, size));
+    }
+
+    /// Number of cached files (for tests).
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Options of [`read_positions_with`].
+#[derive(Default, Clone, Copy)]
+pub struct PointReadOptions<'a> {
+    pub cache: Option<&'a MetadataCache>,
+}
+
+/// Inputs of the point-read vs scan estimate.
+#[derive(Clone, Copy)]
+pub struct ScanRouting<'a> {
+    /// Field id of the lookup key column.
+    pub key_field_id: i32,
+    /// Lookup keys, for min/max pruning of the scan estimate.
+    pub keys: &'a [Datum],
+    /// Prefer the scan only when the point read exceeds it by more than this many bytes,
+    /// so small files (where the choice hardly matters) keep the point read.
+    pub margin_bytes: i64,
 }
 
 /// Read `positions` (file-relative, sorted, de-duplicated) of `path`, projecting the columns
 /// of `target` (matched by Iceberg field id).
 pub async fn read_positions(file_io: &FileIO, path: &str, file_size: u64, positions: &BTreeSet<i64>, target: &ArrowSchemaRef) -> Result<PointRead> {
+    read_positions_with(file_io, path, file_size, positions, target, PointReadOptions::default()).await
+}
+
+/// [`read_positions`] with a metadata cache. Point-read vs scan routing is decided before
+/// the read, with [`should_scan`].
+pub async fn read_positions_with(
+    file_io: &FileIO,
+    path: &str,
+    file_size: u64,
+    positions: &BTreeSet<i64>,
+    target: &ArrowSchemaRef,
+    opts: PointReadOptions<'_>,
+) -> Result<PointRead> {
     if positions.is_empty() {
         return Ok(PointRead::Rows(vec![]));
     }
-    let input = file_io.new_input(path)?;
-    let reader = ArrowFileReader::new(FileMetadata { size: file_size }, input.reader().await?);
-    let builder = ParquetRecordBatchStreamBuilder::new_with_options(reader, ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional))
-        .await
-        .map_err(ext("open parquet data file"))?;
-
-    // Projection by field id over top-level columns.
-    let file_schema = builder.schema().clone();
-    let mut roots = Vec::with_capacity(target.fields().len());
-    for tf in target.fields() {
-        let Some(tid) = field_id(tf) else { return Ok(PointRead::Unsupported) };
-        match file_schema.fields().iter().position(|f| field_id(f) == Some(tid)) {
-            Some(i) => roots.push(i),
-            None => return Ok(PointRead::Unsupported),
-        }
-    }
-    roots.sort_unstable();
-    let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
-
-    // Map file positions to (row group, offset), build a selection over selected groups.
-    let rg_rows: Vec<i64> = builder.metadata().row_groups().iter().map(|rg| rg.num_rows()).collect();
-    let mut row_groups = Vec::new();
-    let mut selectors = Vec::new();
-    let mut it = positions.iter().peekable();
-    let mut rg_start = 0i64;
-    for (rg, &n) in rg_rows.iter().enumerate() {
-        let rg_end = rg_start + n;
-        let mut cursor = rg_start;
-        let mut any = false;
-        while let Some(&&p) = it.peek() {
-            if p >= rg_end {
-                break;
-            }
-            it.next();
-            if p < cursor {
-                continue; // negative / duplicate (defensive)
-            }
-            if p > cursor {
-                selectors.push(RowSelector::skip((p - cursor) as usize));
-            }
-            selectors.push(RowSelector::select(1));
-            cursor = p + 1;
-            any = true;
-        }
-        if any {
-            if rg_end > cursor {
-                selectors.push(RowSelector::skip((rg_end - cursor) as usize));
-            }
-            row_groups.push(rg);
-        }
-        rg_start = rg_end;
-    }
-    if row_groups.is_empty() {
+    let (reader, meta) = open(file_io, path, file_size, opts.cache).await?;
+    let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, meta);
+    let Some(roots) = project(builder.schema(), target) else {
+        return Ok(PointRead::Unsupported);
+    };
+    let sel = select(builder.metadata(), positions);
+    if sel.row_groups.is_empty() {
         return Ok(PointRead::Rows(vec![])); // pointers beyond the file: stale entries
     }
-
+    let SelectionPlan { row_groups, selectors, .. } = sel;
+    let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
     let stream = builder
         .with_projection(mask)
         .with_row_groups(row_groups)
@@ -100,4 +162,177 @@ pub async fn read_positions(file_io: &FileIO, path: &str, file_size: u64, positi
     let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(ext("read parquet rows"))?;
     let batches = batches.iter().map(|b| conform(b, target)).collect::<Result<Vec<_>>>()?;
     Ok(PointRead::Rows(batches))
+}
+
+/// Whether reading `positions` of `path` (projecting `target`) is estimated to cost more than
+/// a filtered scan of the file. Uses only the (cached) footer, so callers can decide before
+/// loading delete files. `false` when the file cannot be point-read (the read reports that).
+pub async fn should_scan(
+    file_io: &FileIO,
+    path: &str,
+    file_size: u64,
+    positions: &BTreeSet<i64>,
+    target: &ArrowSchemaRef,
+    cache: Option<&MetadataCache>,
+    route: ScanRouting<'_>,
+) -> Result<bool> {
+    if positions.is_empty() {
+        return Ok(false);
+    }
+    let (_, meta) = open(file_io, path, file_size, cache).await?;
+    let Some(roots) = project(meta.schema(), target) else { return Ok(false) };
+    let Some(key_root) = meta.schema().fields().iter().position(|f| field_id(f) == Some(route.key_field_id)) else {
+        return Ok(false);
+    };
+    let sel = select(meta.metadata(), positions);
+    Ok(!sel.row_groups.is_empty() && prefer_scan(meta.metadata(), &roots, key_root, &sel, route))
+}
+
+/// Opens `path` and returns its reader metadata, from `cache` when present.
+async fn open(file_io: &FileIO, path: &str, file_size: u64, cache: Option<&MetadataCache>) -> Result<(ArrowFileReader, ArrowReaderMetadata)> {
+    let input = file_io.new_input(path)?;
+    let mut reader = ArrowFileReader::new(FileMetadata { size: file_size }, input.reader().await?);
+    if let Some(m) = cache.and_then(|c| c.get(path)) {
+        return Ok((reader, m));
+    }
+    let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+    let m = ArrowReaderMetadata::load_async(&mut reader, options)
+        .await
+        .map_err(ext("open parquet data file"))?;
+    if let Some(c) = cache {
+        c.insert(path, m.clone());
+    }
+    Ok((reader, m))
+}
+
+/// Root column indexes of `file_schema` matching the fields of `target` by field id, sorted;
+/// `None` when a field id is missing.
+fn project(file_schema: &ArrowSchemaRef, target: &ArrowSchemaRef) -> Option<Vec<usize>> {
+    let mut roots = Vec::with_capacity(target.fields().len());
+    for tf in target.fields() {
+        let tid = field_id(tf)?;
+        roots.push(file_schema.fields().iter().position(|f| field_id(f) == Some(tid))?);
+    }
+    roots.sort_unstable();
+    Some(roots)
+}
+
+/// Row groups holding `positions`, their row-group-relative positions, and the row
+/// selection over the selected groups.
+struct SelectionPlan {
+    row_groups: Vec<usize>,
+    per_rg: Vec<Vec<i64>>,
+    selectors: Vec<RowSelector>,
+}
+
+fn select(meta: &ParquetMetaData, positions: &BTreeSet<i64>) -> SelectionPlan {
+    let mut plan = SelectionPlan {
+        row_groups: vec![],
+        per_rg: vec![],
+        selectors: vec![],
+    };
+    let mut it = positions.iter().peekable();
+    let mut rg_start = 0i64;
+    for (rg, rg_meta) in meta.row_groups().iter().enumerate() {
+        let rg_end = rg_start + rg_meta.num_rows();
+        let mut cursor = rg_start;
+        let mut rel = Vec::new();
+        while let Some(&&p) = it.peek() {
+            if p >= rg_end {
+                break;
+            }
+            it.next();
+            if p < cursor {
+                continue; // negative / duplicate (defensive)
+            }
+            if p > cursor {
+                plan.selectors.push(RowSelector::skip((p - cursor) as usize));
+            }
+            plan.selectors.push(RowSelector::select(1));
+            cursor = p + 1;
+            rel.push(p - rg_start);
+        }
+        if !rel.is_empty() {
+            if rg_end > cursor {
+                plan.selectors.push(RowSelector::skip((rg_end - cursor) as usize));
+            }
+            plan.row_groups.push(rg);
+            plan.per_rg.push(rel);
+        }
+        rg_start = rg_end;
+    }
+    plan
+}
+
+/// Whether a row group's key-column statistics may contain one of `keys`. `true` when
+/// unknown (no stats, unsupported type), matching what a stats-pruning scan can skip at best.
+fn may_contain(stats: Option<&Statistics>, keys: &[Datum]) -> bool {
+    let Some(stats) = stats else { return true };
+    let hit = |f: &dyn Fn(&PrimitiveLiteral) -> Option<bool>| keys.iter().any(|k| f(k.literal()).unwrap_or(true));
+    match stats {
+        Statistics::ByteArray(s) => {
+            let (Some(lo), Some(hi)) = (s.min_opt(), s.max_opt()) else { return true };
+            hit(&|l| match l {
+                PrimitiveLiteral::String(v) => Some(lo.data() <= v.as_bytes() && v.as_bytes() <= hi.data()),
+                PrimitiveLiteral::Binary(v) => Some(lo.data() <= v.as_slice() && v.as_slice() <= hi.data()),
+                _ => None,
+            })
+        }
+        Statistics::Int64(s) => {
+            let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) else { return true };
+            hit(&|l| match l {
+                PrimitiveLiteral::Long(v) => Some(lo <= *v && *v <= hi),
+                _ => None,
+            })
+        }
+        Statistics::Int32(s) => {
+            let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) else { return true };
+            hit(&|l| match l {
+                PrimitiveLiteral::Int(v) => Some(lo <= *v && *v <= hi),
+                _ => None,
+            })
+        }
+        _ => true,
+    }
+}
+
+/// Estimated bytes of a point read (distinct pages holding the positions, all projected leaf
+/// columns; a whole chunk when there is no offset index) versus the key column of the row
+/// groups a filtered scan cannot prune by min/max (a lower bound of the scan's reads: it
+/// ignores bloom filters and the matching pages of the other columns).
+fn prefer_scan(meta: &ParquetMetaData, roots: &[usize], key_root: usize, sel: &SelectionPlan, route: ScanRouting<'_>) -> bool {
+    let schema = meta.file_metadata().schema_descr();
+    let offsets = meta.offset_index();
+    let leaf_root: Vec<usize> = (0..schema.num_columns()).map(|l| schema.get_column_root_idx(l)).collect();
+    let scan: i64 = meta
+        .row_groups()
+        .iter()
+        .flat_map(|rg| rg.columns().iter().enumerate())
+        .filter(|(leaf, c)| leaf_root[*leaf] == key_root && may_contain(c.statistics(), route.keys))
+        .map(|(_, c)| c.compressed_size())
+        .sum();
+    let mut point: i64 = 0;
+    for (&rg, rel) in sel.row_groups.iter().zip(&sel.per_rg) {
+        let rg_meta = meta.row_group(rg);
+        for (leaf, col) in rg_meta.columns().iter().enumerate() {
+            let root = leaf_root[leaf];
+            if !roots.contains(&root) && root != key_root {
+                continue;
+            }
+            let pages = offsets.and_then(|o| o.get(rg)).and_then(|r| r.get(leaf)).map(|o| o.page_locations());
+            match pages {
+                Some(pages) if !pages.is_empty() => {
+                    let mut seen = BTreeSet::new();
+                    for &p in rel {
+                        let i = pages.partition_point(|l| l.first_row_index <= p).saturating_sub(1);
+                        if seen.insert(i) {
+                            point += pages[i].compressed_page_size as i64;
+                        }
+                    }
+                }
+                _ => point += col.compressed_size(),
+            }
+        }
+    }
+    point > scan + route.margin_bytes
 }

@@ -157,6 +157,48 @@ async fn create_lookup_matches_scan() {
     assert_eq!(r.num_rows(), 5);
 }
 
+/// Point-read vs scan routing never changes results: force every indexed file to the scan,
+/// disable routing, and use the default; all must equal the plain scan. Repeated lookups on
+/// one `IndexedQuery` exercise the footer and index-table caches.
+#[tokio::test]
+async fn scan_routing_matches_scan() {
+    let env = setup().await;
+    append(&env, 0..5000, 1000).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .await
+        .unwrap();
+    let k: Vec<String> = (0..300).map(|i| email(i * 3)).collect();
+    let k: Vec<&str> = k.iter().map(String::as_str).collect();
+    let expected = scan_ids(&env, &k).await;
+    assert_eq!(expected.len(), 1500);
+
+    let always = IndexedQuery::new(env.catalog.clone()).with_scan_routing(Some(i64::MIN / 2));
+    let never = IndexedQuery::new(env.catalog.clone()).with_scan_routing(None);
+    let default = IndexedQuery::new(env.catalog.clone());
+    for _ in 0..2 {
+        let r = always.get_by_keys(&env.ident, "email", &keys(&k), None).await.unwrap();
+        assert_eq!((r.stats.scan_routed_files, r.stats.point_read_files), (5, 0), "{:?}", r.stats);
+        assert_eq!(ids(&r.batches), expected);
+
+        let r = never.get_by_keys(&env.ident, "email", &keys(&k), None).await.unwrap();
+        assert_eq!((r.stats.scan_routed_files, r.stats.point_read_files), (0, 5), "{:?}", r.stats);
+        assert_eq!(ids(&r.batches), expected);
+
+        let r = default.get_by_keys(&env.ident, "email", &keys(&k), None).await.unwrap();
+        assert_eq!(r.stats.scan_routed_files + r.stats.point_read_files, 5, "{:?}", r.stats);
+        assert_eq!(ids(&r.batches), expected);
+    }
+    // a limited lookup never routes
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = IndexManager::new(env.catalog.clone()).list_indexes(&env.ident).await.unwrap().remove(0);
+    let r = always
+        .get_by_keys_on_with_limit(&table, Some(&def), "email", &keys(&k), None, Some(3))
+        .await
+        .unwrap();
+    assert_eq!((r.num_rows(), r.stats.scan_routed_files), (3, 0), "{:?}", r.stats);
+}
+
 #[tokio::test]
 async fn catch_up_then_refresh() {
     let env = setup().await;

@@ -42,3 +42,10 @@ tempfile = "3"
 iceberg-catalog-rest = "0.11.0"
 serde_json = "1"
 async-trait = "0.1"
+# e2e test (tests/e2e_trino.rs): S3 FileIO and Faker data
+iceberg-storage-opendal = { version = "0.11.0", default-features = false, features = ["opendal-s3"] }
+fake = "4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# e2e byte-counting `Storage` wrapper (iceberg's `Storage`/`StorageFactory` are typetag traits)
+typetag = "0.2"
+bytes = "1"

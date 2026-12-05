@@ -123,4 +123,4 @@ See [AGENTS.md](AGENTS.md) for the repository layout, conventions, and the sandb
 
 ## License
 
-Apache-2.0
+MIT license.

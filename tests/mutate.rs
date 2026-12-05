@@ -578,3 +578,158 @@ async fn equality_deletes_on_index_path_v2() {
 async fn equality_deletes_on_index_path_v3() {
     equality_deletes_on_index_path(FormatVersion::V3).await;
 }
+
+/// The per-snapshot plan cache: hits on one snapshot across keys and projections, misses on
+/// a new snapshot (append, delete), and file-bounds pruning only skips files that cannot match.
+async fn plan_cache_matches_scan(version: FormatVersion) {
+    let env = setup(version).await;
+    // ids 0..3000 in files of 1000 rows; emails are user{id % 1000}, so every file spans
+    // user0..user999 and stats cannot prune by email. Prune by id instead (see below).
+    append(&env, 0..3000, 1000).await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    mgr.create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .await
+        .unwrap();
+    let q = IndexedQuery::new(env.catalog.clone());
+    let get = |k: Vec<&'static str>, proj: Option<&'static [&'static str]>| {
+        let q = &q;
+        let env = &env;
+        async move {
+            let d: Vec<Datum> = k.iter().map(|s| Datum::string(*s)).collect();
+            q.get_by_keys(&env.ident, "email", &d, proj).await.unwrap()
+        }
+    };
+
+    let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
+    assert!(!r.stats.plan_cached, "{:?}", r.stats);
+    assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user7@example.com"])).await);
+    let r = get(vec!["user8@example.com", "user9@example.com"], None).await;
+    assert!(r.stats.plan_cached, "same snapshot: {:?}", r.stats);
+    assert_eq!(r.schema.fields().len(), 3);
+    assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user8@example.com", "user9@example.com"])).await);
+
+    // Append (index lags): new snapshot misses, new rows are found by catch-up.
+    append(&env, 3000..4000, 1000).await;
+    let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
+    assert!(!r.stats.plan_cached, "{:?}", r.stats);
+    assert_eq!(r.stats.catchup_files, 1, "{:?}", r.stats);
+    assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user7@example.com"])).await);
+    assert_eq!(rows(&r.batches).len(), 4);
+
+    // Delete through the mutator: new snapshot, deleted rows absent.
+    mgr.refresh_index(&env.ident, "idx_email").await.unwrap();
+    let o = mutator(&env)
+        .delete(&env.ident, by_email(&["user7@example.com"]), Some(id_filter(|id| id == 1007)))
+        .await
+        .unwrap();
+    assert_eq!(o.rows, 1);
+    let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
+    assert!(!r.stats.plan_cached, "{:?}", r.stats);
+    assert_eq!(r.stats.stale_pointers, 0, "{:?}", r.stats);
+    assert_eq!(rows(&r.batches), vec![(7, 70), (2007, 20070), (3007, 30070)]);
+    assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user7@example.com"])).await);
+    let r = get(vec!["user7@example.com"], Some(&["id", "amount"])).await;
+    assert!(r.stats.plan_cached, "{:?}", r.stats);
+    assert_eq!(rows(&r.batches), vec![(7, 70), (2007, 20070), (3007, 30070)]);
+}
+
+#[tokio::test]
+async fn plan_cache_matches_scan_v2() {
+    plan_cache_matches_scan(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn plan_cache_matches_scan_v3() {
+    plan_cache_matches_scan(FormatVersion::V3).await;
+}
+
+/// File-bounds pruning of catch-up files on the cached plan: an index on `id` (whose files
+/// have disjoint id ranges), with uncovered files. Keys outside a file's bounds skip it; keys
+/// exactly on a bound are found.
+async fn plan_cache_bounds_pruning(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..1000, 1000).await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    mgr.create_index(&env.ident, "idx_id", "id", CreateIndexOptions { buckets: 4 }).await.unwrap();
+    // Three uncovered files: ids 1000..1999, 2000..2999, 3000..3999.
+    append(&env, 1000..4000, 1000).await;
+    let q = IndexedQuery::new(env.catalog.clone());
+    let scan = |keys: Vec<i64>| {
+        let env = &env;
+        async move {
+            let table = env.catalog.load_table(&env.ident).await.unwrap();
+            let batches: Vec<RecordBatch> = table
+                .scan()
+                .select(["id", "amount"])
+                .with_filter(Reference::new("id").is_in(keys.into_iter().map(Datum::long)))
+                .build()
+                .unwrap()
+                .to_arrow()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            rows(&batches)
+        }
+    };
+    let cases: [(Vec<i64>, usize); 5] = [
+        (vec![5], 0),              // covered file only
+        (vec![1000], 1),           // lower bound of file 2
+        (vec![2999, 3000], 2),     // upper bound of file 3, lower bound of file 4
+        (vec![3999, 5000, -1], 1), // upper bound of file 4, keys outside every file
+        (vec![999_999], 0),        // beyond every file
+    ];
+    for (keys, catchup) in cases {
+        let d: Vec<Datum> = keys.iter().map(|k| Datum::long(*k)).collect();
+        let r = q.get_by_keys(&env.ident, "id", &d, Some(&["id", "amount"])).await.unwrap();
+        assert!(r.stats.used_index, "{:?}", r.stats);
+        assert_eq!(r.stats.catchup_files, catchup, "{keys:?}: {:?}", r.stats);
+        assert_eq!(rows(&r.batches), scan(keys.clone()).await, "{keys:?}");
+    }
+}
+
+#[tokio::test]
+async fn plan_cache_bounds_pruning_v2() {
+    plan_cache_bounds_pruning(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn plan_cache_bounds_pruning_v3() {
+    plan_cache_bounds_pruning(FormatVersion::V3).await;
+}
+
+/// `_file`/`_pos` from the cached plan: several mutations through one `RowMutator` (which
+/// keeps its plan cache) delete exactly the targeted rows, including after a catch-up read.
+async fn plan_cache_positions_for_dml(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..2000, 500).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .await
+        .unwrap();
+    append(&env, 2000..3000, 500).await; // uncovered: `_pos` comes from the scan reader
+    let m = mutator(&env);
+    let k = ["user5@example.com", "user6@example.com"];
+    let o = m.delete(&env.ident, by_email(&k), Some(id_filter(|id| id == 5 || id == 2006))).await.unwrap();
+    assert_eq!(o.rows, 2);
+    let o = m
+        .update(&env.ident, by_email(&k), Some(id_filter(|id| id == 1005 || id == 2005)), add_amount(1))
+        .await
+        .unwrap();
+    assert_eq!(o.rows, 2);
+    let expected = vec![(6, 60), (1005, 10051), (1006, 10060), (2005, 20051)];
+    assert_eq!(scan_rows(&env, Some(&k)).await, expected);
+    assert_eq!(lookup_rows(&env, &k).await.0, expected);
+    assert_eq!(scan_rows(&env, None).await.len(), 3000 - 2);
+}
+
+#[tokio::test]
+async fn plan_cache_positions_for_dml_v2() {
+    plan_cache_positions_for_dml(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn plan_cache_positions_for_dml_v3() {
+    plan_cache_positions_for_dml(FormatVersion::V3).await;
+}

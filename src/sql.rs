@@ -683,6 +683,7 @@ struct LookupCounters {
     point_read_files: Count,
     fallback_files: Count,
     catchup_files: Count,
+    scan_routed_files: Count,
 }
 
 impl LookupCounters {
@@ -695,6 +696,7 @@ impl LookupCounters {
             point_read_files: c("point_read_files"),
             fallback_files: c("fallback_files"),
             catchup_files: c("catchup_files"),
+            scan_routed_files: c("scan_routed_files"),
         }
     }
 
@@ -705,6 +707,7 @@ impl LookupCounters {
         self.point_read_files.add(s.point_read_files);
         self.fallback_files.add(s.fallback_files);
         self.catchup_files.add(s.catchup_files);
+        self.scan_routed_files.add(s.scan_routed_files);
     }
 }
 

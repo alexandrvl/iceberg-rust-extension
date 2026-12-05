@@ -238,7 +238,37 @@ The tests cover:
 - end-to-end on `apache/iceberg-rest-fixture` (atomic REST multi-table commits, server-side
   conflict, maintenance) on v2 and v3
 
+- lookup I/O: Parquet footer/page-index cache per file path, index-table handle cached per
+  synced snapshot (retried on a fresh load if a compacted index file is gone), and per-file
+  routing of indexed files to the filtered scan when page-level point reads are estimated to
+  read more bytes than the key column (`IndexedQuery::with_scan_routing`, `scan_routed_files`)
+- base-table plan cache: the unfiltered plan of the latest snapshot is cached per table uuid
+  (single-flight on concurrent misses, one table evicted at a time). The key column's manifest
+  bounds are loaded lazily, only when a lookup has catch-up candidates. Tasks are rebuilt per lookup with that
+  lookup's projection and bound key predicate (the `FileScanTask` builder is public; its fields
+  are not), and catch-up files are pruned locally from the key column's bounds. Pointer liveness
+  is checked against the unpruned plan, so `stale_pointers` counts only files that left the
+  snapshot (`LookupStats::plan_cached`; `tests/mutate.rs` `plan_cache_*`)
+- e2e (`tests/e2e_trino.rs`, SeaweedFS + Polaris + Trino 484) on v2 and v3: Trino INSERT/DELETE/
+  UPDATE row counts, Trino UPDATE of non-key and key columns against a lagging index, `$files`
+  delete-file checks (v3: Puffin DVs, at most one per data file; v2: Parquet position deletes;
+  deleted rows add up), `optimize` (all pointers stale until refresh) and `expire_snapshots`
+  while the index lags, a cold S3 byte-count assertion (`E2E_MIN_BYTE_RATIO`, default 5;
+  measured 85.2 MB scan vs 9.7 MB indexed at 2M rows / 40 files) in place of the wall-clock one,
+  and cleanup that also runs on failure. The REST create request has no
+  format-version field, so the test passes the `format-version` table property (without it,
+  Polaris creates v2 tables)
+
 ### Still open
+- A plan-cache miss (the first lookup after any commit) plans the whole snapshot without a
+  filter; building a child plan incrementally from the parent's cached plan is not done.
+- Lookup cost on files that other engines wrote. After Trino `optimize` (Trino's Parquet layout
+  has large pages and no small-page offset index), the point read is routed to the scan. A cold
+  1-key lookup then reads more bytes than the plain filtered scan (60.5 MB vs 54.7 MB), and the
+  printed e2e timings show indexed lookups slower than the scan, even on our own layout (about
+  0.5–0.9x on a warm SeaweedFS). The e2e asserts bytes only on the layout the test itself writes.
+  About 9.7 MB of fixed cold cost (manifests, index table, footer and page index) also limits
+  the byte ratio.
 - The REST test runs only when `ICEBERG_REST_URI` is set; it is not wired into CI and has not been
   run against Lakekeeper (only `apache/iceberg-rest-fixture`).
 - Cross-checking our DVs with Spark and iceberg-java readers.

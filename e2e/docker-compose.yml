@@ -1,0 +1,99 @@
+# End-to-end stack for tests/e2e_trino.rs: SeaweedFS (S3) + Apache Polaris (Iceberg REST) + Trino.
+# Adapted from https://github.com/alexandrvl/pg_lake-demo/blob/main/local-docker/docker-compose.yml
+# (no Postgres/Keycloak: Polaris uses in-memory persistence, auth is Polaris' internal OAuth2).
+#
+#   docker compose -f e2e/docker-compose.yml up -d --wait
+#   E2E_POLARIS_URI=http://localhost:18181/api/catalog E2E_TRINO_URI=http://localhost:18080 \
+#     cargo test --release --all-features --test e2e_trino -- --nocapture --test-threads=1
+#   docker compose -f e2e/docker-compose.yml down -v
+#
+# Host ports are offset (18xxx) to avoid clashing with other local stacks.
+name: iceberg-index-e2e
+
+services:
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    command: ["mini", "-dir=/data"]
+    ports:
+      - "127.0.0.1:${E2E_S3_PORT:-18333}:8333"
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-admin}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-secret}
+      S3_BUCKET: ${S3_BUCKET:-warehouse}
+    volumes:
+      - seaweedfs-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8333/healthz"]
+      interval: 3s
+      timeout: 2s
+      start_period: 10s
+      retries: 20
+
+  polaris:
+    image: ${POLARIS_IMAGE:-apache/polaris:1.6.0}
+    ports:
+      - "127.0.0.1:${E2E_POLARIS_PORT:-18181}:8181"
+      - "127.0.0.1:${E2E_POLARIS_MGMT_PORT:-18182}:8182"
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    environment:
+      AWS_REGION: ${S3_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-admin}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-secret}
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,${ROOT_CLIENT_ID:-root},${ROOT_CLIENT_SECRET:-s3cr3t}
+      polaris.realm-context.realms: POLARIS
+      quarkus.otel.sdk.disabled: "true"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8182/q/health"]
+      interval: 2s
+      timeout: 10s
+      retries: 30
+      start_period: 10s
+
+  polaris-setup:
+    image: alpine/curl:8.21.0
+    depends_on:
+      polaris:
+        condition: service_healthy
+    environment:
+      CLIENT_ID: ${ROOT_CLIENT_ID:-root}
+      CLIENT_SECRET: ${ROOT_CLIENT_SECRET:-s3cr3t}
+      CATALOG_NAME: ${CATALOG_NAME:-e2e}
+      S3_BUCKET: ${S3_BUCKET:-warehouse}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_PUBLIC_ENDPOINT: http://localhost:${E2E_S3_PORT:-18333}
+    volumes:
+      - ./scripts/polaris-setup.sh:/polaris-setup.sh:ro
+    entrypoint: ["/bin/sh", "/polaris-setup.sh"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/polaris-setup-done"]
+      interval: 1s
+      timeout: 5s
+      retries: 120
+
+  trino:
+    image: ${TRINO_IMAGE:-trinodb/trino:484}
+    ports:
+      - "127.0.0.1:${E2E_TRINO_PORT:-18080}:8080"
+    depends_on:
+      polaris-setup:
+        condition: service_healthy
+    environment:
+      CATALOG_NAME: ${CATALOG_NAME:-e2e}
+      ROOT_CLIENT_ID: ${ROOT_CLIENT_ID:-root}
+      ROOT_CLIENT_SECRET: ${ROOT_CLIENT_SECRET:-s3cr3t}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-admin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-secret}
+      S3_REGION: ${S3_REGION:-us-east-1}
+    volumes:
+      - ./trino/catalog/iceberg.properties:/etc/trino/catalog/iceberg.properties:ro
+    healthcheck:
+      test: ["CMD", "trino", "--execute", "SELECT 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 40
+      start_period: 15s
+
+volumes:
+  seaweedfs-data:
