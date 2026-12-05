@@ -9,6 +9,7 @@ use crate::mutate::RowMutator;
 use crate::query::IndexedQuery;
 
 use super::config::ServerConfig;
+use super::group::AppendGroups;
 
 /// Catalog, committer, and the allowlist for one process.
 pub struct AppState {
@@ -17,6 +18,7 @@ pub struct AppState {
     pub query: IndexedQuery,
     pub mutator: RowMutator,
     pub config: ServerConfig,
+    pub(crate) groups: AppendGroups,
 }
 
 impl AppState {
@@ -24,11 +26,13 @@ impl AppState {
     pub fn new(catalog: Arc<dyn Catalog>, committer: Arc<dyn TableCommitter>, config: ServerConfig) -> Self {
         let query = IndexedQuery::new(catalog.clone());
         let mutator = RowMutator::new(catalog.clone(), committer.clone());
+        let groups = AppendGroups::new(config.server.group_commit_linger_ms, config.server.group_commit_max_batch_rows);
         Self {
             catalog,
             committer,
             query,
             mutator,
+            groups,
             config,
         }
     }

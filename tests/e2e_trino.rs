@@ -620,9 +620,17 @@ async fn end_to_end(version: FormatVersion) {
     // 3. Index on email; indexed lookup == plain scan == Trino == oracle.
     let mgr = IndexManager::new(env.catalog.clone());
     let start = Instant::now();
-    mgr.create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 16 })
-        .await
-        .unwrap();
+    mgr.create_index(
+        &env.ident,
+        "idx_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 16,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     println!("index built in {:?}", start.elapsed());
     let q = IndexedQuery::new(env.catalog.clone());
     let probe = sample_keys(&mut rng, &oracle, 50);

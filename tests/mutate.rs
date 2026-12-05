@@ -178,7 +178,15 @@ async fn delete_via_index_and_merge(version: FormatVersion, fmt: DataFileFormat)
     let env = setup(version).await;
     append(&env, 0..3000, 1000).await;
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let m = mutator(&env);
@@ -225,7 +233,15 @@ async fn update_maintains_index(version: FormatVersion) {
     let env = setup(version).await;
     append(&env, 0..2000, 500).await;
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let m = mutator(&env);
@@ -268,9 +284,17 @@ async fn predicate_delete_without_index_and_lagging_index() {
     let env = setup(FormatVersion::V3).await;
     append(&env, 0..1000, 250).await;
     let mgr = IndexManager::new(env.catalog.clone());
-    mgr.create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 2 })
-        .await
-        .unwrap();
+    mgr.create_index(
+        &env.ident,
+        "idx_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     // Unindexed append → index lags; mutation must not advance it.
     append(&env, 1000..1200, 200).await;
     let m = mutator(&env);
@@ -355,6 +379,49 @@ async fn conflict_is_retried() {
     assert_eq!(e.kind(), ErrorKind::CatalogCommitConflicts);
 }
 
+/// A concurrent rewrite of the same data files is not disjoint, so the delete is re-planned.
+/// The deleted key stays gone. A rebase of the first delete onto the removed files would leave it.
+#[tokio::test]
+async fn overlapping_conflict_is_replanned() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..20, 20).await;
+    let racing = Rewriting {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        raced: false.into(),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let o = m.delete(&env.ident, Selection::All, Some(id_filter(|id| id == 1))).await.unwrap();
+    assert_eq!(o.attempts, 2);
+    assert_eq!(o.rows, 1);
+    assert!(scan_rows(&env, Some(&["user1@example.com"])).await.is_empty());
+    assert_eq!(scan_rows(&env, None).await.len(), 19);
+}
+
+/// Rewrites every current data file before the caller's commit, so the caller's files are gone.
+#[derive(Debug)]
+struct Rewriting {
+    inner: CatalogSwapCommitter,
+    raced: std::sync::atomic::AtomicBool,
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+}
+
+#[async_trait::async_trait]
+impl TableCommitter for Rewriting {
+    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+        if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let inner = RowMutator::new(self.catalog.clone(), Arc::new(CatalogSwapCommitter::new(self.catalog.clone())));
+            inner.update(&self.ident, Selection::All, None, add_amount(0)).await?;
+        }
+        self.inner.commit(changes).await
+    }
+    fn atomic_multi_table(&self) -> bool {
+        false
+    }
+}
+
 #[tokio::test]
 async fn stale_pointers_after_rewrite_are_dropped() {
     // Simulate compaction: rewrite all rows into new files and delete the old ones with a
@@ -362,7 +429,15 @@ async fn stale_pointers_after_rewrite_are_dropped() {
     let env = setup(FormatVersion::V3).await;
     append(&env, 0..500, 250).await;
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 2 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 2,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let m = mutator(&env);
@@ -540,7 +615,15 @@ async fn equality_deletes_on_index_path(version: FormatVersion) {
     let env = setup(version).await;
     append(&env, 0..3000, 1000).await;
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let k = ["user7@example.com", "user8@example.com", "user9@example.com"];
@@ -587,9 +670,17 @@ async fn plan_cache_matches_scan(version: FormatVersion) {
     // user0..user999 and stats cannot prune by email. Prune by id instead (see below).
     append(&env, 0..3000, 1000).await;
     let mgr = IndexManager::new(env.catalog.clone());
-    mgr.create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
-        .await
-        .unwrap();
+    mgr.create_index(
+        &env.ident,
+        "idx_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let q = IndexedQuery::new(env.catalog.clone());
     let get = |k: Vec<&'static str>, proj: Option<&'static [&'static str]>| {
         let q = &q;
@@ -684,7 +775,17 @@ async fn plan_cache_bounds_pruning(version: FormatVersion) {
     let env = setup(version).await;
     append(&env, 0..1000, 1000).await;
     let mgr = IndexManager::new(env.catalog.clone());
-    mgr.create_index(&env.ident, "idx_id", "id", CreateIndexOptions { buckets: 4 }).await.unwrap();
+    mgr.create_index(
+        &env.ident,
+        "idx_id",
+        "id",
+        CreateIndexOptions {
+            buckets: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     // Three uncovered files: ids 1000..1999, 2000..2999, 3000..3999.
     append(&env, 1000..4000, 1000).await;
     let q = IndexedQuery::new(env.catalog.clone());
@@ -739,7 +840,15 @@ async fn plan_cache_positions_for_dml(version: FormatVersion) {
     let env = setup(version).await;
     append(&env, 0..2000, 500).await;
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     append(&env, 2000..3000, 500).await; // uncovered: `_pos` comes from the scan reader
@@ -775,7 +884,15 @@ async fn plan_cache_delete_and_replace(version: FormatVersion) {
     let env = setup(version).await;
     append(&env, 0..2000, 1000).await;
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let q = IndexedQuery::new(env.catalog.clone());
@@ -821,7 +938,15 @@ async fn plan_cache_schema_append(version: FormatVersion) {
     let env = setup(version).await;
     append(&env, 0..1000, 1000).await;
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let q = IndexedQuery::new(env.catalog.clone());
@@ -915,7 +1040,15 @@ async fn id_batch(env: &Env, rows_in: &[(i64, &str, i64)]) -> RecordBatch {
 
 async fn index_id(env: &Env) {
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_id", "id", CreateIndexOptions { buckets: 4 })
+        .create_index(
+            &env.ident,
+            "idx_id",
+            "id",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 }

@@ -307,3 +307,53 @@ async fn limit_is_pushed_into_indexed_scan() {
     let q = "SELECT id FROM ice.ns.orders WHERE id = 7 OR email = 'user8@example.com'";
     assert_eq!(ids(&collect(&s, q).await), vec![7, 8, 1008, 2008]);
 }
+
+#[tokio::test]
+async fn multi_partition_scan_matches_one_partition_then_limits() {
+    use datafusion::prelude::SessionConfig;
+
+    let env = setup().await;
+    append(&env, 0..3000, 500).await;
+    let one = IndexedSession::new(
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1)),
+        "ice",
+        env.catalog.clone(),
+    )
+    .await
+    .unwrap();
+    let many = IndexedSession::new(
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4)),
+        "ice",
+        env.catalog.clone(),
+    )
+    .await
+    .unwrap();
+    collect(&one, "CREATE INDEX idx_email ON ns.orders (email) WITH (buckets = 4)").await;
+    let q = "SELECT id FROM ice.ns.orders WHERE email IN ('user7@example.com', 'user8@example.com') ORDER BY id";
+    let plan = explain(&many, q).await;
+    assert!(plan.contains("partitions="), "{plan}");
+    assert_eq!(ids(&collect(&one, q).await), ids(&collect(&many, q).await));
+
+    let limited = "SELECT id FROM ice.ns.orders WHERE email IN ('user7@example.com', 'user8@example.com') LIMIT 2";
+    let plan = explain(&many, limited).await;
+    assert!(plan.contains("limit=2") && plan.contains("partitions="), "{plan}");
+    let all = ids(&collect(&many, q).await);
+    let got = ids(&collect(&many, limited).await);
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(|i| all.contains(i)), "{got:?} {all:?}");
+}
+
+#[tokio::test]
+async fn create_index_include_projects_from_the_index() {
+    let env = setup().await;
+    append(&env, 0..100, 100).await;
+    let s = session(&env).await;
+    let err = s.sql("CREATE UNIQUE INDEX idx_email ON ns.orders (email)").await.unwrap_err();
+    assert!(err.to_string().contains("UNIQUE"), "{err}");
+    collect(&s, "CREATE INDEX idx_email ON ns.orders (email) INCLUDE (amount) WITH (buckets = 4)").await;
+    let got = ids(&collect(&s, "SELECT id FROM ice.ns.orders WHERE email = 'user7@example.com'").await);
+    assert_eq!(got, vec![7]);
+    let b = collect(&s, "SELECT amount FROM ice.ns.orders WHERE email = 'user7@example.com'").await;
+    let amount = b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+    assert_eq!(amount, 70);
+}

@@ -7,8 +7,9 @@
 //! v2 positional delete files are usually partition-scoped and shared by many data files,
 //! so one read collects the positions of *all* data files that have index hits.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch};
 use futures::TryStreamExt;
@@ -95,22 +96,141 @@ type PosDeleteMap = HashMap<String, BTreeSet<i64>>;
 /// Once-cell per delete file: concurrent lookups of the same file wait for the first read.
 type PosDeleteSlot = Arc<Mutex<Option<Arc<PosDeleteMap>>>>;
 
+/// Cache key of one deletion-vector blob. Puffin files are immutable, and one file holds
+/// many blobs, so the key is the path plus the blob's offset and length.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DvKey {
+    pub path: String,
+    pub offset: i64,
+    pub len: i64,
+}
+
+/// Bounded cache of decoded deletion vectors. Oldest entries are evicted first, the same
+/// policy as [`crate::point_reader::MetadataCache`]. A budget of 0 disables the cache.
+pub struct DvCache {
+    inner: StdMutex<DvInner>,
+    max_bytes: usize,
+    hits: AtomicU64,
+    loads: AtomicU64,
+}
+
+#[derive(Default)]
+struct DvInner {
+    map: HashMap<DvKey, (Arc<RoaringTreemap>, usize)>,
+    order: VecDeque<DvKey>,
+    bytes: usize,
+}
+
+impl Default for DvCache {
+    fn default() -> Self {
+        Self::with_budget(Self::DEFAULT_BYTES)
+    }
+}
+
+impl DvCache {
+    /// Same 64 MiB style cap as [`crate::point_reader::MetadataCache::DEFAULT_BYTES`].
+    pub const DEFAULT_BYTES: usize = 64 << 20;
+
+    pub fn with_budget(max_bytes: usize) -> Self {
+        Self {
+            inner: StdMutex::new(DvInner::default()),
+            max_bytes,
+            hits: AtomicU64::new(0),
+            loads: AtomicU64::new(0),
+        }
+    }
+
+    /// Blobs returned from the cache.
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Blobs decoded from storage.
+    pub fn loads(&self) -> u64 {
+        self.loads.load(Ordering::Relaxed)
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Cached bytes, counted with [`RoaringTreemap::serialized_size`].
+    pub fn bytes(&self) -> usize {
+        self.inner.lock().unwrap().bytes
+    }
+
+    fn lookup(&self, key: &DvKey) -> Option<Arc<RoaringTreemap>> {
+        let found = self.inner.lock().unwrap().map.get(key).map(|(b, _)| Arc::clone(b));
+        if found.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    fn store(&self, key: DvKey, bitmap: Arc<RoaringTreemap>) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let size = bitmap.serialized_size().max(1);
+        if size > self.max_bytes {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if g.map.contains_key(&key) {
+            return;
+        }
+        while g.bytes + size > self.max_bytes {
+            let Some(old) = g.order.pop_front() else { break };
+            if let Some((_, s)) = g.map.remove(&old) {
+                g.bytes = g.bytes.saturating_sub(s);
+            }
+        }
+        g.bytes += size;
+        g.order.push_back(key.clone());
+        g.map.insert(key, (bitmap, size));
+    }
+
+    /// Return the cached bitmap or decode it with `loader`. Callers that need to modify the
+    /// bitmap clone it first; the cached `Arc` is never made unique and mutated.
+    pub async fn get_or_load<F, Fut>(&self, key: DvKey, loader: F) -> Result<Arc<RoaringTreemap>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<RoaringTreemap>>,
+    {
+        if self.max_bytes > 0
+            && let Some(hit) = self.lookup(&key)
+        {
+            return Ok(hit);
+        }
+        self.loads.fetch_add(1, Ordering::Relaxed);
+        let bitmap = Arc::new(loader().await?);
+        self.store(key, Arc::clone(&bitmap));
+        Ok(bitmap)
+    }
+}
+
 /// Per-lookup delete resolution with each delete file read at most once.
 pub struct DeleteResolver {
     file_io: FileIO,
     /// Data files with index hits; positional delete files are decoded only for these.
     wanted: Arc<BTreeSet<String>>,
-    pos_deletes: Mutex<HashMap<String, PosDeleteSlot>>,
-    eq_deletes: Mutex<HashMap<String, EqDeleteSlot>>,
+    pos_deletes: futures::lock::Mutex<HashMap<String, PosDeleteSlot>>,
+    eq_deletes: futures::lock::Mutex<HashMap<String, EqDeleteSlot>>,
+    dv_cache: Arc<DvCache>,
 }
 
 impl DeleteResolver {
-    pub fn new(file_io: FileIO, wanted: BTreeSet<String>) -> Self {
+    pub fn new(file_io: FileIO, wanted: BTreeSet<String>, dv_cache: Arc<DvCache>) -> Self {
         Self {
             file_io,
             wanted: Arc::new(wanted),
-            pos_deletes: Mutex::new(HashMap::new()),
-            eq_deletes: Mutex::new(HashMap::new()),
+            pos_deletes: futures::lock::Mutex::new(HashMap::new()),
+            eq_deletes: futures::lock::Mutex::new(HashMap::new()),
+            dv_cache,
         }
     }
 
@@ -124,8 +244,8 @@ impl DeleteResolver {
         for d in task.deletes() {
             match (d.file_type, d.file_format) {
                 (DataContentType::PositionDeletes, DataFileFormat::Puffin) => {
-                    // A DV belongs to exactly one data file: no sharing, no cache needed.
-                    let dv = read_deletion_vector(&self.file_io, d).await?;
+                    // One DV maps to one data file. The cache is across lookups, not across files.
+                    let dv = read_deletion_vector_cached(&self.file_io, d, &self.dv_cache).await?;
                     deleted.extend(candidates.iter().filter(|p| **p >= 0 && dv.contains(**p as u64)));
                 }
                 (DataContentType::PositionDeletes, DataFileFormat::Parquet) => {
@@ -156,7 +276,7 @@ impl DeleteResolver {
         for d in task.deletes() {
             match (d.file_type, d.file_format) {
                 (DataContentType::PositionDeletes, DataFileFormat::Puffin) => {
-                    out |= read_deletion_vector(&self.file_io, d).await?;
+                    out |= read_deletion_vector_cached(&self.file_io, d, &self.dv_cache).await?.as_ref();
                 }
                 (DataContentType::PositionDeletes, DataFileFormat::Parquet) => {
                     if d.referenced_data_file.as_deref().is_some_and(|r| r != data_file) {
@@ -212,6 +332,20 @@ impl DeleteResolver {
         *guard = Some(v.clone());
         Ok(v)
     }
+}
+
+pub(crate) async fn read_deletion_vector_cached(file_io: &FileIO, d: &FileScanTaskDeleteFile, cache: &DvCache) -> Result<Arc<RoaringTreemap>> {
+    let (Some(off), Some(len)) = (d.content_offset, d.content_size_in_bytes) else {
+        return Err(invalid(format!("deletion vector {} lacks content offset/size", d.file_path)));
+    };
+    let key = DvKey {
+        path: d.file_path.clone(),
+        offset: off,
+        len,
+    };
+    let file_io = file_io.clone();
+    let delete = d.clone();
+    cache.get_or_load(key, || read_deletion_vector(&file_io, &delete)).await
 }
 
 pub(crate) async fn read_deletion_vector(file_io: &FileIO, d: &FileScanTaskDeleteFile) -> Result<RoaringTreemap> {
@@ -402,6 +536,99 @@ mod tests {
         let mut bad = blob.clone();
         *bad.last_mut().unwrap() ^= 1;
         assert!(decode_deletion_vector(&bad).is_err());
+    }
+
+    #[test]
+    fn dv_cache_is_bounded_and_skips_a_second_decode() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut bitmap = RoaringTreemap::new();
+            bitmap.insert(1);
+            bitmap.insert(2);
+            let cache = DvCache::with_budget(DvCache::DEFAULT_BYTES);
+            let key = DvKey {
+                path: "puffin".into(),
+                offset: 4,
+                len: 20,
+            };
+            let loads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let load = |loads: std::sync::Arc<std::sync::atomic::AtomicU64>, bitmap: RoaringTreemap| {
+                let loads = std::sync::Arc::clone(&loads);
+                let bitmap = bitmap.clone();
+                move || {
+                    let loads = std::sync::Arc::clone(&loads);
+                    let bitmap = bitmap.clone();
+                    async move {
+                        loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Ok(bitmap)
+                    }
+                }
+            };
+            let first = cache.get_or_load(key.clone(), load(loads.clone(), bitmap.clone())).await.unwrap();
+            let second = cache.get_or_load(key, load(loads.clone(), bitmap.clone())).await.unwrap();
+            assert_eq!(first.as_ref(), &bitmap);
+            assert!(Arc::ptr_eq(&first, &second));
+            assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(cache.loads(), 1);
+            assert_eq!(cache.hits(), 1);
+
+            let tiny = DvCache::with_budget(0);
+            let _ = tiny
+                .get_or_load(
+                    DvKey {
+                        path: "a".into(),
+                        offset: 0,
+                        len: 12,
+                    },
+                    load(loads.clone(), bitmap.clone()),
+                )
+                .await
+                .unwrap();
+            let _ = tiny
+                .get_or_load(
+                    DvKey {
+                        path: "a".into(),
+                        offset: 0,
+                        len: 12,
+                    },
+                    load(loads, bitmap),
+                )
+                .await
+                .unwrap();
+            assert_eq!(tiny.loads(), 2);
+            assert!(tiny.is_empty());
+
+            let one = {
+                let mut b = RoaringTreemap::new();
+                b.insert(9);
+                b
+            };
+            let mut other = RoaringTreemap::new();
+            other.insert(8);
+            other.insert(9);
+            let a_size = one.serialized_size().max(1);
+            let b_size = other.serialized_size().max(1);
+            let budget = a_size + b_size - 1;
+            let bounded = DvCache::with_budget(budget);
+            bounded.store(
+                DvKey {
+                    path: "a".into(),
+                    offset: 0,
+                    len: 12,
+                },
+                Arc::new(one.clone()),
+            );
+            bounded.store(
+                DvKey {
+                    path: "b".into(),
+                    offset: 0,
+                    len: 12,
+                },
+                Arc::new(other),
+            );
+            assert_eq!(bounded.len(), 1, "budget evicts the older blob");
+            assert!(bounded.bytes() <= budget);
+        });
     }
 
     #[test]

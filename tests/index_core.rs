@@ -136,7 +136,15 @@ async fn create_lookup_matches_scan() {
     append(&env, 0..5000, 1000).await;
     let mgr = IndexManager::new(env.catalog.clone());
     let def = mgr
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 8 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 8,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert!(def.synced_snapshot_id.is_some());
@@ -168,7 +176,15 @@ async fn scan_routing_matches_scan() {
     let env = setup().await;
     append(&env, 0..5000, 1000).await;
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let k: Vec<String> = (0..300).map(|i| email(i * 3)).collect();
@@ -216,7 +232,15 @@ async fn routing_without_offset_index_keeps_point_read() {
         .build();
     append_with(&env, 0..20_000, 5000, props).await;
     IndexManager::new(env.catalog.clone())
-        .create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let k = [email(7)];
@@ -234,9 +258,17 @@ async fn catch_up_then_refresh() {
     let env = setup().await;
     append(&env, 0..2000, 500).await;
     let mgr = IndexManager::new(env.catalog.clone());
-    mgr.create_index(&env.ident, "idx_email", "email", CreateIndexOptions { buckets: 4 })
-        .await
-        .unwrap();
+    mgr.create_index(
+        &env.ident,
+        "idx_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     // writer that does not maintain the index (e.g. another engine)
     append(&env, 2000..3000, 500).await;
 

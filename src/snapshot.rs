@@ -10,9 +10,11 @@
 //! requirements, so any concurrent commit to `main` makes it fail with a conflict.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use iceberg::spec::{
-    DataContentType, DataFile, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter,
+    DataContentType, DataFile, FormatVersion, MAIN_BRANCH, Manifest, ManifestContentType, ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter,
     ManifestWriterBuilder, Operation, Snapshot, SnapshotReference, SnapshotRetention, SnapshotSummaryCollector, Summary,
 };
 use iceberg::table::Table;
@@ -21,6 +23,11 @@ use uuid::Uuid;
 
 use crate::commit::TableChange;
 use crate::error::{feature, invalid};
+
+/// Bin-pack only when the manifest list is longer than this.
+pub const MANIFEST_BINPACK_MIN_MANIFESTS: usize = 30;
+/// Merge only manifests with fewer entries than this, and only in groups of two or more.
+pub const MANIFEST_BINPACK_MAX_ENTRIES: u32 = 1_000;
 
 /// Builder of one snapshot on the `main` branch of a table.
 pub struct SnapshotBuilder<'a> {
@@ -34,6 +41,8 @@ pub struct SnapshotBuilder<'a> {
     extra_updates: Vec<TableUpdate>,
     summary_props: HashMap<String, String>,
     manifest_counter: usize,
+    binpack: bool,
+    read_counter: Option<Arc<AtomicU64>>,
 }
 
 impl<'a> SnapshotBuilder<'a> {
@@ -49,7 +58,22 @@ impl<'a> SnapshotBuilder<'a> {
             extra_updates: vec![],
             summary_props: HashMap::new(),
             manifest_counter: 0,
+            binpack: false,
+            read_counter: None,
         }
+    }
+
+    /// Merge small manifests that share content type and partition spec. Off by default:
+    /// one append under the threshold does not rewrite existing manifests.
+    pub fn with_manifest_binpack(&mut self, enabled: bool) -> &mut Self {
+        self.binpack = enabled;
+        self
+    }
+
+    /// Count every manifest body this builder reads. Tests use it to prove a rewrite is one pass.
+    pub fn with_manifest_read_counter(&mut self, counter: Arc<AtomicU64>) -> &mut Self {
+        self.read_counter = Some(counter);
+        self
     }
 
     /// Id the snapshot will get (known up-front so that index definitions committed in the
@@ -98,6 +122,22 @@ impl<'a> SnapshotBuilder<'a> {
         self
     }
 
+    pub(crate) fn added_data(&self) -> &[(DataFile, i32)] {
+        &self.added_data
+    }
+
+    pub(crate) fn added_deletes(&self) -> &[(DataFile, i32)] {
+        &self.added_deletes
+    }
+
+    pub(crate) fn removed_deletes(&self) -> &HashSet<DeleteFileKey> {
+        &self.removed_deletes
+    }
+
+    pub(crate) fn removed_data(&self) -> &HashSet<String> {
+        &self.removed_data
+    }
+
     pub fn set_summary_property(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
         self.summary_props.insert(key.into(), value.into());
         self
@@ -141,26 +181,32 @@ impl<'a> SnapshotBuilder<'a> {
         let mut collector = SnapshotSummaryCollector::default();
         let mut manifests: Vec<ManifestFile> = Vec::new();
 
-        // Carry over / rewrite existing manifests.
+        // Carry over / rewrite existing manifests. A manifest that might contain a removed
+        // file is read once; that same body is the one rewritten.
         let mut removed_found: Vec<(DataFile, i32)> = Vec::new();
         if let Some(parent) = &parent {
             let list = self.table.manifest_list_reader(parent).load().await?;
             for mf in list.entries() {
-                let rewrite = match mf.content {
-                    ManifestContentType::Deletes if !self.removed_deletes.is_empty() => {
-                        let m = self.table.manifest_reader().read(mf).await?;
-                        m.entries()
-                            .iter()
-                            .any(|e| e.is_alive() && self.removed_deletes.contains(&key_of(e.data_file())))
-                    }
-                    ManifestContentType::Data if !self.removed_data.is_empty() => {
-                        let m = self.table.manifest_reader().read(mf).await?;
-                        m.entries().iter().any(|e| e.is_alive() && self.removed_data.contains(e.file_path()))
-                    }
-                    _ => false,
+                let maybe = match mf.content {
+                    ManifestContentType::Deletes => !self.removed_deletes.is_empty(),
+                    ManifestContentType::Data => !self.removed_data.is_empty(),
                 };
-                if rewrite {
-                    manifests.push(self.rewrite_manifest(mf, &mut removed_found).await?);
+                if !maybe {
+                    manifests.push(mf.clone());
+                    continue;
+                }
+                let body = self.read_manifest(mf).await?;
+                let hit = body.entries().iter().any(|e| {
+                    if !e.is_alive() {
+                        return false;
+                    }
+                    match mf.content {
+                        ManifestContentType::Deletes => self.removed_deletes.contains(&key_of(e.data_file())),
+                        ManifestContentType::Data => self.removed_data.contains(e.file_path()),
+                    }
+                });
+                if hit {
+                    manifests.push(self.rewrite_manifest(mf, body, &mut removed_found).await?);
                 } else {
                     manifests.push(mf.clone());
                 }
@@ -203,6 +249,9 @@ impl<'a> SnapshotBuilder<'a> {
             new_manifests.push(w.write_manifest_file().await?);
         }
         new_manifests.extend(manifests);
+        if self.binpack && new_manifests.len() > MANIFEST_BINPACK_MIN_MANIFESTS {
+            new_manifests = self.binpack_manifests(new_manifests).await?;
+        }
 
         // Manifest list.
         let list_path = format!("{}/snap-{}-0-{}.avro", meta.metadata_location()?, self.snapshot_id, self.commit_uuid);
@@ -259,10 +308,75 @@ impl<'a> SnapshotBuilder<'a> {
         })
     }
 
+    async fn read_manifest(&self, mf: &ManifestFile) -> Result<Manifest> {
+        if let Some(counter) = &self.read_counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        self.table.manifest_reader().read(mf).await
+    }
+
+    /// Entry count from the manifest-list summary, or from the body when a count is missing.
+    async fn manifest_entry_count(&self, mf: &ManifestFile) -> Result<u32> {
+        if let (Some(added), Some(existing), Some(deleted)) = (mf.added_files_count, mf.existing_files_count, mf.deleted_files_count) {
+            return Ok(added.saturating_add(existing).saturating_add(deleted));
+        }
+        Ok(self.read_manifest(mf).await?.entries().len() as u32)
+    }
+
+    /// Merge every small manifest in a (content, spec) group into one `EXISTING` manifest.
+    /// A group of one stays as it is. Carried entries keep their original sequence numbers.
+    async fn binpack_manifests(&mut self, manifests: Vec<ManifestFile>) -> Result<Vec<ManifestFile>> {
+        let mut groups: Vec<((ManifestContentType, i32), Vec<usize>)> = Vec::new();
+        for (i, mf) in manifests.iter().enumerate() {
+            let key = (mf.content, mf.partition_spec_id);
+            if let Some((_, idxs)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                idxs.push(i);
+            } else {
+                groups.push((key, vec![i]));
+            }
+        }
+        let mut replace = HashMap::new();
+        let mut skip = HashSet::new();
+        for ((content, spec_id), idxs) in groups {
+            let mut small = Vec::new();
+            for i in idxs {
+                if self.manifest_entry_count(&manifests[i]).await? < MANIFEST_BINPACK_MAX_ENTRIES {
+                    small.push(i);
+                }
+            }
+            if small.len() < 2 {
+                continue;
+            }
+            let mut w = self.manifest_writer(content, spec_id)?;
+            for i in &small {
+                let body = self.read_manifest(&manifests[*i]).await?;
+                for e in body.entries() {
+                    if !e.is_alive() {
+                        continue;
+                    }
+                    let (Some(seq), file_seq) = (e.sequence_number(), e.file_sequence_number) else {
+                        return Err(invalid(format!("manifest entry {} lacks a sequence number", e.file_path())));
+                    };
+                    let snap = e.snapshot_id().unwrap_or(manifests[*i].added_snapshot_id);
+                    w.add_existing_file(e.data_file().clone(), snap, seq, file_seq.or(Some(seq)))?;
+                }
+            }
+            replace.insert(small[0], w.write_manifest_file().await?);
+            skip.extend(small.into_iter().skip(1));
+        }
+        let mut out = Vec::with_capacity(manifests.len());
+        for (i, mf) in manifests.into_iter().enumerate() {
+            if skip.contains(&i) {
+                continue;
+            }
+            out.push(replace.remove(&i).unwrap_or(mf));
+        }
+        Ok(out)
+    }
+
     /// Rewrite a manifest: entries to remove become `DELETED`, other live entries
-    /// `EXISTING`; previously deleted entries are dropped.
-    async fn rewrite_manifest(&mut self, mf: &ManifestFile, removed: &mut Vec<(DataFile, i32)>) -> Result<ManifestFile> {
-        let manifest = self.table.manifest_reader().read(mf).await?;
+    /// `EXISTING`; previously deleted entries are dropped. `manifest` was already read.
+    async fn rewrite_manifest(&mut self, mf: &ManifestFile, manifest: Manifest, removed: &mut Vec<(DataFile, i32)>) -> Result<ManifestFile> {
         let mut w = self.manifest_writer(mf.content, mf.partition_spec_id)?;
         for e in manifest.entries() {
             if !e.is_alive() {

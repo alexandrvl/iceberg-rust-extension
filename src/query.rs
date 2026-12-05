@@ -40,11 +40,11 @@ use iceberg::{Catalog, Result, Runtime, TableIdent};
 
 use crate::arrow_util::{conform, field_id, filter_by_keys, key_mask, to_string_array};
 use crate::deletes::{DeleteResolver, equality_field_ids, supports_point_read};
-use crate::error::{invalid, unexpected};
+use crate::error::{ext, invalid, unexpected};
 use crate::manager::{covered_files, synced_is_ancestor};
 use crate::point_reader::{MetadataCache, PointRead, PointReadOptions, ScanRouting, file_has_offset_index, read_positions_with, should_scan};
 use crate::registry::{self, IndexDefinition};
-use crate::schema::{COL_FILE, COL_KEY, COL_POS, FIELD_FILE, FIELD_POS};
+use crate::schema::{COL_FILE, COL_KEY, COL_POS, FIELD_FILE, FIELD_KEY, FIELD_POS};
 
 /// Statistics of one indexed lookup (for tests / EXPLAIN ANALYZE).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -132,6 +132,17 @@ impl IndexedQuery {
         self
     }
 
+    /// Cap the deletion-vector cache. `0` disables it. The default is 64 MiB.
+    pub fn with_dv_cache_budget(mut self, bytes: usize) -> Self {
+        self.cache.dv = Arc::new(crate::deletes::DvCache::with_budget(bytes));
+        self
+    }
+
+    /// Deletion-vector blobs decoded from storage since this query was created.
+    pub fn dv_cache_loads(&self) -> u64 {
+        self.cache.dv.loads()
+    }
+
     /// `SELECT <projection> FROM base WHERE column IN (keys)`, using an index on `column`
     /// if one exists (otherwise a plain filtered scan). `projection = None` selects all.
     pub async fn get_by_keys(&self, base: &TableIdent, column: &str, keys: &[Datum], projection: Option<&[&str]>) -> Result<LookupResult> {
@@ -175,7 +186,30 @@ impl IndexedQuery {
         projection: Option<&[&str]>,
         limit: Option<usize>,
     ) -> Result<LookupResult> {
-        lookup_impl(self.catalog.as_ref(), &self.cache, table, probes, combine, projection, false, limit).await
+        lookup_impl(self.catalog.as_ref(), &self.cache, table, probes, combine, projection, false, limit, None).await
+    }
+
+    /// Like [`Self::get_probes`], reading only files owned by output partition `shard`
+    /// `(index, count)`. `None` or a count of 1 reads every file.
+    pub(crate) async fn get_probes_shard(
+        &self,
+        table: &Table,
+        probes: &[IndexProbe],
+        combine: IndexCombine,
+        projection: Option<&[&str]>,
+        limit: Option<usize>,
+        shard: Option<(usize, usize)>,
+    ) -> Result<LookupResult> {
+        lookup_impl(self.catalog.as_ref(), &self.cache, table, probes, combine, projection, false, limit, shard).await
+    }
+
+    /// Live data files of the current snapshot. Used to cap scan partitions.
+    pub async fn file_count(&self, table: &Table) -> Result<usize> {
+        let Some(snapshot) = table.metadata().current_snapshot() else {
+            return Ok(0);
+        };
+        let (plan, _) = self.cache.plan(table, snapshot).await?;
+        Ok(plan.tasks.len())
     }
 
     pub fn catalog(&self) -> &Arc<dyn Catalog> {
@@ -225,7 +259,7 @@ pub async fn lookup(
         keys: keys.to_vec(),
         def: def.cloned(),
     };
-    lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, None).await
+    lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, None, None).await
 }
 
 /// [`lookup`] returning at most `limit` rows (any `limit` of them). Point reads stop once
@@ -246,7 +280,7 @@ pub async fn lookup_with_limit(
         keys: keys.to_vec(),
         def: def.cloned(),
     };
-    lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, limit).await
+    lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, limit, None).await
 }
 
 /// Column resolved for one [`IndexProbe`], plus the definition when it may be read.
@@ -274,6 +308,7 @@ pub(crate) async fn lookup_impl(
     projection: Option<&[&str]>,
     with_positions: bool,
     limit: Option<usize>,
+    shard: Option<(usize, usize)>,
 ) -> Result<LookupResult> {
     if probes.is_empty() {
         return Err(invalid("lookup has no probes"));
@@ -458,7 +493,8 @@ pub(crate) async fn lookup_impl(
     let active: Vec<LoadedProbe> = loaded.into_iter().flatten().collect();
     stats.used_index = true;
     stats.index_plan_cached = active.iter().all(|p| p.plan_cached);
-    let (pointers, covered) = take_pointers(active, combine);
+    let (mut pointers, covered) = take_pointers(active, combine);
+    pointers.retain(|path, _| shard_owns(path, shard));
     stats.index_hits = pointers.values().map(|s| s.len()).sum();
     // Route page-vs-scan estimates on the probe whose pointers we kept, or the fewest-key probe
     // when several sets were intersected or unioned.
@@ -492,7 +528,11 @@ pub(crate) async fn lookup_impl(
     }
 
     // 4+5. Delete filtering and page-level point reads, `POINT_READ_CONCURRENCY` files at a time.
-    let resolver = DeleteResolver::new(table.file_io().clone(), point.iter().map(|(t, _)| t.data_file_path().to_string()).collect());
+    let resolver = DeleteResolver::new(
+        table.file_io().clone(),
+        point.iter().map(|(t, _)| t.data_file_path().to_string()).collect(),
+        Arc::clone(&cache.dv),
+    );
     let full_arrow = Arc::new(schema_to_arrow_schema(&schema)?);
     // Routing a file to the scan is only worth it when the whole lookup is not row-limited
     // (a limited lookup stops early and usually reads few pages).
@@ -507,6 +547,10 @@ pub(crate) async fn lookup_impl(
     let opts = PointReadOptions { cache: Some(&cache.metadata) };
     let mut routed: Vec<FileScanTask> = Vec::new();
     let point_started = Instant::now();
+    let precovered = covering_rows(catalog, cache, table, &ready, &out_cols, with_positions, &point, &resolver, &read_schema_x).await?;
+    if precovered.is_some() {
+        point.clear();
+    }
     let mut outcomes = futures::stream::iter(point)
         .map(|(task, positions)| {
             let resolver = &resolver;
@@ -582,6 +626,14 @@ pub(crate) async fn lookup_impl(
         }
     }
     drop(outcomes);
+    if let Some((produced, deleted)) = precovered {
+        stats.deleted_rows += deleted;
+        for batch in produced {
+            let batch = recheck_probes(&batch, &read_schema_x, &ready, combine)?;
+            rows += batch.num_rows();
+            batches.push(batch);
+        }
+    }
     stats.point_read_us = point_started.elapsed().as_micros() as u64;
     if enough(rows) {
         stats.footer_hits = cache.metadata.hits().saturating_sub(footer_hits_before);
@@ -609,6 +661,7 @@ pub(crate) async fn lookup_impl(
         }
         uncovered
             .into_iter()
+            .filter(|t| shard_owns(t.data_file_path(), shard))
             .filter(|t| {
                 let path = t.data_file_path();
                 match combine {
@@ -638,6 +691,22 @@ pub const DEFAULT_ROUTE_MARGIN_BYTES: i64 = 1 << 20;
 /// Max data files point-read concurrently in one lookup.
 pub const POINT_READ_CONCURRENCY: usize = 32;
 
+/// FNV-1a. Output partition `part` of `n` owns `path` when the hash modulo `n` matches.
+fn shard_owns(path: &str, shard: Option<(usize, usize)>) -> bool {
+    let Some((part, n)) = shard else {
+        return true;
+    };
+    if n <= 1 {
+        return true;
+    }
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in path.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash % n as u64) as usize == part
+}
+
 /// Per-lookup-engine caches. "Files covered by the index" sets are a pure function of
 /// (index table, synced snapshot), so entries never go stale; a new sync gets a new key.
 /// Parquet footers are cached by path (data files are immutable).
@@ -650,6 +719,7 @@ pub struct CoveredCache {
     /// The snapshot id distinguishes a reload of the same sync point.
     index_plans: std::sync::Mutex<HashMap<CoveredKey, IndexPlanSlot>>,
     pub(crate) metadata: MetadataCache,
+    pub(crate) dv: Arc<crate::deletes::DvCache>,
     /// Route indexed files whose point read is estimated to cost more than a scan by more
     /// than this many bytes; `None` disables routing.
     pub(crate) route_margin_bytes: Option<i64>,
@@ -663,6 +733,7 @@ impl Default for CoveredCache {
             plans: Default::default(),
             index_plans: Default::default(),
             metadata: MetadataCache::default(),
+            dv: Arc::new(crate::deletes::DvCache::default()),
             route_margin_bytes: Some(DEFAULT_ROUTE_MARGIN_BYTES),
         }
     }
@@ -1665,6 +1736,112 @@ fn merge_or(probed: &[LoadedProbe]) -> (BTreeMap<String, BTreeSet<i64>>, HashSet
         }
     }
     (pointers, covered)
+}
+
+/// A covering index can answer a projection of the key and included columns without opening
+/// the base file. Equality deletes disable that short-circuit. Position deletes drop pointers.
+#[allow(clippy::too_many_arguments)]
+async fn covering_rows(
+    catalog: &dyn Catalog,
+    cache: &CoveredCache,
+    table: &Table,
+    ready: &[ReadyProbe],
+    out_cols: &[String],
+    with_positions: bool,
+    point: &[(FileScanTask, BTreeSet<i64>)],
+    resolver: &DeleteResolver,
+    read_schema: &ArrowSchemaRef,
+) -> Result<Option<(Vec<RecordBatch>, usize)>> {
+    if with_positions || ready.len() != 1 {
+        return Ok(None);
+    }
+    let Some(def) = ready[0].def.as_ref() else {
+        return Ok(None);
+    };
+    if def.included.is_empty() {
+        return Ok(None);
+    }
+    let covered_names = out_cols.iter().all(|name| name == &def.column || def.included.iter().any(|c| &c.name == name));
+    if !covered_names || point.is_empty() {
+        return Ok(None);
+    }
+    if point
+        .iter()
+        .any(|(task, _)| task.deletes().iter().any(|d| d.file_type == DataContentType::EqualityDeletes))
+    {
+        return Ok(None);
+    }
+    let mut live: HashMap<String, BTreeSet<i64>> = HashMap::new();
+    let mut deleted_rows = 0usize;
+    for (task, positions) in point {
+        let deleted = resolver.deleted_positions(task, positions).await?;
+        deleted_rows += deleted.len();
+        let keep: BTreeSet<i64> = positions.difference(&deleted).copied().collect();
+        live.insert(task.data_file_path().to_string(), keep);
+    }
+    let (index_table, _) = cache.index_table(catalog, table, def).await?;
+    let Some(snapshot) = index_table.metadata().current_snapshot() else {
+        return Ok(Some((vec![], deleted_rows)));
+    };
+    let schema = index_table.metadata().current_schema().clone();
+    let mut ids = vec![FIELD_KEY, FIELD_FILE, FIELD_POS];
+    ids.extend((0..def.included.len()).map(crate::schema::included_field_id));
+    let predicate = Reference::new(COL_KEY).is_in(ready[0].keys.iter().cloned()).bind(schema.clone(), true)?;
+    let mut select_cols = vec![COL_KEY, COL_FILE, COL_POS];
+    select_cols.extend(def.included.iter().map(|c| c.name.as_str()));
+    let tasks: Vec<FileScanTask> = index_table
+        .scan()
+        .snapshot_id(snapshot.snapshot_id())
+        .select(select_cols)
+        .build()?
+        .plan_files()
+        .await?
+        .try_collect()
+        .await?;
+    let buckets = key_buckets(def.buckets, &ready[0].keys)?;
+    let selected = tasks
+        .iter()
+        .filter(|task| task_in_buckets(task, buckets.as_ref()))
+        .map(|task| retarget_task(task, &ids, &predicate))
+        .collect::<Result<Vec<_>>>()?;
+    if selected.is_empty() {
+        return Ok(Some((vec![], deleted_rows)));
+    }
+    let mut stream = read_tasks(&index_table, selected)?;
+    let mut batches = Vec::new();
+    while let Some(batch) = stream.try_next().await? {
+        let files = to_string_array(batch.column_by_name(COL_FILE).ok_or_else(|| unexpected("file_path"))?)?;
+        let pos = batch
+            .column_by_name(COL_POS)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>().cloned())
+            .ok_or_else(|| unexpected("pos column"))?;
+        let keep: BooleanArray = (0..batch.num_rows())
+            .map(|i| {
+                let path = files.value(i);
+                let position = pos.value(i);
+                Some(live.get(path).is_some_and(|set| set.contains(&position)))
+            })
+            .collect();
+        let batch = arrow_select::filter::filter_record_batch(&batch, &keep).map_err(ext("filter covered rows"))?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let cols = read_schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let src = if field.name() == &def.column { COL_KEY } else { field.name().as_str() };
+                let col = batch.column_by_name(src).ok_or_else(|| unexpected(format!("covered column {src}")))?;
+                if col.data_type() == field.data_type() {
+                    Ok(col.clone())
+                } else {
+                    arrow_cast::cast(col, field.data_type()).map_err(ext("cast covered column"))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        batches.push(RecordBatch::try_new(read_schema.clone(), cols).map_err(ext("covered batch"))?);
+    }
+    Ok(Some((batches, deleted_rows)))
 }
 
 /// Read pointers for `keys` from the index table: `file_path -> {pos}`.

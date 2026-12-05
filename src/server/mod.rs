@@ -5,6 +5,7 @@
 
 mod auth;
 mod config;
+mod group;
 mod handlers;
 mod json;
 mod state;

@@ -50,7 +50,7 @@ impl RestCommitter {
             None => format!("{base}/v1/transactions/commit"),
         };
         Self {
-            client: reqwest::Client::new(),
+            client: pooled_client(),
             url,
             token: None,
             retries: 3,
@@ -158,4 +158,14 @@ impl TableCommitter for RestCommitter {
     fn atomic_multi_table(&self) -> bool {
         true
     }
+}
+
+/// One process-wide style client: idle pool timeout and an adaptive HTTP/2 window.
+/// `with_client` still replaces it. There is no client-side cache of successful commits.
+fn pooled_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(90))
+        .http2_adaptive_window(true)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }

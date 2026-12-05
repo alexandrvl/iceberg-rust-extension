@@ -11,13 +11,26 @@ use crate::error::{ext, invalid};
 /// Property key prefix used for index definitions on the base table.
 pub const INDEX_PROPERTY_PREFIX: &str = "ext.index.";
 
-/// Format version of the index definition JSON.
+/// Format version of an index definition without included columns.
 pub const DEFINITION_VERSION: u32 = 1;
+
+/// Format version of an index definition that stores [`IndexDefinition::included`] columns.
+/// Version 1 JSON (no `included` field) still loads.
+pub const DEFINITION_VERSION_COVERING: u32 = 2;
+
+/// A top-level base column copied into the index next to the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncludedColumn {
+    /// Column name in the base table and in the index table.
+    pub name: String,
+    /// Field id of the column in the base table schema.
+    pub field_id: i32,
+}
 
 /// A secondary index attached to a base table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexDefinition {
-    /// Definition format version.
+    /// Definition format version. `1` has no included columns; `2` may.
     pub version: u32,
     /// Index name, unique per base table.
     pub name: String,
@@ -37,6 +50,9 @@ pub struct IndexDefinition {
     pub synced_snapshot_id: Option<i64>,
     /// Sequence number of `synced_snapshot_id` (0 when empty).
     pub synced_sequence_number: i64,
+    /// Payload columns stored beside the key. Empty for version 1.
+    #[serde(default)]
+    pub included: Vec<IncludedColumn>,
 }
 
 impl IndexDefinition {
@@ -61,8 +77,15 @@ impl IndexDefinition {
     /// Parse a property value.
     pub fn from_property_value(value: &str) -> Result<Self> {
         let def: Self = serde_json::from_str(value).map_err(ext("parse index definition"))?;
-        if def.version != DEFINITION_VERSION {
-            return Err(invalid(format!("unsupported index definition version {} for index {}", def.version, def.name)));
+        match def.version {
+            DEFINITION_VERSION if def.included.is_empty() => {}
+            DEFINITION_VERSION => {
+                return Err(invalid(format!("index {} is definition version 1 and cannot store included columns", def.name)));
+            }
+            DEFINITION_VERSION_COVERING => {}
+            other => {
+                return Err(invalid(format!("unsupported index definition version {other} for index {}", def.name)));
+            }
         }
         Ok(def)
     }
@@ -122,10 +145,21 @@ mod tests {
             generation: 0,
             synced_snapshot_id: Some(42),
             synced_sequence_number: 3,
+            included: vec![],
         };
         let v = d.to_property_value().unwrap();
         assert_eq!(IndexDefinition::from_property_value(&v).unwrap(), d);
         assert_eq!(d.property_key(), "ext.index.idx_email");
+    }
+
+    #[test]
+    fn version_one_json_still_loads() {
+        let v1 = r#"{"version":1,"name":"idx_email","column":"email","column_field_id":2,"index_namespace":["ns"],"index_table":"orders__idx_email","buckets":16,"generation":0,"synced_snapshot_id":42,"synced_sequence_number":3}"#;
+        let def = IndexDefinition::from_property_value(v1).unwrap();
+        assert_eq!(def.version, DEFINITION_VERSION);
+        assert!(def.included.is_empty());
+        let v1_with_include = r#"{"version":1,"name":"idx_email","column":"email","column_field_id":2,"index_namespace":["ns"],"index_table":"orders__idx_email","buckets":16,"generation":0,"synced_snapshot_id":null,"synced_sequence_number":0,"included":[{"name":"amount","field_id":3}]}"#;
+        assert!(IndexDefinition::from_property_value(v1_with_include).is_err());
     }
 
     #[test]

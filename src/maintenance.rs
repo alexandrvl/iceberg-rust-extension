@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch};
 use futures::{StreamExt, TryStreamExt};
 use iceberg::arrow::{ArrowReaderBuilder, schema_to_arrow_schema};
 use iceberg::scan::FileScanTask;
@@ -188,10 +188,12 @@ impl Maintenance {
         };
         let live = live_positions(&table, &def).await?;
 
+        let mut index_cols = vec![COL_KEY, COL_FILE, COL_POS, COL_SEQ];
+        index_cols.extend(def.included.iter().map(|c| c.name.as_str()));
         let tasks: Vec<FileScanTask> = index_table
             .scan()
             .snapshot_id(index_snapshot.snapshot_id())
-            .select([COL_KEY, COL_FILE, COL_POS, COL_SEQ])
+            .select(index_cols)
             .build()?
             .plan_files()
             .await?
@@ -250,7 +252,12 @@ impl Maintenance {
             }
             let col = |n: &str| b.column_by_name(n).cloned().ok_or_else(|| unexpected(n.to_string()));
             let files = Arc::new(to_string_array(&col(COL_FILE)?)?);
-            writer.write(&col(COL_KEY)?, files, col(COL_POS)?, col(COL_SEQ)?).await?;
+            let includes: Vec<ArrayRef> = def
+                .included
+                .iter()
+                .map(|c| b.column_by_name(&c.name).cloned().ok_or_else(|| unexpected(c.name.clone())))
+                .collect::<Result<_>>()?;
+            writer.write_with(&col(COL_KEY)?, files, col(COL_POS)?, col(COL_SEQ)?, &includes).await?;
         }
         let (new_files, entries_after) = writer.close().await?;
         stats.entries_after = entries_after;
@@ -385,6 +392,7 @@ impl Maintenance {
             &indexes,
             snap,
             &new_files,
+            None,
         )
         .await?;
         Ok(DataCompaction {
@@ -679,7 +687,7 @@ async fn live_positions(table: &Table, def: &IndexDefinition) -> Result<LivePosi
         .try_collect()
         .await?;
     let wanted: BTreeSet<String> = tasks.iter().map(|t| t.data_file_path().to_string()).collect();
-    let resolver = DeleteResolver::new(table.file_io().clone(), wanted);
+    let resolver = DeleteResolver::new(table.file_io().clone(), wanted, Arc::new(crate::deletes::DvCache::default()));
     let files = futures::stream::iter(tasks)
         .map(|t| {
             let resolver = &resolver;
