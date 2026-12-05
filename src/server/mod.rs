@@ -1,0 +1,85 @@
+//! Optional HTTP server (feature `server`).
+//!
+//! The binary is a thin wrapper. This module owns the router so it can call crate-private
+//! write helpers and so integration tests can drive it without a socket.
+
+mod auth;
+mod config;
+mod handlers;
+mod json;
+mod state;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
+use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+
+use crate::error::ext;
+
+pub use config::ServerConfig;
+pub use state::AppState;
+
+/// Router used by the binary and by in-process tests.
+pub fn router(state: Arc<AppState>) -> Router {
+    let timeout = Duration::from_secs(state.config.server.request_timeout_secs);
+    let limit = state.config.server.max_json_bytes;
+    Router::new()
+        .route("/health", get(handlers::health))
+        .route("/v1/health", get(handlers::health))
+        .route("/v1/tables/{namespace}/{table}/query", post(handlers::query))
+        .route("/v1/tables/{namespace}/{table}/write", post(handlers::write))
+        .route("/v1/tables/{namespace}/{table}/indexes", get(handlers::list_indexes))
+        .route("/v1/tables/{namespace}/{table}/indexes/refresh", post(handlers::refresh_indexes))
+        .layer(middleware::from_fn_with_state(state.clone(), authorize_request))
+        .layer(RequestBodyLimitLayer::new(limit))
+        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
+                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
+        )
+        .with_state(state)
+}
+
+/// Bind `config.server.listen` and serve until SIGINT.
+pub async fn serve(config: ServerConfig) -> iceberg::Result<()> {
+    let state = AppState::connect(config).await?;
+    let listen = state.config.server.listen.clone();
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind(&listen).await.map_err(ext("bind"))?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(ext("serve"))?;
+    Ok(())
+}
+
+async fn authorize_request(State(state): State<Arc<AppState>>, req: Request<Body>, next: Next) -> Response {
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let token = bearer(req.headers());
+    match auth::authorize(&state.config, &method, &path, token.as_deref()) {
+        Ok(()) => next.run(req).await,
+        Err(failure) => {
+            let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (status, axum::Json(failure.body)).into_response()
+        }
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let token = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer "))?;
+    Some(token.to_string())
+}

@@ -23,6 +23,8 @@ pub mod registry;
 #[cfg(feature = "rest-multi-commit")]
 pub mod rest_commit;
 pub mod schema;
+#[cfg(feature = "server")]
+pub mod server;
 pub mod snapshot;
 #[cfg(feature = "datafusion-sql")]
 pub mod sql;
@@ -33,6 +35,6 @@ pub use maintenance::{
     OrphanOutcome,
 };
 pub use manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
-pub use mutate::{MutationOutcome, RowMutator, Selection};
+pub use mutate::{MutationOutcome, RowMutator, Selection, WriteMode, WriteOutcome};
 pub use query::{IndexCombine, IndexProbe, IndexedQuery, LookupResult, LookupStats};
 pub use registry::IndexDefinition;

@@ -41,7 +41,7 @@ use crate::commit::{TableCommitter, is_conflict};
 use crate::deletes::DeleteResolver;
 use crate::error::{ext, feature, invalid, unexpected};
 use crate::manager::{IndexEntryWriter, IndexManager, RefreshOutcome, synced_is_ancestor};
-use crate::mutate::{commit_with_indexes, write_data_files};
+use crate::mutate::{IndexSync, commit_with_indexes, write_data_files};
 use crate::registry::{self, IndexDefinition};
 use crate::schema::{COL_FILE, COL_KEY, COL_POS, COL_SEQ};
 use crate::snapshot::{DeleteFileKey, SnapshotBuilder};
@@ -381,7 +381,7 @@ impl Maintenance {
             self.catalog.as_ref(),
             self.committer.as_ref(),
             &table,
-            current.snapshot_id(),
+            IndexSync::At(current.snapshot_id()),
             &indexes,
             snap,
             &new_files,

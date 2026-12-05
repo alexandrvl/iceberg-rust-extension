@@ -31,7 +31,8 @@ iceberg-index-ext = { path = "...", features = ["full"] }
 | `index-core` (default) | Rust API: indexes, lookups, MoR mutations, maintenance, `CatalogSwapCommitter` |
 | `datafusion-sql` | `IndexedSession`, catalog/table providers, `IndexedIcebergScanExec` |
 | `rest-multi-commit` | `RestCommitter` (atomic multi-table commit over REST) |
-| `full` | all of the above |
+| `server` | `iceberg-rest-server`: key lookup, full-row writes, index list/refresh, static bearer tokens. Does not include DataFusion |
+| `full` | `datafusion-sql` and `rest-multi-commit` |
 
 Toolchain: Rust 1.95+ (edition 2024), arrow/parquet 58.4, DataFusion 54.
 
@@ -85,6 +86,43 @@ indexed columns are pushed down `Exact`, so a `LIMIT` reaches the scan (`limit=N
 the lookup stops reading once it has enough rows. An `AND` of several indexed equalities probes
 the smaller side first and intersects when that side is wide. One `OR` across indexed columns
 unions those indexes (`combine=Or` in the plan).
+
+### HTTP server
+
+`iceberg-rest-server` (feature `server`) answers key lookups and full-row writes for tables named
+in a YAML file. It does not create the table or the index. See
+[docs/REST_SERVICE_GUIDE.md](docs/REST_SERVICE_GUIDE.md) and [config.example.yaml](config.example.yaml).
+
+```sh
+docker build -t iceberg-rest-server .
+docker run --rm -p 8080:8080 \
+  -e CATALOG_TOKEN -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e ADMIN_TOKEN \
+  -v "$PWD/config.yaml:/etc/iceberg-rest/config.yaml:ro" \
+  iceberg-rest-server
+```
+
+```sh
+curl -s localhost:8080/health
+
+curl -s -H "Authorization: Bearer $READ" -H 'content-type: application/json' \
+  -d '{"column":"id","keys":[1,2],"select":["id","amount"]}' \
+  localhost:8080/v1/tables/analytics/clickstream/query
+
+curl -s -H "Authorization: Bearer $WRITE" -H 'content-type: application/json' \
+  -d '{"records":[{"id":9,"email":"n@example.com","amount":1}]}' \
+  localhost:8080/v1/tables/analytics/clickstream/write
+
+curl -s -H "Authorization: Bearer $WRITE" -H 'content-type: application/json' \
+  -d '{"mode":"merge_on_read","records":[{"id":9,"email":"n@example.com","amount":2}]}' \
+  localhost:8080/v1/tables/analytics/clickstream/write
+
+curl -s -H "Authorization: Bearer $WRITE" -H 'content-type: application/json' \
+  -d '{"mode":"merge_on_write","records":[{"id":9,"email":"n@example.com","amount":3}]}' \
+  localhost:8080/v1/tables/analytics/clickstream/write
+```
+
+A read token cannot write, and a write token cannot query. Admin tokens apply only to tables
+listed in the file.
 
 ## How it works
 
