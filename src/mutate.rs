@@ -17,17 +17,17 @@
 //! base commit fails, the index tables only hold pointers into files that never became live,
 //! which lookups drop as stale. Conflicts (concurrent commits) are retried from step 1.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use futures::TryStreamExt;
-use iceberg::arrow::{ArrowFileReader, RecordBatchPartitionSplitter, schema_to_arrow_schema};
+use futures::{StreamExt, TryStreamExt};
+use iceberg::arrow::{ArrowFileReader, ArrowReaderBuilder, RecordBatchPartitionSplitter, arrow_primitive_to_literal, schema_to_arrow_schema};
 use iceberg::expr::{Predicate, Reference};
 use iceberg::io::FileMetadata;
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{DataFile, DataFileFormat, Datum};
+use iceberg::spec::{DataContentType, DataFile, DataFileFormat, Datum, Literal, PrimitiveLiteral, PrimitiveType, Type};
 use iceberg::table::Table;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::file_writer::ParquetWriterBuilder;
@@ -36,19 +36,46 @@ use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::partitioning::PartitioningWriter;
 use iceberg::writer::partitioning::fanout_writer::FanoutWriter;
 use iceberg::writer::partitioning::unpartitioned_writer::UnpartitionedWriter;
-use iceberg::{Catalog, Result, TableIdent, TableUpdate};
+use iceberg::{Catalog, Result, Runtime, TableIdent, TableUpdate};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::file::properties::WriterProperties;
+use serde::{Deserialize, Serialize};
 
 use crate::arrow_util::{conform, field_id, to_string_array};
 use crate::commit::{TableChange, TableCommitter, is_conflict};
 use crate::delete_writer::{FileDeletes, write_deletes};
-use crate::error::{ext, invalid, unexpected};
+use crate::error::{ext, feature, invalid, unexpected};
 use crate::manager::IndexEntryWriter;
 use crate::query::{CoveredCache, OUT_FILE, OUT_POS, lookup_impl, normalize_file_col};
 use crate::registry::{self, IndexDefinition};
-use crate::snapshot::SnapshotBuilder;
+use crate::schema::check_indexable;
+use crate::snapshot::{DeleteFileKey, SnapshotBuilder};
+
+/// How [`RowMutator::write_rows`] applies a batch of full rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    /// Append every row as a new data file.
+    Append,
+    /// Delete live rows with the same primary key, then append the incoming rows.
+    MergeOnRead,
+    /// Rewrite data files that contain those keys, without writing a new delete file.
+    MergeOnWrite,
+}
+
+/// Result of [`RowMutator::write_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteOutcome {
+    /// Incoming row count. Zero when nothing was committed.
+    pub rows: u64,
+    /// New base snapshot, if a commit ran.
+    pub snapshot_id: Option<i64>,
+    /// Index entries written for the new files, summed over every index this commit advanced.
+    pub index_entries: u64,
+    /// Commit attempts used. Zero when no commit ran. Greater than one after a conflict retry.
+    pub attempts: u32,
+}
 
 /// Which rows a mutation targets (before the optional [`RowFilter`]).
 #[derive(Debug, Clone)]
@@ -138,6 +165,274 @@ impl RowMutator {
 
     pub async fn update(&self, ident: &TableIdent, selection: Selection, filter: Option<RowFilter>, transform: UpdateFn) -> Result<MutationOutcome> {
         self.run(ident, &selection, filter.as_ref(), Some(&transform), None).await
+    }
+
+    /// Insert `batches` (table schema). [`WriteMode::Append`] adds them.
+    /// [`WriteMode::MergeOnRead`] position-deletes live rows with the same primary key, then
+    /// appends every incoming row. [`WriteMode::MergeOnWrite`] rewrites the data files that
+    /// hold those keys and appends keys that were not present, without a new delete file.
+    ///
+    /// Merge modes need one primitive indexed column. An empty batch does not commit.
+    /// Conflicts are re-planned; an uncertain commit that already landed is not applied again.
+    pub async fn write_rows(&self, ident: &TableIdent, mode: WriteMode, primary_key: Option<&str>, batches: Vec<RecordBatch>) -> Result<WriteOutcome> {
+        let batches: Vec<RecordBatch> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
+        let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
+        if rows == 0 {
+            return Ok(WriteOutcome {
+                rows: 0,
+                snapshot_id: None,
+                index_entries: 0,
+                attempts: 0,
+            });
+        }
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self.write_attempt(ident, mode, primary_key, batches.clone(), rows).await {
+                Ok(mut o) => {
+                    o.attempts = attempt;
+                    return Ok(o);
+                }
+                Err(e) if is_conflict(&e) && attempt < self.max_attempts => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn write_attempt(
+        &self,
+        ident: &TableIdent,
+        mode: WriteMode,
+        primary_key: Option<&str>,
+        batches: Vec<RecordBatch>,
+        rows: u64,
+    ) -> Result<WriteOutcome> {
+        let table = self.catalog.load_table(ident).await?;
+        let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
+        let batches = batches.iter().map(|b| conform(b, &arrow)).collect::<Result<Vec<_>>>()?;
+        let indexes = registry::list_indexes(table.metadata())?;
+        let current = table.metadata().current_snapshot().map(|s| s.snapshot_id());
+
+        let pk = primary_key.filter(|s| !s.is_empty());
+        if mode == WriteMode::Append {
+            return self.commit_appended(&table, current, &indexes, batches, rows).await;
+        }
+        let pk = pk.ok_or_else(|| invalid("primary_key is required"))?;
+        let field = table
+            .metadata()
+            .current_schema()
+            .field_by_name(pk)
+            .ok_or_else(|| invalid(format!("column {pk} not found")))?
+            .clone();
+        let Type::Primitive(_) = field.field_type.as_ref() else {
+            return Err(invalid(format!("column {pk} is not a primitive")));
+        };
+        check_indexable(&field.field_type)?;
+        if registry::find_index_for_column(table.metadata(), pk)?.is_none() {
+            return Err(invalid("index_required"));
+        }
+        let key_type = field.field_type.as_ref();
+        let keys = collect_keys(&batches, pk, key_type)?;
+        let Some(current_id) = current else {
+            return self.commit_appended(&table, None, &indexes, batches, rows).await;
+        };
+
+        let selection = Selection::Keys {
+            column: pk.to_string(),
+            keys: keys.clone(),
+        };
+        let mut by_file: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+        let mut sink = |b: RecordBatch| -> Result<()> {
+            let files = to_string_array(b.column_by_name(OUT_FILE).ok_or_else(|| unexpected("_file"))?)?;
+            let pos = b
+                .column_by_name(OUT_POS)
+                .and_then(|c| c.as_any().downcast_ref::<Int64Array>().cloned())
+                .ok_or_else(|| unexpected("_pos"))?;
+            for i in 0..b.num_rows() {
+                by_file.entry(files.value(i).to_string()).or_default().insert(pos.value(i));
+            }
+            Ok(())
+        };
+        let matched = self
+            .matched_rows(&table, current_id, &selection, &indexes, &[pk.to_string()], &mut sink)
+            .await?;
+        if by_file.is_empty() {
+            return self.commit_appended(&table, Some(current_id), &indexes, batches, rows).await;
+        }
+
+        match mode {
+            WriteMode::Append => unreachable!("append returned above"),
+            WriteMode::MergeOnRead => {
+                let deletes = by_file
+                    .into_iter()
+                    .map(|(path, positions)| {
+                        let task = matched
+                            .get(&path)
+                            .cloned()
+                            .ok_or_else(|| unexpected(format!("matched row in {path}, which is not planned as live")))?;
+                        Ok(FileDeletes { task, positions })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let written = write_deletes(&table, deletes).await?;
+                let new_files = write_data_files(&table, batches).await?;
+                let mut snap = SnapshotBuilder::new(&table);
+                let new_id = snap.snapshot_id();
+                snap.add_delete_files(written.added)
+                    .remove_delete_files(written.removed)
+                    .add_data_files(table.metadata().default_partition_spec_id(), new_files.clone());
+                let index_entries = commit_with_indexes(
+                    self.catalog.as_ref(),
+                    self.committer.as_ref(),
+                    &table,
+                    IndexSync::At(current_id),
+                    &indexes,
+                    snap,
+                    &new_files,
+                )
+                .await?;
+                Ok(WriteOutcome {
+                    rows,
+                    snapshot_id: Some(new_id),
+                    index_entries,
+                    attempts: 0,
+                })
+            }
+            WriteMode::MergeOnWrite => {
+                self.merge_on_write(&table, current_id, &indexes, &batches, rows, pk, key_type, &keys, &by_file)
+                    .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_on_write(
+        &self,
+        table: &Table,
+        current_id: i64,
+        indexes: &BTreeMap<String, IndexDefinition>,
+        batches: &[RecordBatch],
+        rows: u64,
+        pk: &str,
+        key_type: &iceberg::spec::Type,
+        keys: &[Datum],
+        by_file: &BTreeMap<String, BTreeSet<i64>>,
+    ) -> Result<WriteOutcome> {
+        let schema = table.metadata().current_schema();
+        let cols: Vec<String> = schema.as_struct().fields().iter().map(|f| f.name.clone()).collect();
+        let tasks: Vec<FileScanTask> = table
+            .scan()
+            .snapshot_id(current_id)
+            .select(cols.iter().map(String::as_str))
+            .build()?
+            .plan_files()
+            .await?
+            .try_collect()
+            .await?;
+        let affected: HashSet<&str> = by_file.keys().map(String::as_str).collect();
+        if let Some(t) = tasks
+            .iter()
+            .find(|t| affected.contains(t.data_file_path()) && (t.start() != 0 || t.length() != t.file_size_in_bytes()))
+        {
+            return Err(feature(format!(
+                "merge-on-write needs whole-file scan tasks, got a split of {}",
+                t.data_file_path()
+            )));
+        }
+        let mut applies_to: HashMap<DeleteFileKey, HashSet<String>> = HashMap::new();
+        for t in &tasks {
+            for d in t.deletes() {
+                applies_to
+                    .entry((d.file_path.clone(), d.referenced_data_file.clone()))
+                    .or_default()
+                    .insert(t.data_file_path().to_string());
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut chosen = Vec::new();
+        for t in tasks {
+            if affected.contains(t.data_file_path()) && seen.insert(t.data_file_path().to_string()) {
+                chosen.push(t);
+            }
+        }
+        let removed_files: Vec<String> = chosen.iter().map(|t| t.data_file_path().to_string()).collect();
+        let removed_set: HashSet<&str> = removed_files.iter().map(String::as_str).collect();
+        let removed_deletes: HashSet<DeleteFileKey> = chosen
+            .iter()
+            .flat_map(|t| t.deletes().iter())
+            .filter(|d| d.file_type == DataContentType::PositionDeletes)
+            .map(|d| (d.file_path.clone(), d.referenced_data_file.clone()))
+            .filter(|k| applies_to.get(k).is_some_and(|files| files.iter().all(|f| removed_set.contains(f.as_str()))))
+            .collect();
+
+        let arrow = Arc::new(schema_to_arrow_schema(schema)?);
+        let live: Vec<RecordBatch> = ArrowReaderBuilder::new(table.file_io().clone(), Runtime::current())
+            .build()
+            .read(futures::stream::iter(chosen.into_iter().map(Ok)).boxed())?
+            .stream()
+            .try_collect()
+            .await?;
+        let mut out = Vec::new();
+        for b in &live {
+            if b.num_rows() == 0 {
+                continue;
+            }
+            let b = conform(b, &arrow)?;
+            let kept = drop_matching_keys(&b, pk, key_type, keys)?;
+            if kept.num_rows() > 0 {
+                out.push(kept);
+            }
+        }
+        out.extend(batches.iter().cloned());
+        let new_files = write_data_files(table, out).await?;
+        let mut snap = SnapshotBuilder::new(table);
+        let new_id = snap.snapshot_id();
+        snap.remove_data_files(removed_files)
+            .remove_delete_files(removed_deletes)
+            .add_data_files(table.metadata().default_partition_spec_id(), new_files.clone());
+        let index_entries = commit_with_indexes(
+            self.catalog.as_ref(),
+            self.committer.as_ref(),
+            table,
+            IndexSync::At(current_id),
+            indexes,
+            snap,
+            &new_files,
+        )
+        .await?;
+        Ok(WriteOutcome {
+            rows,
+            snapshot_id: Some(new_id),
+            index_entries,
+            attempts: 0,
+        })
+    }
+
+    async fn commit_appended(
+        &self,
+        table: &Table,
+        current: Option<i64>,
+        indexes: &BTreeMap<String, IndexDefinition>,
+        batches: Vec<RecordBatch>,
+        rows: u64,
+    ) -> Result<WriteOutcome> {
+        let new_files = write_data_files(table, batches).await?;
+        let mut snap = SnapshotBuilder::new(table);
+        let new_id = snap.snapshot_id();
+        snap.add_data_files(table.metadata().default_partition_spec_id(), new_files.clone());
+        // Indexing `synced_snapshot_id == None` is safe only when this commit creates the
+        // first snapshot: those indexes cover no earlier files. A later lag stays on catch-up.
+        let sync = match current {
+            Some(id) => IndexSync::At(id),
+            None if !indexes.is_empty() && indexes.values().all(|d| d.synced_snapshot_id.is_none()) => IndexSync::First,
+            None => IndexSync::At(i64::MIN),
+        };
+        let index_entries = commit_with_indexes(self.catalog.as_ref(), self.committer.as_ref(), table, sync, indexes, snap, &new_files).await?;
+        Ok(WriteOutcome {
+            rows,
+            snapshot_id: Some(new_id),
+            index_entries,
+            attempts: 0,
+        })
     }
 
     async fn run(
@@ -260,7 +555,7 @@ impl RowMutator {
             self.catalog.as_ref(),
             self.committer.as_ref(),
             &table,
-            current.snapshot_id(),
+            IndexSync::At(current.snapshot_id()),
             &indexes,
             snap,
             &new_files,
@@ -329,7 +624,15 @@ impl RowMutator {
     }
 }
 
-/// Finish a base-table snapshot that adds `new_files`: every index synced to `current_id`
+/// Which index definitions a commit advances.
+pub(crate) enum IndexSync {
+    /// Definitions already synced to this snapshot.
+    At(i64),
+    /// The table's first snapshot. Definitions with `synced_snapshot_id == None` cover no earlier files.
+    First,
+}
+
+/// Finish a base-table snapshot that adds `new_files`: every index selected by `sync`
 /// gets entries for the new files and its `synced_snapshot_id` advanced in the same base
 /// commit; then commit (index tables first unless the committer is atomic). An error after
 /// which the snapshot is nevertheless found in `main` counts as success, so non-idempotent
@@ -338,7 +641,7 @@ pub(crate) async fn commit_with_indexes(
     catalog: &dyn Catalog,
     committer: &dyn TableCommitter,
     table: &Table,
-    current_id: i64,
+    sync: IndexSync,
     indexes: &BTreeMap<String, IndexDefinition>,
     mut snap: SnapshotBuilder<'_>,
     new_files: &[DataFile],
@@ -348,7 +651,12 @@ pub(crate) async fn commit_with_indexes(
     let mut index_changes = Vec::new();
     let mut index_entries = 0;
     for def in indexes.values() {
-        if def.synced_snapshot_id != Some(current_id) {
+        let advance = match (def.synced_snapshot_id, &sync) {
+            (Some(have), IndexSync::At(want)) if have == *want => true,
+            (None, IndexSync::First) => true,
+            _ => false,
+        };
+        if !advance {
             continue;
         }
         let mut def = def.clone();
@@ -462,4 +770,62 @@ async fn index_new_files(base: &Table, index_table: &Table, def: &IndexDefinitio
         }
     }
     writer.close().await
+}
+
+/// Primary-key values of `batches`. Nulls and duplicates are rejected.
+fn collect_keys(batches: &[RecordBatch], column: &str, ty: &Type) -> Result<Vec<Datum>> {
+    let mut keys = Vec::new();
+    let mut seen = BTreeSet::new();
+    for b in batches {
+        let idx = b.schema().index_of(column).map_err(ext("primary key column"))?;
+        let lits = arrow_primitive_to_literal(b.column(idx), ty)?;
+        for lit in lits {
+            let Some(lit) = lit else {
+                return Err(invalid("null primary key"));
+            };
+            let Literal::Primitive(prim) = lit else {
+                return Err(invalid("primary key must be a primitive"));
+            };
+            let datum = datum_of(ty, prim)?;
+            if !seen.insert(datum.to_human_string()) {
+                return Err(invalid("duplicate primary key"));
+            }
+            keys.push(datum);
+        }
+    }
+    Ok(keys)
+}
+
+fn datum_of(ty: &Type, lit: PrimitiveLiteral) -> Result<Datum> {
+    let Type::Primitive(ty) = ty else {
+        return Err(invalid("primary key must be a primitive"));
+    };
+    match (ty, lit) {
+        (PrimitiveType::Boolean, PrimitiveLiteral::Boolean(v)) => Ok(Datum::bool(v)),
+        (PrimitiveType::Int, PrimitiveLiteral::Int(v)) => Ok(Datum::int(v)),
+        (PrimitiveType::Date, PrimitiveLiteral::Int(v)) => Ok(Datum::date(v)),
+        (PrimitiveType::Long, PrimitiveLiteral::Long(v)) => Ok(Datum::long(v)),
+        (PrimitiveType::Time, PrimitiveLiteral::Long(v)) => Datum::time_micros(v).map_err(ext("time key")),
+        (PrimitiveType::Timestamp, PrimitiveLiteral::Long(v)) => Ok(Datum::timestamp_micros(v)),
+        (PrimitiveType::Timestamptz, PrimitiveLiteral::Long(v)) => Ok(Datum::timestamptz_micros(v)),
+        (PrimitiveType::TimestampNs, PrimitiveLiteral::Long(v)) => Ok(Datum::timestamp_nanos(v)),
+        (PrimitiveType::TimestamptzNs, PrimitiveLiteral::Long(v)) => Ok(Datum::timestamptz_nanos(v)),
+        (PrimitiveType::Float, PrimitiveLiteral::Float(v)) => Ok(Datum::float(v.0)),
+        (PrimitiveType::Double, PrimitiveLiteral::Double(v)) => Ok(Datum::double(v.0)),
+        (PrimitiveType::String, PrimitiveLiteral::String(v)) => Ok(Datum::string(v)),
+        (PrimitiveType::Uuid, PrimitiveLiteral::UInt128(v)) => Ok(Datum::uuid(uuid::Uuid::from_u128(v))),
+        (PrimitiveType::Binary, PrimitiveLiteral::Binary(v)) => Ok(Datum::binary(v)),
+        (PrimitiveType::Fixed(_), PrimitiveLiteral::Binary(v)) => Ok(Datum::fixed(v)),
+        (PrimitiveType::Decimal { .. }, PrimitiveLiteral::Int128(v)) => Datum::try_from_bytes(&v.to_be_bytes(), ty.clone()).map_err(ext("decimal key")),
+        _ => Err(invalid("unsupported primary key value")),
+    }
+}
+
+/// Drop rows whose `column` is one of `keys`. Null keys are kept.
+fn drop_matching_keys(batch: &RecordBatch, column: &str, ty: &Type, keys: &[Datum]) -> Result<RecordBatch> {
+    let idx = batch.schema().index_of(column).map_err(ext("primary key column"))?;
+    let lits = arrow_primitive_to_literal(batch.column(idx), ty)?;
+    let wanted: Vec<Literal> = keys.iter().map(|d| Literal::Primitive(d.literal().clone())).collect();
+    let mask: BooleanArray = lits.iter().map(|l| Some(l.as_ref().is_none_or(|l| !wanted.contains(l)))).collect();
+    arrow_select::filter::filter_record_batch(batch, &mask).map_err(ext("filter replaced rows"))
 }

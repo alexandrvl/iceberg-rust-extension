@@ -667,6 +667,7 @@ local filesystem.
 | 3. MoR + commits | snapshot builder, DV/position-delete writer, swap and REST committers, `RowMutator`, SQL DML | `tests/mutate.rs`, `tests/sql.rs` |
 | 4. Maintenance | data/index compaction with remap, expiry, orphan files | `tests/maintenance.rs` |
 | REST | create/lookup/DML/compaction on a real REST catalog (skipped without `ICEBERG_REST_URI`) | `tests/rest_catalog.rs` |
+| Server | optional HTTP key lookup, full-row append / merge-on-read / merge-on-write, index list and refresh, static bearer allowlist | `tests/server.rs`, write cases in `tests/mutate.rs` |
 
 The tests cover:
 - lookup compared with a full scan, catch-up, a failed refresh not duplicating entries, and orphan
@@ -740,6 +741,12 @@ The tests cover:
   Polaris creates v2 tables)
 
 ### Still open
+- The HTTP server does not expose SQL, predicate strings, row delete/update, composite primary keys,
+  nested JSON, format v1, catalog OAuth refresh, a client `Idempotency-Key` cache, index create/drop,
+  multi-level namespaces, or Glue/Hive/SQL catalogs. `server` does not pull DataFusion. A retried
+  `POST /write` can append twice; the catalog commit still sends `RestCommitter`'s `Idempotency-Key`.
+  Admin tokens see only tables named in the config. Merge-on-write holds affected files in memory
+  and can exceed `request_timeout_secs`.
 - A cold 1-key lookup of a single-row-group file with no offset index (Trino 484 `optimize`)
   reads one footer more than a scan (~67 KB at 200k rows: 5.83 MB vs 5.76 MB). There is no page
   index to skip, so the data read cannot be smaller than the scan. Warm lookups on the cached
