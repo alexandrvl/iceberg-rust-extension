@@ -1,3 +1,6 @@
 /target
 Cargo.lock.bak
 .kilo/node_modules
+load-test/policy.toml
+load-test/watch.sh
+/load-test/reports
