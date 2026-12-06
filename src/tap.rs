@@ -39,6 +39,8 @@ pub(crate) struct DataStream {
 
 pub(crate) struct ClosedTap {
     pub files: Vec<DataFile>,
+    /// Dropped after the last index has consumed the rows so the tap heap does not sit
+    /// through snapshot build and catalog commit.
     pub streams: Vec<DataStream>,
 }
 

@@ -3,6 +3,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use tokio::sync::Semaphore;
+
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{Field, SchemaRef as ArrowSchemaRef};
 use futures::{StreamExt, TryStreamExt};
@@ -35,6 +37,19 @@ pub const DEFAULT_BUCKETS: u32 = 16;
 
 /// Buffered Arrow bytes per index bucket before that bucket is sorted and flushed.
 pub const INDEX_BUCKET_FLUSH_BYTES: usize = 4 << 20;
+
+/// Shared Arrow buffer budget for every [`IndexEntryWriter`] open at once on a multi-index write.
+/// Split across writers so three indexes buffer ~21 MiB each instead of 64 MiB each.
+pub const INDEX_WRITE_BUFFER_BYTES: usize = 64 << 20;
+
+/// Concurrent index `write_with` / Parquet PUTs on the shared-scan write path.
+/// Close stays one writer at a time. The tap path stays sequential.
+pub const INDEX_WRITE_CONCURRENCY: usize = 2;
+
+/// Per-writer share of [`INDEX_WRITE_BUFFER_BYTES`].
+pub(crate) fn index_write_budget(writers: usize) -> usize {
+    (INDEX_WRITE_BUFFER_BYTES / writers.max(1)).max(1)
+}
 
 /// Rewrite a bucket once it already has more data files than this.
 /// Background compaction uses the same bound and still drops dead entries.
@@ -416,6 +431,9 @@ pub(crate) struct WrittenIndex {
 /// Writes index rows. Each bucket is buffered, sorted on flush, and written with a column
 /// index. A file is globally ordered by `index_key` when one flush covers that bucket;
 /// a later flush of the same bucket can overlap, and readers fall back when page ranges do.
+///
+/// `max_buffered` caps the sum of live bucket bytes (the shared multi-index budget).
+/// `flush_gate` caps overlapping Parquet PUTs across writers on the shared-scan path.
 pub(crate) struct IndexEntryWriter {
     idx_arrow: ArrowSchemaRef,
     splitter: RecordBatchPartitionSplitter,
@@ -423,6 +441,8 @@ pub(crate) struct IndexEntryWriter {
     entries: u64,
     buckets: HashMap<Struct, BucketBuf>,
     flush_bytes: usize,
+    max_buffered: usize,
+    flush_gate: Option<Arc<Semaphore>>,
 }
 
 struct BucketBuf {
@@ -437,6 +457,11 @@ impl IndexEntryWriter {
     }
 
     pub(crate) fn with_options(index_table: &Table, opts: &CreateIndexOptions) -> Result<Self> {
+        Self::with_limits(index_table, opts, INDEX_WRITE_BUFFER_BYTES, None)
+    }
+
+    /// Like [`Self::with_options`], with a per-writer buffer cap and optional PUT gate.
+    pub(crate) fn with_limits(index_table: &Table, opts: &CreateIndexOptions, max_buffered: usize, flush_gate: Option<Arc<Semaphore>>) -> Result<Self> {
         let idx_schema: Arc<Schema> = index_table.metadata().current_schema().clone();
         let idx_arrow: ArrowSchemaRef = Arc::new(schema_to_arrow_schema(&idx_schema)?);
         let spec = index_table.metadata().default_partition_spec().clone();
@@ -466,6 +491,8 @@ impl IndexEntryWriter {
             entries: 0,
             buckets: HashMap::new(),
             flush_bytes: opts.flush_bytes.max(1),
+            max_buffered: max_buffered.max(1),
+            flush_gate,
         })
     }
 
@@ -523,10 +550,33 @@ impl IndexEntryWriter {
         for key in full {
             self.flush_key(&key).await?;
         }
+        self.flush_over_budget().await
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.buckets.values().map(|b| b.bytes).sum()
+    }
+
+    fn largest_bucket_key(&self) -> Option<Struct> {
+        self.buckets.iter().max_by_key(|(_, b)| b.bytes).map(|(k, _)| k.clone())
+    }
+
+    async fn flush_over_budget(&mut self) -> Result<()> {
+        while self.buffered_bytes() >= self.max_buffered {
+            let Some(key) = self.largest_bucket_key() else {
+                break;
+            };
+            self.flush_key(&key).await?;
+        }
         Ok(())
     }
 
     async fn flush_key(&mut self, key: &Struct) -> Result<()> {
+        let _permit = if let Some(gate) = self.flush_gate.clone() {
+            Some(gate.acquire_owned().await.map_err(|_| unexpected("index flush gate closed"))?)
+        } else {
+            None
+        };
         let Some(buf) = self.buckets.remove(key) else {
             return Ok(());
         };
@@ -568,8 +618,13 @@ impl IndexEntryWriter {
     /// [`FoldedBuckets::removed`] and add [`Self::close_folded`]'s files together.
     /// A bucket at or under the limit is left unread.
     pub(crate) async fn open_folding(index_table: &Table) -> Result<(Self, FoldedBuckets)> {
+        Self::open_folding_with(index_table, INDEX_WRITE_BUFFER_BYTES, None).await
+    }
+
+    /// [`Self::open_folding`] with a per-writer buffer cap and optional PUT gate.
+    pub(crate) async fn open_folding_with(index_table: &Table, max_buffered: usize, flush_gate: Option<Arc<Semaphore>>) -> Result<(Self, FoldedBuckets)> {
         let (tasks, removed) = buckets_over_limit(index_table).await?;
-        let mut writer = Self::new(index_table)?;
+        let mut writer = Self::with_limits(index_table, &CreateIndexOptions::default(), max_buffered, flush_gate)?;
         let rewritten = copy_index_tasks(index_table, tasks, &mut writer).await?;
         Ok((writer, FoldedBuckets { removed, rewritten }))
     }
@@ -678,4 +733,17 @@ async fn commit_append(catalog: &dyn Catalog, table: &Table, files: Vec<DataFile
     let tx = Transaction::new(table);
     let tx = tx.fast_append().add_data_files(files).apply(tx)?;
     tx.commit(catalog).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_budget_splits_across_writers() {
+        assert_eq!(index_write_budget(1), INDEX_WRITE_BUFFER_BYTES);
+        assert_eq!(index_write_budget(3), INDEX_WRITE_BUFFER_BYTES / 3);
+        assert_eq!(index_write_budget(0), INDEX_WRITE_BUFFER_BYTES);
+        assert!(index_write_budget(3) < INDEX_BUCKET_FLUSH_BYTES * DEFAULT_BUCKETS as usize);
+    }
 }

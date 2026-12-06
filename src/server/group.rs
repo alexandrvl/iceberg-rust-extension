@@ -1,6 +1,8 @@
-//! Append group commit. Requests for one table that arrive within `linger` and fit in
-//! `max_batch_rows` share one `write_rows` call. Each response keeps its own row count and
-//! the shared snapshot id. One error fails the whole group. Merge modes do not enter here.
+//! Group commit for append and merge-on-read. Requests for one table and mode that arrive
+//! within `linger` and fit in `max_batch_rows` share one `write_rows` call. Each response
+//! keeps its own row count and the shared snapshot id. One error fails the whole group.
+//! Merge-on-write does not enter here. A per-table lock serializes the actual commit so the
+//! next group cannot start `write_rows` until the previous one has finished.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -11,12 +13,29 @@ use arrow_array::RecordBatch;
 use iceberg::{Error, Result};
 use tokio::sync::{Mutex, Notify, oneshot};
 
-use crate::mutate::WriteOutcome;
+use crate::mutate::{WriteMode, WriteOutcome};
 
-pub(crate) struct AppendGroups {
+pub(crate) struct WriteGroups {
     linger: Duration,
     max_rows: u64,
-    tables: Mutex<HashMap<String, Arc<Flight>>>,
+    tables: Mutex<HashMap<(String, WriteMode), Arc<Flight>>>,
+    locks: TableWriteLocks,
+}
+
+/// One in-flight `write_rows` per table, shared with merge-on-write.
+#[derive(Clone, Default)]
+pub(crate) struct TableWriteLocks {
+    inner: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl TableWriteLocks {
+    pub(crate) async fn acquire(&self, table: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self.inner.lock().unwrap();
+            map.entry(table.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+        };
+        lock.lock_owned().await
+    }
 }
 
 struct Flight {
@@ -42,24 +61,25 @@ struct Shared {
     attempts: u32,
 }
 
-impl AppendGroups {
-    pub(crate) fn new(linger_ms: u64, max_rows: u64) -> Self {
+impl WriteGroups {
+    pub(crate) fn new(linger_ms: u64, max_rows: u64, locks: TableWriteLocks) -> Self {
         Self {
             linger: Duration::from_millis(linger_ms),
             max_rows: max_rows.max(1),
             tables: Mutex::new(HashMap::new()),
+            locks,
         }
     }
 
-    pub(crate) async fn append<F, Fut>(&self, table: &str, rows: u64, batches: Vec<RecordBatch>, commit: F) -> Result<WriteOutcome>
+    pub(crate) async fn submit<F, Fut>(&self, table: &str, mode: WriteMode, rows: u64, batches: Vec<RecordBatch>, commit: F) -> Result<WriteOutcome>
     where
         F: FnOnce(Vec<RecordBatch>) -> Fut + Send,
         Fut: Future<Output = Result<WriteOutcome>> + Send,
     {
         let (tx, rx) = oneshot::channel();
-        let (flight, leader) = self.join(table, rows, batches, tx).await;
+        let (flight, leader) = self.join(table, mode, rows, batches, tx).await;
         if leader {
-            self.lead(table, &flight, commit).await;
+            self.lead(table, mode, &flight, commit).await;
         }
         match rx.await {
             Ok(Ok(shared)) => Ok(WriteOutcome {
@@ -69,25 +89,27 @@ impl AppendGroups {
                 attempts: shared.attempts,
             }),
             Ok(Err(err)) => Err(unshare(err)),
-            Err(_) => Err(crate::error::unexpected("append group dropped")),
+            Err(_) => Err(crate::error::unexpected("write group dropped")),
         }
     }
 
     async fn join(
         &self,
         table: &str,
+        mode: WriteMode,
         rows: u64,
         batches: Vec<RecordBatch>,
         done: oneshot::Sender<std::result::Result<Shared, Arc<Error>>>,
     ) -> (Arc<Flight>, bool) {
+        let key = (table.to_string(), mode);
         loop {
             let mut map = self.tables.lock().await;
-            if let Some(flight) = map.get(table).cloned() {
+            if let Some(flight) = map.get(&key).cloned() {
                 let mut guard = flight.inner.lock().await;
                 if guard.closed {
                     drop(guard);
-                    if map.get(table).is_some_and(|cur| Arc::ptr_eq(cur, &flight)) {
-                        map.remove(table);
+                    if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &flight)) {
+                        map.remove(&key);
                     }
                     continue;
                 }
@@ -104,7 +126,7 @@ impl AppendGroups {
                 continue;
             }
             map.insert(
-                table.to_string(),
+                key.clone(),
                 Arc::new(Flight {
                     inner: Mutex::new(FlightInner {
                         closed: false,
@@ -117,7 +139,7 @@ impl AppendGroups {
         }
     }
 
-    async fn lead<F, Fut>(&self, table: &str, flight: &Arc<Flight>, commit: F)
+    async fn lead<F, Fut>(&self, table: &str, mode: WriteMode, flight: &Arc<Flight>, commit: F)
     where
         F: FnOnce(Vec<RecordBatch>) -> Fut + Send,
         Fut: Future<Output = Result<WriteOutcome>> + Send,
@@ -134,8 +156,9 @@ impl AppendGroups {
         };
         {
             let mut map = self.tables.lock().await;
-            if map.get(table).is_some_and(|cur| Arc::ptr_eq(cur, flight)) {
-                map.remove(table);
+            let key = (table.to_string(), mode);
+            if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, flight)) {
+                map.remove(&key);
             }
         }
         flight.notify.notify_waiters();
@@ -143,6 +166,10 @@ impl AppendGroups {
         for piece in &pieces {
             all.extend(piece.batches.iter().cloned());
         }
+        // Hold the table lock across write_rows so a later group cannot commit until this
+        // one has finished (avoids 409 storms). The next flight may still coalesce while
+        // this commit runs.
+        let _gate = self.locks.acquire(table).await;
         let shared = match commit(all).await {
             Ok(outcome) => Ok(Shared {
                 snapshot_id: outcome.snapshot_id,

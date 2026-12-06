@@ -198,6 +198,7 @@ impl IndexedQuery {
 
     /// Like [`Self::get_probes`], reading only files owned by output partition `shard`
     /// `(index, count)`. `None` or a count of 1 reads every file.
+    #[cfg(feature = "datafusion-sql")]
     pub(crate) async fn get_probes_shard(
         &self,
         table: &Table,
@@ -302,6 +303,26 @@ struct ReadyProbe {
 /// Name of the row-position output columns of [`lookup_impl`] with `with_positions`.
 pub(crate) const OUT_FILE: &str = RESERVED_COL_NAME_FILE;
 pub(crate) const OUT_POS: &str = RESERVED_COL_NAME_POS;
+
+/// `true` when `def` is synced to `current_id` and none of `keys` have index pointers.
+/// A lagging index returns `false` so the caller still catch-up scans new data files.
+pub(crate) async fn pk_index_has_no_hits(
+    catalog: &dyn Catalog,
+    cache: &CoveredCache,
+    table: &Table,
+    def: &IndexDefinition,
+    keys: &[Datum],
+    current_id: i64,
+) -> Result<bool> {
+    if def.synced_snapshot_id != Some(current_id) {
+        return Ok(false);
+    }
+    if keys.is_empty() {
+        return Ok(true);
+    }
+    let (pointers, _, overflow) = index_pointers(catalog, cache, table, def, keys, None).await?;
+    Ok(!overflow && pointers.is_empty())
+}
 
 /// [`lookup`]; with `with_positions` every output batch additionally carries
 /// `_file: Utf8` and `_pos: Int64` (the row's location in the current snapshot).

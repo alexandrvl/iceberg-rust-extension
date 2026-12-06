@@ -126,7 +126,9 @@ distributed key index.
 - **Partition spec:** `bucket(N, index_key)`, with N = 16 by default. A point lookup touches a
   single bucket.
 - **Sort order:** `index_key ASC`. Rows are buffered per bucket and sorted when that bucket is flushed
-  (comparison sort, default 4 MiB of buffered Arrow bytes). A flush that covers the new files is
+  (comparison sort, default 4 MiB of buffered Arrow bytes). Writers open together on the
+  shared-scan path also share a 64 MiB Arrow budget (`INDEX_WRITE_BUFFER_BYTES / N`), so three
+  indexes flush at ~21 MiB each instead of 64 MiB each. A flush that covers the new files is
   globally ordered by `index_key`. Older files are not assumed to be globally sorted.
 - **Lookup:** bucket-filtered row selection on the index files (`index_key IN (...)`), pruned by
   manifests and, when the file has a column index, by Iceberg's page selection. It is not a
@@ -410,7 +412,10 @@ The crate writes:
    `INDEX_BUCKET_FILE_LIMIT` (8) files is rewritten in that same index snapshot: its rows are
    copied as the same `(file_path, pos)` pointers and the old files are removed. A bucket at or
    under 8 files is left as it is, apart from the new file this commit adds. The next lookup
-   reads the folded files without waiting for a background compaction commit.
+   reads the folded files without waiting for a background compaction commit. When the new
+   files are already on disk, each file is opened once and up to two index writers flush at
+   once (`INDEX_WRITE_CONCURRENCY`). Close is one writer at a time. The tap path (rows still
+   in memory) stays sequential and drops the tapped batches after the last index.
 5. **Build the snapshot.** `SnapshotBuilder` writes the data and delete manifests (rewriting any
    delete manifest whose DVs were replaced) and the manifest list (with v3 row lineage). It adds
    summary totals and emits `AddSnapshot` and `SetSnapshotRef(main)` with the requirements
@@ -693,7 +698,7 @@ local filesystem.
 | 3. MoR + commits | snapshot builder, DV/position-delete writer, swap and REST committers, `RowMutator`, SQL DML | `tests/mutate.rs`, `tests/sql.rs` |
 | 4. Maintenance | data/index compaction with remap, expiry, orphan files | `tests/maintenance.rs` |
 | REST | create/lookup/DML/compaction on a real REST catalog (skipped without `ICEBERG_REST_URI`) | `tests/rest_catalog.rs` |
-| Server | optional HTTP key lookup, full-row append / merge-on-read / merge-on-write, index list and refresh, static bearer allowlist | `tests/server.rs`, write cases in `tests/mutate.rs` |
+| Server | optional HTTP key lookup, full-row append / merge-on-read / merge-on-write, index list and refresh, static bearer allowlist. Append and merge-on-read group-commit; a per-table lock serializes `write_rows`. Insert-only MoR skips the data plan when the synced PK index has no pointers. | `tests/server.rs`, write cases in `tests/mutate.rs` |
 
 The tests cover:
 - lookup compared with a full scan, catch-up, a failed refresh not duplicating entries, and orphan
@@ -777,7 +782,8 @@ The tests cover:
   are not a ratio. On the read side, `aa = 'a'` (200 hits) AND `id = 8` on 400 rows / 8 files
   probed both indexes and point-read 1 row (`index_us` 10,620, `point_read_us` 487). The same
   shape with the unique column ordered first probed one index. A one-column lookup still probes
-  one index.
+  one index. Shared-scan multi-index writes split a 64 MiB Arrow budget across open writers and
+  overlap at most two Parquet PUTs; close and the tap path stay one writer at a time.
 
 ### Still open
 - `DELETE` / `UPDATE` still use one index. A wide `AND` point-reads that index's hits and filters
@@ -810,8 +816,8 @@ The tests cover:
 - Manifest bin-pack is off unless `SnapshotBuilder::with_manifest_binpack` is set. When on, it
   packs only a manifest list longer than 30, and only manifests under 1,000 entries that share
   content type and partition spec, and only in groups of two or more.
-- Append group commit is off unless `group_commit_linger_ms` is set (20 ms is the enable value).
-  `group_commit_max_batch_rows` defaults to 50,000. Merge writes stay one request per commit.
+- Merge-on-write is never grouped. Two merge-on-read requests in one linger window that share
+  a primary key fail the group (`duplicate primary key`).
 - Point reads still coalesce with the existing 1 MiB reader. Deletes are not buffered across commits.
 - Orphan-file listing for object stores needs a user-supplied `FileLister`.
 - Compaction output is not binned by partition.

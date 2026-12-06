@@ -1121,6 +1121,20 @@ async fn write_rows_merge_on_read(version: FormatVersion, fmt: DataFileFormat) {
     assert!(formats.iter().all(|f| *f == fmt), "{formats:?}");
 }
 
+async fn write_rows_merge_on_read_insert_only_matches_scan(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    let m = mutator(&env);
+    let batch = id_batch(&env, &[(8, "user8@example.com", 80), (9, "user9@example.com", 90)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap();
+    assert!(o.index_entries > 0, "{o:?}");
+    assert_eq!(o.rows, 2);
+    let expect = vec![(0, 0), (1, 10), (2, 20), (3, 30), (8, 80), (9, 90)];
+    assert_eq!(scan_ids(&env, None).await, expect);
+    assert_eq!(lookup_ids(&env, &[0, 1, 2, 3, 8, 9]).await, scan_ids(&env, Some(&[0, 1, 2, 3, 8, 9])).await);
+}
+
 async fn write_rows_merge_on_write(version: FormatVersion) {
     let env = setup(version).await;
     append(&env, 0..4, 10).await;
@@ -1159,6 +1173,7 @@ async fn write_rows_lagging_index_is_not_advanced(version: FormatVersion) {
 async fn write_rows_v2() {
     write_rows_append_matches_scan(FormatVersion::V2).await;
     write_rows_merge_on_read(FormatVersion::V2, DataFileFormat::Parquet).await;
+    write_rows_merge_on_read_insert_only_matches_scan(FormatVersion::V2).await;
     write_rows_merge_on_write(FormatVersion::V2).await;
     write_rows_lagging_index_is_not_advanced(FormatVersion::V2).await;
 }
@@ -1167,6 +1182,7 @@ async fn write_rows_v2() {
 async fn write_rows_v3() {
     write_rows_append_matches_scan(FormatVersion::V3).await;
     write_rows_merge_on_read(FormatVersion::V3, DataFileFormat::Puffin).await;
+    write_rows_merge_on_read_insert_only_matches_scan(FormatVersion::V3).await;
     write_rows_merge_on_write(FormatVersion::V3).await;
     write_rows_lagging_index_is_not_advanced(FormatVersion::V3).await;
 }

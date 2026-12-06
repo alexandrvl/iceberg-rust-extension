@@ -93,9 +93,9 @@ first and intersects when that side is wide. One `OR` across indexed columns uni
 ### HTTP server
 
 `iceberg-rest-server` (feature `server`) answers key lookups and full-row writes for tables named
-in a YAML file. It does not create the table or the index. Appends to one table can share a commit
-when `group_commit_linger_ms` is non-zero (default 0). `group_commit_max_batch_rows` defaults to
-50000. Merge modes stay one request per commit. See
+in a YAML file. It does not create the table or the index. Appends and merge-on-read writes to one
+table can share a commit when `group_commit_linger_ms` is non-zero (default 0).
+`group_commit_max_batch_rows` defaults to 50000. Merge-on-write stays one request per commit. See
 [docs/REST_SERVICE_GUIDE.md](docs/REST_SERVICE_GUIDE.md) and [config.example.yaml](config.example.yaml).
 
 ```sh

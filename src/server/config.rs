@@ -50,11 +50,12 @@ pub struct ServerSection {
     pub max_json_bytes: usize,
     #[serde(default = "default_rows")]
     pub max_rows: usize,
-    /// How long the first append of a group waits for more requests. `0` commits alone
-    /// unless another request is already queued. `20` is the value to set when enabling.
+    /// How long the first append or merge-on-read of a group waits for more requests.
+    /// `0` commits alone unless another request of the same mode is already queued.
+    /// `20` is the value to set when enabling.
     #[serde(default)]
     pub group_commit_linger_ms: u64,
-    /// Incoming rows that may share one append commit.
+    /// Incoming rows that may share one append or merge-on-read commit.
     #[serde(default = "default_group_rows")]
     pub group_commit_max_batch_rows: u64,
 }

@@ -51,19 +51,26 @@ pub async fn write(
         WriteMode::MergeOnRead | WriteMode::MergeOnWrite => section.primary_key.as_ref().and_then(|cols| cols.first().map(String::as_str)),
     };
     let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
-    let outcome = if mode == WriteMode::Append {
-        let commit_state = Arc::clone(&state);
-        let ident = ident.clone();
-        state
-            .groups
-            .append(&key, rows, batches, move |all| {
-                let commit_state = Arc::clone(&commit_state);
-                let ident = ident.clone();
-                async move { commit_state.mutator.write_rows(&ident, WriteMode::Append, None, all).await }
-            })
-            .await?
-    } else {
-        state.mutator.write_rows(&ident, mode, primary_key, batches).await?
+    let pk = primary_key.map(str::to_string);
+    let outcome = match mode {
+        WriteMode::Append | WriteMode::MergeOnRead => {
+            let commit_state = Arc::clone(&state);
+            let ident = ident.clone();
+            let pk = pk.clone();
+            state
+                .groups
+                .submit(&key, mode, rows, batches, move |all| {
+                    let commit_state = Arc::clone(&commit_state);
+                    let ident = ident.clone();
+                    let pk = pk.clone();
+                    async move { commit_state.mutator.write_rows(&ident, mode, pk.as_deref(), all).await }
+                })
+                .await?
+        }
+        WriteMode::MergeOnWrite => {
+            let _gate = state.write_locks.acquire(&key).await;
+            state.mutator.write_rows(&ident, mode, pk.as_deref(), batches).await?
+        }
     };
     if outcome.snapshot_id.is_some() {
         super::super::state::schedule_index_compaction(&state, &loaded, &ident);

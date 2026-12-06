@@ -386,6 +386,43 @@ async fn appends_share_one_snapshot_when_linger_is_set() {
 }
 
 #[tokio::test]
+async fn merge_on_read_share_one_snapshot_when_linger_is_set() {
+    let env = setup().await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    mgr.create_index(
+        &env.ident,
+        "idx_id",
+        "id",
+        CreateIndexOptions {
+            buckets: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    append(&env, &[1]).await;
+    mgr.refresh_index(&env.ident, "idx_id").await.unwrap();
+    let app = shared_app(
+        &env,
+        config_with(
+            "group_commit_linger_ms: 20\n  group_commit_max_batch_rows: 50000",
+            "write_mode: merge_on_read\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    );
+    let before = snapshots(&env).await;
+    let (a, b) = tokio::join!(
+        post(&app, json!({"records":[{"id":1,"email":"a@example.com","amount":9}]})),
+        post(&app, json!({"records":[{"id":2,"email":"b@example.com","amount":2}]})),
+    );
+    assert_eq!(a["snapshot_id"], b["snapshot_id"], "{a} {b}");
+    assert_eq!(a["rows_affected"], 1);
+    assert_eq!(b["rows_affected"], 1);
+    assert_eq!(snapshots(&env).await, before + 1);
+    let got = scan_ids(&env, &[1, 2]).await;
+    assert_eq!(got, vec![(1, 9), (2, 2)], "{got:?}");
+}
+
+#[tokio::test]
 async fn linger_zero_appends_commit_separately() {
     let env = setup().await;
     let app = shared_app(

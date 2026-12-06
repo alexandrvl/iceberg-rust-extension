@@ -15,7 +15,9 @@
 //!    `(file_path, pos)`). A bucket at or under the limit is left in place. Deleted rows need
 //!    no index change: their pointers are filtered by the delete files at lookup time and
 //!    purged by index compaction. Indexes that lag behind are left alone; lookups serve the
-//!    new files through catch-up.
+//!    new files through catch-up. Several indexes on the shared-scan path share a 64 MiB
+//!    Arrow buffer budget and at most two overlapping PUTs; the in-memory tap path stays
+//!    one writer at a time and drops the tapped rows after the last index.
 //!
 //! Commit order with a non-atomic committer: index tables first, base table last. If the
 //! base commit fails, the index tables only hold pointers into files that never became live,
@@ -49,8 +51,8 @@ use crate::arrow_util::{conform, field_id, to_string_array};
 use crate::commit::{TableChange, TableCommitter, is_conflict};
 use crate::delete_writer::{FileDeletes, write_deletes_cached};
 use crate::error::{ext, feature, invalid, unexpected};
-use crate::manager::{IndexEntryWriter, WrittenIndex};
-use crate::query::{CoveredCache, IndexCombine, IndexProbe, OUT_FILE, OUT_POS, lookup_impl, normalize_file_col};
+use crate::manager::{INDEX_WRITE_CONCURRENCY, IndexEntryWriter, WrittenIndex, index_write_budget};
+use crate::query::{CoveredCache, IndexCombine, IndexProbe, OUT_FILE, OUT_POS, lookup_impl, normalize_file_col, pk_index_has_no_hits};
 use crate::rebase::{AttemptErr, CommitSeed, IndexSeed};
 use crate::registry::{self, IndexDefinition};
 use crate::schema::check_indexable;
@@ -58,7 +60,7 @@ use crate::snapshot::{DeleteFileKey, SnapshotBuilder};
 use crate::tap::{ClosedTap, DataTap, index_slices};
 
 /// How [`RowMutator::write_rows`] applies a batch of full rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteMode {
     /// Append every row as a new data file.
@@ -295,14 +297,17 @@ impl RowMutator {
             return Err(invalid(format!("column {pk} is not a primitive")).into());
         };
         check_indexable(&field.field_type)?;
-        if registry::find_index_for_column(table.metadata(), pk)?.is_none() {
-            return Err(invalid("index_required").into());
-        }
+        let def = registry::find_index_for_column(table.metadata(), pk)?.ok_or_else(|| invalid("index_required"))?;
         let key_type = field.field_type.as_ref();
         let keys = collect_keys(&batches, pk, key_type)?;
         let Some(current_id) = current else {
             return self.commit_appended(&table, None, &indexes, batches, rows).await;
         };
+        // Synced PK index with no pointers: every key is new. Skip the data-file plan and
+        // point-read; the index probe already opened only the buckets those keys hash to.
+        if pk_index_has_no_hits(self.catalog.as_ref(), &self.cache, &table, &def, &keys, current_id).await? {
+            return self.commit_appended(&table, Some(current_id), &indexes, batches, rows).await;
+        }
 
         let selection = Selection::Keys {
             column: pk.to_string(),
@@ -485,10 +490,11 @@ impl RowMutator {
         for batch in batches {
             tap.write(batch).await?;
         }
-        let closed = tap.close().await?;
+        let mut closed = tap.close().await?;
+        let files = closed.files.clone();
         let mut snap = SnapshotBuilder::new(table);
         let new_id = snap.snapshot_id();
-        snap.add_data_files(table.metadata().default_partition_spec_id(), closed.files.clone());
+        snap.add_data_files(table.metadata().default_partition_spec_id(), files.clone());
         // Indexing `synced_snapshot_id == None` is safe only when this commit creates the
         // first snapshot: those indexes cover no earlier files. A later lag stays on catch-up.
         let sync = match current {
@@ -503,8 +509,8 @@ impl RowMutator {
             sync,
             indexes,
             snap,
-            &closed.files,
-            Some(&closed),
+            &files,
+            Some(&mut closed),
         )
         .await?;
         Ok(WriteOutcome {
@@ -634,7 +640,7 @@ impl RowMutator {
         snap.add_delete_files(written.added).remove_delete_files(written.removed);
 
         // 3. New rows were streamed into the tap as each matched batch arrived.
-        let closed = match tap {
+        let mut closed = match tap {
             Some(tap) => Some(tap.close().await?),
             None => None,
         };
@@ -644,7 +650,7 @@ impl RowMutator {
 
         // 4. Index maintenance + commit.
         let new_id = snap.snapshot_id();
-        let new_files = closed.as_ref().map(|c| c.files.as_slice()).unwrap_or(&[]);
+        let files = closed.as_ref().map(|c| c.files.clone()).unwrap_or_default();
         let index_entries = commit_seeded(
             self.catalog.as_ref(),
             self.committer.as_ref(),
@@ -652,8 +658,8 @@ impl RowMutator {
             IndexSync::At(current.snapshot_id()),
             &indexes,
             snap,
-            new_files,
-            closed.as_ref(),
+            &files,
+            closed.as_mut(),
         )
         .await
         .map_err(|mut err| {
@@ -846,7 +852,7 @@ pub(crate) async fn commit_with_indexes(
     indexes: &BTreeMap<String, IndexDefinition>,
     snap: SnapshotBuilder<'_>,
     new_files: &[DataFile],
-    tapped: Option<&ClosedTap>,
+    tapped: Option<&mut ClosedTap>,
 ) -> Result<u64> {
     commit_seeded(catalog, committer, table, sync, indexes, snap, new_files, tapped)
         .await
@@ -862,7 +868,7 @@ async fn commit_seeded(
     indexes: &BTreeMap<String, IndexDefinition>,
     mut snap: SnapshotBuilder<'_>,
     new_files: &[DataFile],
-    tapped: Option<&ClosedTap>,
+    mut tapped: Option<&mut ClosedTap>,
 ) -> std::result::Result<u64, AttemptErr> {
     let new_seq = snap.sequence_number();
     let new_id = snap.snapshot_id();
@@ -885,7 +891,7 @@ async fn commit_seeded(
             catalog.load_table(&ident).await
         }))
         .await?;
-        let written = match tapped {
+        let written = match tapped.as_mut() {
             Some(closed) => index_from_tap(&advancing, &tables, closed, new_seq).await?,
             None => index_new_files_all(table, &advancing, &tables, new_files, new_seq).await?,
         };
@@ -1008,7 +1014,9 @@ pub(crate) async fn write_data_files(table: &Table, batches: Vec<RecordBatch>) -
     }
 }
 
-async fn index_from_tap(defs: &[IndexDefinition], index_tables: &[Table], closed: &ClosedTap, seq: i64) -> Result<Vec<WrittenIndex>> {
+async fn index_from_tap(defs: &[IndexDefinition], index_tables: &[Table], closed: &mut ClosedTap, seq: i64) -> Result<Vec<WrittenIndex>> {
+    // Sequential on purpose: the tap already holds every new row. Overlapping writers would
+    // stack N bucket buffers on that heap. One writer at a time, full 64 MiB budget.
     let mut out = Vec::with_capacity(defs.len());
     for (def, index_table) in defs.iter().zip(index_tables) {
         let (mut writer, fold) = IndexEntryWriter::open_folding(index_table).await?;
@@ -1017,6 +1025,7 @@ async fn index_from_tap(defs: &[IndexDefinition], index_tables: &[Table], closed
         }
         out.push(writer.close_folded(fold).await?);
     }
+    closed.streams.clear();
     Ok(out)
 }
 
@@ -1033,11 +1042,17 @@ fn column_of(batch: &RecordBatch, id: i32) -> Result<ArrayRef> {
 
 /// Index entries for freshly written data files. Each file is opened once and every indexed
 /// key column is projected from that read. The row ordinal in the file is the position.
+///
+/// Writers share [`crate::manager::INDEX_WRITE_BUFFER_BYTES`]. Up to
+/// [`INDEX_WRITE_CONCURRENCY`] `write_with` calls (and their PUTs) run at once. `close` is
+/// one writer at a time so sort copies do not stack.
 async fn index_new_files_all(base: &Table, defs: &[IndexDefinition], index_tables: &[Table], files: &[DataFile], seq: i64) -> Result<Vec<WrittenIndex>> {
+    let budget = index_write_budget(defs.len());
+    let flush_gate = Arc::new(tokio::sync::Semaphore::new(INDEX_WRITE_CONCURRENCY));
     let mut writers = Vec::with_capacity(defs.len());
     let mut folds = Vec::with_capacity(defs.len());
     for index_table in index_tables {
-        let (writer, fold) = IndexEntryWriter::open_folding(index_table).await?;
+        let (writer, fold) = IndexEntryWriter::open_folding_with(index_table, budget, Some(flush_gate.clone())).await?;
         writers.push(writer);
         folds.push(fold);
     }
@@ -1070,11 +1085,7 @@ async fn index_new_files_all(base: &Table, defs: &[IndexDefinition], index_table
                 continue;
             }
             let (paths, positions, seqs) = crate::arrow_util::repeated_pointer_columns(f.file_path(), pos, n, seq)?;
-            for (writer, def) in writers.iter_mut().zip(defs) {
-                let key = column_of(&batch, def.column_field_id)?;
-                let includes = def.included.iter().map(|c| column_of(&batch, c.field_id)).collect::<Result<Vec<_>>>()?;
-                writer.write_with(&key, paths.clone(), positions.clone(), seqs.clone(), &includes).await?;
-            }
+            feed_index_writers(&mut writers, defs, &batch, paths, positions, seqs).await?;
             pos += n as i64;
         }
     }
@@ -1083,6 +1094,42 @@ async fn index_new_files_all(base: &Table, defs: &[IndexDefinition], index_table
         out.push(writer.close_folded(fold).await?);
     }
     Ok(out)
+}
+
+async fn feed_index_writers(
+    writers: &mut [IndexEntryWriter],
+    defs: &[IndexDefinition],
+    batch: &RecordBatch,
+    paths: ArrayRef,
+    positions: ArrayRef,
+    seqs: ArrayRef,
+) -> Result<()> {
+    let jobs = defs
+        .iter()
+        .map(|def| {
+            let key = column_of(batch, def.column_field_id)?;
+            let includes = def.included.iter().map(|c| column_of(batch, c.field_id)).collect::<Result<Vec<_>>>()?;
+            Ok((key, includes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut i = 0;
+    while i < writers.len() {
+        if i + 1 < writers.len() {
+            let (left, right) = writers[i..].split_at_mut(1);
+            let (k0, inc0) = &jobs[i];
+            let (k1, inc1) = &jobs[i + 1];
+            tokio::try_join!(
+                left[0].write_with(k0, paths.clone(), positions.clone(), seqs.clone(), inc0),
+                right[0].write_with(k1, paths.clone(), positions.clone(), seqs.clone(), inc1),
+            )?;
+            i += 2;
+        } else {
+            let (key, includes) = &jobs[i];
+            writers[i].write_with(key, paths.clone(), positions.clone(), seqs.clone(), includes).await?;
+            i += 1;
+        }
+    }
+    Ok(())
 }
 
 /// Primary-key values of `batches`. Nulls and duplicates are rejected.

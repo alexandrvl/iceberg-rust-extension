@@ -23,7 +23,7 @@ use iceberg_index_ext::commit::CatalogSwapCommitter;
 use iceberg_index_ext::mutate::UpdateFn;
 use iceberg_index_ext::query::{IndexCombine, IndexProbe};
 use iceberg_index_ext::registry::IndexDefinition;
-use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexedQuery, RowMutator, Selection};
+use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexedQuery, RowMutator, Selection, WriteMode};
 use parquet::file::properties::WriterProperties;
 
 struct Env {
@@ -309,6 +309,41 @@ async fn or_wider_than_the_union_cap_scans() {
     assert!(!r.stats.used_index, "{:?}", r.stats);
     assert!(r.stats.indexes_probed >= 1, "{:?}", r.stats);
     assert!(r.stats.scan_routed_files > 0, "{:?}", r.stats);
+}
+
+#[tokio::test]
+async fn three_indexes_merge_on_read_matches_scan() {
+    let env = setup().await;
+    append(&env, 0..400, 50).await;
+    create_on(&env, &[("idx_id", "id"), ("idx_email", "email"), ("idx_aa", "aa")]).await;
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema()).unwrap());
+    let ids = [8i64, 401];
+    let batch = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
+            Arc::new(StringArray::from(ids.iter().map(|i| format!("user{i}@example.com")).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(ids.iter().map(|i| band(*i).to_string()).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(ids.iter().map(|i| band(*i).to_string()).collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap();
+    let m = RowMutator::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())));
+    let o = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap();
+    assert_eq!(o.rows, 2);
+    assert_eq!(o.index_entries, 6, "two rows × three synced indexes: {o:?}");
+    let q = IndexedQuery::new(env.catalog.clone());
+    let id_keys = [Datum::long(8), Datum::long(401)];
+    let by_id = q.get_by_keys(&env.ident, "id", &id_keys, Some(&["id"])).await.unwrap();
+    let expect_id = scan_pred(&env, Reference::new("id").is_in(id_keys.clone())).await;
+    assert_eq!(ids_of(&by_id.batches), expect_id, "{:?}", by_id.stats);
+    assert!(by_id.stats.used_index, "{:?}", by_id.stats);
+    let email_keys = [Datum::string("user8@example.com"), Datum::string("user401@example.com")];
+    let by_email = q.get_by_keys(&env.ident, "email", &email_keys, Some(&["id"])).await.unwrap();
+    let expect_email = scan_pred(&env, Reference::new("email").is_in(email_keys.clone())).await;
+    assert_eq!(ids_of(&by_email.batches), expect_email, "{:?}", by_email.stats);
+    assert!(by_email.stats.used_index, "{:?}", by_email.stats);
 }
 
 #[tokio::test]
