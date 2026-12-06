@@ -1,7 +1,7 @@
 //! Phase 3: MoR DELETE / UPDATE with deletion vectors (v3) and position delete files (v2),
 //! index maintenance, stale pointers, conflicts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
@@ -10,7 +10,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::expr::Reference;
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::spec::{DataContentType, DataFileFormat, Datum, FormatVersion, NestedField, PrimitiveType, Schema, Type};
+use iceberg::spec::{DataContentType, DataFileFormat, Datum, FormatVersion, Literal, NestedField, PrimitiveLiteral, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -1235,6 +1235,255 @@ async fn write_rows_conflict_is_retried() {
     let all = scan_ids(&env, None).await;
     assert_eq!(all.iter().filter(|r| r.0 == 20).count(), 1);
     assert_eq!(all.len(), 21);
+}
+
+async fn index_id_with(env: &Env, buckets: u32) {
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_id", "id", CreateIndexOptions { buckets, ..Default::default() })
+        .await
+        .unwrap();
+}
+
+async fn append_one(env: &Env, id: i64) -> iceberg_index_ext::WriteOutcome {
+    let email = format!("user{id}@example.com");
+    let batch = id_batch(env, &[(id, &email, id * 10)]).await;
+    mutator(env).write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap()
+}
+
+async fn idx_id_table(env: &Env) -> Table {
+    let base = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_id").unwrap().unwrap();
+    env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap()
+}
+
+async fn index_data_files(env: &Env) -> BTreeSet<String> {
+    let idx = idx_id_table(env).await;
+    let tasks: Vec<_> = idx.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    tasks.iter().map(|t| t.data_file_path().to_string()).collect()
+}
+
+async fn index_files_by_bucket(env: &Env) -> BTreeMap<i32, BTreeSet<String>> {
+    let idx = idx_id_table(env).await;
+    let tasks: Vec<_> = idx.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut counts: BTreeMap<i32, BTreeSet<String>> = BTreeMap::new();
+    for task in &tasks {
+        let Some(partition) = task.partition() else { continue };
+        let Some(lit) = partition.fields().first().and_then(|f| f.as_ref()).and_then(Literal::as_primitive_literal) else {
+            continue;
+        };
+        let PrimitiveLiteral::Int(id) = lit else { continue };
+        counts.entry(id).or_default().insert(task.data_file_path().to_string());
+    }
+    counts
+}
+
+struct IndexSnap {
+    count: usize,
+    current: i64,
+}
+
+async fn index_snap(env: &Env) -> IndexSnap {
+    let idx = idx_id_table(env).await;
+    let meta = idx.metadata();
+    IndexSnap {
+        count: meta.snapshots().count(),
+        current: meta.current_snapshot_id().unwrap(),
+    }
+}
+
+async fn index_pointers(env: &Env) -> Vec<(String, i64)> {
+    let idx = idx_id_table(env).await;
+    let batches: Vec<RecordBatch> = idx
+        .scan()
+        .select(["file_path", "pos"])
+        .build()
+        .unwrap()
+        .to_arrow()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut v = Vec::new();
+    for b in &batches {
+        let files = b.column_by_name("file_path").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+        let pos = b.column_by_name("pos").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        for i in 0..b.num_rows() {
+            v.push((files.value(i).to_string(), pos.value(i)));
+        }
+    }
+    v.sort();
+    v
+}
+
+async fn assert_indexed_ids(env: &Env, ids: &[i64]) {
+    let q = IndexedQuery::new(env.catalog.clone());
+    let keys: Vec<Datum> = ids.iter().copied().map(Datum::long).collect();
+    let r = q.get_by_keys(&env.ident, "id", &keys, Some(&["id", "amount"])).await.unwrap();
+    assert!(r.stats.used_index, "{:?}", r.stats);
+    assert!(!r.stats.layout_scan, "{:?}", r.stats);
+    assert!(r.stats.point_read_files > 0, "{:?}", r.stats);
+    assert_eq!(r.stats.stale_pointers, 0, "{:?}", r.stats);
+    assert_eq!(rows(&r.batches), scan_ids(env, Some(ids)).await);
+}
+
+fn ids_in_bucket(buckets: u32, bucket: i32, n: usize) -> Vec<i64> {
+    let function = iceberg::transform::create_transform_function(&iceberg::spec::Transform::Bucket(buckets)).unwrap();
+    let mut out = Vec::new();
+    let mut id = 0i64;
+    while out.len() < n {
+        let datum = function.transform_literal(&Datum::long(id)).unwrap().unwrap();
+        let PrimitiveLiteral::Int(got) = datum.literal() else {
+            panic!("bucket transform");
+        };
+        if *got == bucket {
+            out.push(id);
+        }
+        id += 1;
+        assert!(id < 10_000, "ran out of ids for bucket {bucket}");
+    }
+    out
+}
+
+/// Nine writer commits leave 9 files. The next commit folds that bucket in the same index
+/// snapshot, and the following lookup reads the folded file. A merge-on-read that crosses the
+/// same limit still applies v2/v3 deletes.
+async fn writer_commit_folds_bucket_over_file_limit(version: FormatVersion, fmt: DataFileFormat) {
+    let env = setup(version).await;
+    index_id_with(&env, 1).await;
+    for id in 0..8 {
+        let o = append_one(&env, id).await;
+        assert_eq!(o.index_entries, 1, "id {id}: {o:?}");
+    }
+    let files8 = index_data_files(&env).await;
+    assert_eq!(files8.len(), 8, "{files8:?}");
+
+    let o = append_one(&env, 8).await;
+    assert_eq!(o.index_entries, 1, "{o:?}");
+    let files9 = index_data_files(&env).await;
+    assert_eq!(files9.len(), 9, "{files9:?}");
+    assert!(files8.iter().all(|p| files9.contains(p)), "8-file bucket was rewritten: {files9:?}");
+    let pointers9 = index_pointers(&env).await;
+    assert_eq!(pointers9.len(), 9, "{pointers9:?}");
+    let snap9 = index_snap(&env).await;
+    assert_eq!(snap9.count, 9);
+
+    let o = append_one(&env, 9).await;
+    assert_eq!(o.index_entries, 1, "{o:?}");
+    assert_eq!(o.attempts, 1, "{o:?}");
+    let files10 = index_data_files(&env).await;
+    assert_eq!(files10.len(), 1, "folded files: {files10:?}");
+    assert!(files10.iter().all(|p| !files9.contains(p)), "old index file still live: {files10:?}");
+    let idx = idx_id_table(&env).await;
+    let current = idx.metadata().current_snapshot().unwrap();
+    assert_eq!(idx.metadata().snapshots().count(), snap9.count + 1);
+    assert_eq!(current.parent_snapshot_id(), Some(snap9.current));
+    let pointers10 = index_pointers(&env).await;
+    assert_eq!(pointers10.len(), pointers9.len() + 1, "{pointers10:?}");
+    for pointer in &pointers9 {
+        assert!(pointers10.contains(pointer), "missing {pointer:?}");
+    }
+    let ids: Vec<i64> = (0..10).collect();
+    assert_indexed_ids(&env, &ids).await;
+    assert_eq!(scan_ids(&env, None).await.len(), 10);
+
+    for id in 10..18 {
+        append_one(&env, id).await;
+    }
+    let before_mor = index_data_files(&env).await;
+    assert_eq!(before_mor.len(), 9, "{before_mor:?}");
+    let snap = index_snap(&env).await;
+    let pointers = index_pointers(&env).await;
+
+    let batch = id_batch(&env, &[(0, "replaced@example.com", 999)]).await;
+    let o = mutator(&env)
+        .write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch])
+        .await
+        .unwrap();
+    assert_eq!(o.index_entries, 1, "{o:?}");
+    assert_eq!(o.attempts, 1, "{o:?}");
+    let after_mor = index_data_files(&env).await;
+    assert_eq!(after_mor.len(), 1, "{after_mor:?}");
+    assert!(after_mor.iter().all(|p| !before_mor.contains(p)), "old index file still live: {after_mor:?}");
+    let idx = idx_id_table(&env).await;
+    let current = idx.metadata().current_snapshot().unwrap();
+    assert_eq!(idx.metadata().snapshots().count(), snap.count + 1);
+    assert_eq!(current.parent_snapshot_id(), Some(snap.current));
+    let pointers_after = index_pointers(&env).await;
+    assert_eq!(pointers_after.len(), pointers.len() + 1, "{pointers_after:?}");
+    for pointer in &pointers {
+        assert!(pointers_after.contains(pointer), "missing {pointer:?}");
+    }
+    let ids: Vec<i64> = (0..18).collect();
+    assert_indexed_ids(&env, &ids).await;
+    assert_eq!(scan_ids(&env, Some(&[0])).await, vec![(0, 999)]);
+    assert_eq!(scan_ids(&env, None).await.len(), 18);
+    let formats = delete_file_formats(&env).await;
+    assert!(!formats.is_empty());
+    assert!(formats.iter().all(|f| *f == fmt), "{formats:?}");
+}
+
+#[tokio::test]
+async fn writer_commit_folds_bucket_over_file_limit_v2() {
+    writer_commit_folds_bucket_over_file_limit(FormatVersion::V2, DataFileFormat::Parquet).await;
+}
+
+#[tokio::test]
+async fn writer_commit_folds_bucket_over_file_limit_v3() {
+    writer_commit_folds_bucket_over_file_limit(FormatVersion::V3, DataFileFormat::Puffin).await;
+}
+
+/// A bucket at or under 8 files keeps its files when another bucket is folded in the same commit.
+async fn small_bucket_is_left_alone(version: FormatVersion) {
+    let env = setup(version).await;
+    index_id_with(&env, 2).await;
+    let fat: Vec<i64> = ids_in_bucket(2, 0, 10);
+    let small: Vec<i64> = ids_in_bucket(2, 1, 2);
+    for id in &small {
+        append_one(&env, *id).await;
+    }
+    for id in &fat[..9] {
+        append_one(&env, *id).await;
+    }
+    let before = index_files_by_bucket(&env).await;
+    assert_eq!(before.get(&0).map(BTreeSet::len), Some(9), "{before:?}");
+    assert_eq!(before.get(&1).map(BTreeSet::len), Some(2), "{before:?}");
+    let small_files = before.get(&1).cloned().unwrap();
+    let snap = index_snap(&env).await;
+    let pointers = index_pointers(&env).await;
+
+    let o = append_one(&env, fat[9]).await;
+    assert_eq!(o.index_entries, 1, "{o:?}");
+    assert_eq!(o.attempts, 1, "{o:?}");
+    let after = index_files_by_bucket(&env).await;
+    assert_eq!(after.get(&1).cloned().unwrap(), small_files, "small bucket was rewritten: {after:?}");
+    let fat_after = after.get(&0).cloned().unwrap_or_default();
+    assert_eq!(fat_after.len(), 1, "{after:?}");
+    assert!(fat_after.is_disjoint(before.get(&0).unwrap()), "fat bucket kept an old file: {after:?}");
+    let idx = idx_id_table(&env).await;
+    let current = idx.metadata().current_snapshot().unwrap();
+    assert_eq!(idx.metadata().snapshots().count(), snap.count + 1);
+    assert_eq!(current.parent_snapshot_id(), Some(snap.current));
+    let pointers_after = index_pointers(&env).await;
+    assert_eq!(pointers_after.len(), pointers.len() + 1);
+    for pointer in &pointers {
+        assert!(pointers_after.contains(pointer), "missing {pointer:?}");
+    }
+    let mut ids = fat.clone();
+    ids.extend_from_slice(&small);
+    ids.sort();
+    assert_indexed_ids(&env, &ids).await;
+    assert_eq!(scan_ids(&env, None).await.len(), ids.len());
+}
+
+#[tokio::test]
+async fn small_bucket_is_left_alone_v2() {
+    small_bucket_is_left_alone(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn small_bucket_is_left_alone_v3() {
+    small_bucket_is_left_alone(FormatVersion::V3).await;
 }
 
 async fn scan_notes(env: &Env, keys: &[&str]) -> Vec<(i64, i64, Option<String>)> {
