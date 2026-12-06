@@ -3,7 +3,9 @@
 //! * [`Maintenance::compact_index`] — rewrites an index table keeping only *live* entries:
 //!   pointers into files still live at the index's synced snapshot and not deleted there.
 //!   A bucket with more than [`INDEX_BUCKET_FILE_LIMIT`] files is rewritten even when every
-//!   entry is live.
+//!   entry is live. Writer commits fold a bucket over that limit into the same snapshot as
+//!   their new index rows; this pass still drops dead entries, and it still folds buckets
+//!   that grew through refresh rather than a writer commit.
 //!   Pointers are immutable, so an entry dead at the synced snapshot stays dead (a rollback
 //!   past it makes the index non-ancestral, which forces a rebuild anyway).
 //! * [`Maintenance::compact_data_files`] — rewrites base data files that carry deletes (and
@@ -55,9 +57,7 @@ const DELETE_RESOLVE_CONCURRENCY: usize = 16;
 /// Sibling index compactions and expirations polled at once. Each touches its own table.
 const INDEX_MAINT_CONCURRENCY: usize = 4;
 
-/// Rewrite an index when any bucket has more data files than this, even when every entry
-/// is still live. Compaction also reads at most this many index files at once.
-pub const INDEX_BUCKET_FILE_LIMIT: usize = 8;
+pub use crate::manager::INDEX_BUCKET_FILE_LIMIT;
 
 /// Result of [`Maintenance::compact_index`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

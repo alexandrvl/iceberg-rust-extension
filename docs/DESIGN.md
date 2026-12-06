@@ -406,7 +406,11 @@ The crate writes:
 3. **Write deletes:** DVs or position deletes for the old positions.
 4. **Update indexes.** Every index synced to the parent snapshot gets entries for the new rows, and
    its `synced_snapshot_id` moves forward in the same base commit. Lagging indexes are left alone;
-   catch-up and a later refresh cover them.
+   catch-up and a later refresh cover them. A bucket that already has more than
+   `INDEX_BUCKET_FILE_LIMIT` (8) files is rewritten in that same index snapshot: its rows are
+   copied as the same `(file_path, pos)` pointers and the old files are removed. A bucket at or
+   under 8 files is left as it is, apart from the new file this commit adds. The next lookup
+   reads the folded files without waiting for a background compaction commit.
 5. **Build the snapshot.** `SnapshotBuilder` writes the data and delete manifests (rewriting any
    delete manifest whose DVs were replaced) and the manifest list (with v3 row lineage). It adds
    summary totals and emits `AddSnapshot` and `SetSnapshotRef(main)` with the requirements
@@ -502,7 +506,9 @@ indexes collect dead entries.
   - **Pointer remap:** synced indexes get entries for the new files in the same commit.
 - **`compact_index`** rewrites the index table, keeping only entries that are live at the synced
   snapshot. Files with equality deletes keep all their entries. It makes no commit when nothing
-  is dead and no bucket has more than `INDEX_BUCKET_FILE_LIMIT` (8) files.
+  is dead and no bucket has more than `INDEX_BUCKET_FILE_LIMIT` (8) files. Writer commits fold
+  over-limit buckets themselves. This pass still drops dead entries, and it still folds buckets
+  that grew through refresh rather than a writer commit.
 - **`expire_snapshots`** refreshes all indexes first, then expires snapshots on the base and index
   tables. Any index whose synced snapshot disappeared is rebuilt.
 - **`remove_orphan_files`** deletes files under the base and index table locations that no
@@ -693,6 +699,8 @@ The tests cover:
 - lookup compared with a full scan, catch-up, a failed refresh not duplicating entries, and orphan
   index tables
 - deletes on v2 and v3, and the DV merge
+- a writer commit rewrites an index bucket that already has more than 8 files, in that same
+  snapshot, on v2 and v3; a bucket at or under 8 files is not rewritten
 - updates, including changes to the indexed column
 - a lagging index
 - conflict retry, and an applied commit that errored not being re-applied

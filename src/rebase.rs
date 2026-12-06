@@ -36,6 +36,10 @@ pub(crate) struct IndexSeed {
     pub ident: TableIdent,
     pub snapshot_id: i64,
     pub files: Vec<DataFile>,
+    /// Index files folded into `files`. A concurrent add or delete of one of these is not disjoint.
+    pub removed: Vec<String>,
+    /// New index rows in `files`, not rows copied from `removed`.
+    pub entries: u64,
     pub spec_id: i32,
     pub schema_id: i32,
     pub parent_snapshot_id: Option<i64>,
@@ -93,7 +97,8 @@ pub(crate) async fn can_rebase(catalog: &dyn Catalog, ident: &TableIdent, seed: 
         if index_table.metadata().current_schema_id() != index.schema_id {
             return Ok(false);
         }
-        let paths = index.files.iter().map(|f| f.file_path().to_string()).collect();
+        let mut paths: BTreeSet<String> = index.files.iter().map(|f| f.file_path().to_string()).collect();
+        paths.extend(index.removed.iter().cloned());
         if !snapshots_are_disjoint(&index_table, index.parent_snapshot_id, &paths).await? {
             return Ok(false);
         }
@@ -132,14 +137,19 @@ pub(crate) async fn rebase(catalog: &dyn Catalog, committer: &dyn TableCommitter
         if !index_covers_parent(&table, &def).await? {
             continue;
         }
-        if !landed && !index.files.is_empty() {
+        if !landed && (!index.files.is_empty() || !index.removed.is_empty()) {
             let index_table = catalog.load_table(&index.ident).await?;
             let mut isnap = SnapshotBuilder::new(&index_table);
-            isnap.add_data_files(index.spec_id, index.files.clone());
+            if !index.files.is_empty() {
+                isnap.add_data_files(index.spec_id, index.files.clone());
+            }
+            if !index.removed.is_empty() {
+                isnap.remove_data_files(index.removed.iter().cloned());
+            }
             index_changes.push(isnap.build().await?);
-            index_entries += index.files.iter().map(|f| f.record_count()).sum::<u64>();
+            index_entries += index.entries;
         } else if landed {
-            index_entries += index.files.iter().map(|f| f.record_count()).sum::<u64>();
+            index_entries += index.entries;
         }
         def.synced_snapshot_id = Some(new_id);
         def.synced_sequence_number = new_seq;

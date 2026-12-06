@@ -41,7 +41,7 @@ use iceberg::{Catalog, Result, Runtime, TableIdent};
 use crate::arrow_util::{conform, field_id, filter_by_keys, key_mask, to_string_array};
 use crate::deletes::{DeleteResolver, equality_field_ids, supports_point_read};
 use crate::error::{ext, invalid, unexpected};
-use crate::manager::{covered_files, synced_is_ancestor};
+use crate::manager::{INDEX_BUCKET_FILE_LIMIT, covered_files, synced_is_ancestor};
 use crate::point_reader::{MetadataCache, PointRead, PointReadOptions, ScanRouting, file_has_offset_index, read_positions_with, should_scan};
 use crate::registry::{self, IndexDefinition};
 use crate::schema::{COL_FILE, COL_KEY, COL_POS, FIELD_FILE, FIELD_KEY, FIELD_POS};
@@ -1939,8 +1939,7 @@ async fn pointers_from_tasks(
 }
 
 /// In-flight index files per lookup. Independent of the host CPU count.
-/// Matches [`crate::maintenance::INDEX_BUCKET_FILE_LIMIT`].
-const INDEX_SCAN_CONCURRENCY: usize = 8;
+const INDEX_SCAN_CONCURRENCY: usize = INDEX_BUCKET_FILE_LIMIT;
 
 /// One owned key vector per bucket, or `None` when a key cannot be bucketed and every
 /// index file must be read with the full set. The vectors are disjoint and their

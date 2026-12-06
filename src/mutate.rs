@@ -9,9 +9,13 @@
 //! 3. UPDATE only: writes the transformed rows as new data files;
 //! 4. for every index synced to the current snapshot, appends entries for the new rows to
 //!    the index table and advances `synced_snapshot_id` to the new snapshot in the *same*
-//!    base-table commit. Deleted rows need no index change: their pointers are filtered by
-//!    the delete files at lookup time and purged by index compaction. Indexes that lag
-//!    behind are left alone; lookups serve the new files through catch-up.
+//!    base-table commit. A bucket that already has more than
+//!    [`INDEX_BUCKET_FILE_LIMIT`](crate::manager::INDEX_BUCKET_FILE_LIMIT) files is rewritten
+//!    in that same index snapshot (the old files are removed; copied rows keep their
+//!    `(file_path, pos)`). A bucket at or under the limit is left in place. Deleted rows need
+//!    no index change: their pointers are filtered by the delete files at lookup time and
+//!    purged by index compaction. Indexes that lag behind are left alone; lookups serve the
+//!    new files through catch-up.
 //!
 //! Commit order with a non-atomic committer: index tables first, base table last. If the
 //! base commit fails, the index tables only hold pointers into files that never became live,
@@ -45,7 +49,7 @@ use crate::arrow_util::{conform, field_id, to_string_array};
 use crate::commit::{TableChange, TableCommitter, is_conflict};
 use crate::delete_writer::{FileDeletes, write_deletes_cached};
 use crate::error::{ext, feature, invalid, unexpected};
-use crate::manager::IndexEntryWriter;
+use crate::manager::{IndexEntryWriter, WrittenIndex};
 use crate::query::{CoveredCache, IndexCombine, IndexProbe, OUT_FILE, OUT_POS, lookup_impl, normalize_file_col};
 use crate::rebase::{AttemptErr, CommitSeed, IndexSeed};
 use crate::registry::{self, IndexDefinition};
@@ -892,21 +896,28 @@ async fn commit_seeded(
     let mut index_seeds = Vec::new();
     let mut produced = produced.into_iter();
     for mut def in advancing {
-        if let Some((index_table, (files, n))) = produced.next() {
-            index_entries += n;
-            if !files.is_empty() {
+        if let Some((index_table, written)) = produced.next() {
+            index_entries += written.entries;
+            if !written.files.is_empty() || !written.removed.is_empty() {
                 let mut isnap = SnapshotBuilder::new(&index_table);
                 let spec_id = index_table.metadata().default_partition_spec_id();
                 index_seeds.push(IndexSeed {
                     ident: index_table.identifier().clone(),
                     snapshot_id: isnap.snapshot_id(),
-                    files: files.clone(),
+                    files: written.files.clone(),
+                    removed: written.removed.clone(),
+                    entries: written.entries,
                     spec_id,
                     schema_id: index_table.metadata().current_schema_id(),
                     parent_snapshot_id: index_table.metadata().current_snapshot_id(),
                     def: def.clone(),
                 });
-                isnap.add_data_files(spec_id, files);
+                if !written.files.is_empty() {
+                    isnap.add_data_files(spec_id, written.files);
+                }
+                if !written.removed.is_empty() {
+                    isnap.remove_data_files(written.removed);
+                }
                 index_changes.push(isnap.build().await?);
             }
         }
@@ -997,14 +1008,14 @@ pub(crate) async fn write_data_files(table: &Table, batches: Vec<RecordBatch>) -
     }
 }
 
-async fn index_from_tap(defs: &[IndexDefinition], index_tables: &[Table], closed: &ClosedTap, seq: i64) -> Result<Vec<(Vec<DataFile>, u64)>> {
+async fn index_from_tap(defs: &[IndexDefinition], index_tables: &[Table], closed: &ClosedTap, seq: i64) -> Result<Vec<WrittenIndex>> {
     let mut out = Vec::with_capacity(defs.len());
     for (def, index_table) in defs.iter().zip(index_tables) {
-        let mut writer = IndexEntryWriter::new(index_table)?;
+        let (mut writer, fold) = IndexEntryWriter::open_folding(index_table).await?;
         for slice in index_slices(closed, seq, def)? {
             writer.write_with(&slice.key, slice.path, slice.positions, slice.seqs, &slice.includes).await?;
         }
-        out.push(writer.close().await?);
+        out.push(writer.close_folded(fold).await?);
     }
     Ok(out)
 }
@@ -1022,16 +1033,13 @@ fn column_of(batch: &RecordBatch, id: i32) -> Result<ArrayRef> {
 
 /// Index entries for freshly written data files. Each file is opened once and every indexed
 /// key column is projected from that read. The row ordinal in the file is the position.
-async fn index_new_files_all(
-    base: &Table,
-    defs: &[IndexDefinition],
-    index_tables: &[Table],
-    files: &[DataFile],
-    seq: i64,
-) -> Result<Vec<(Vec<DataFile>, u64)>> {
+async fn index_new_files_all(base: &Table, defs: &[IndexDefinition], index_tables: &[Table], files: &[DataFile], seq: i64) -> Result<Vec<WrittenIndex>> {
     let mut writers = Vec::with_capacity(defs.len());
+    let mut folds = Vec::with_capacity(defs.len());
     for index_table in index_tables {
-        writers.push(IndexEntryWriter::new(index_table)?);
+        let (writer, fold) = IndexEntryWriter::open_folding(index_table).await?;
+        writers.push(writer);
+        folds.push(fold);
     }
     for f in files {
         let input = base.file_io().new_input(f.file_path())?;
@@ -1071,8 +1079,8 @@ async fn index_new_files_all(
         }
     }
     let mut out = Vec::with_capacity(writers.len());
-    for writer in writers {
-        out.push(writer.close().await?);
+    for (writer, fold) in writers.into_iter().zip(folds) {
+        out.push(writer.close_folded(fold).await?);
     }
     Ok(out)
 }

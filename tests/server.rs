@@ -515,8 +515,8 @@ async fn index_files_per_bucket(env: &Env) -> Vec<usize> {
     sizes
 }
 
-/// Crossing the file limit schedules one compaction. A second commit while it runs does not
-/// start another, and a lookup in that window matches a scan.
+/// A fat index the writer does not fold still schedules one compaction. A second commit
+/// while it runs does not start another, and a lookup in that window matches a scan.
 #[tokio::test]
 async fn background_compaction_is_one_at_a_time() {
     use std::sync::atomic::Ordering;
@@ -539,6 +539,9 @@ async fn background_compaction_is_one_at_a_time() {
         append(&env, &[id]).await;
         mgr.refresh_index(&env.ident, "idx_id").await.unwrap();
     }
+    // The index lags this file, so the writes below do not fold the bucket themselves.
+    // Background compaction is what rewrites it.
+    append(&env, &[11]).await;
     let before = index_files_per_bucket(&env).await;
     assert!(before.iter().any(|n| *n > 8), "files per bucket = {before:?}");
 

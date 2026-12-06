@@ -1,6 +1,6 @@
 //! Index lifecycle: create, refresh (incremental LSM append), rebuild, drop.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
@@ -9,7 +9,7 @@ use futures::{StreamExt, TryStreamExt};
 use iceberg::arrow::{ArrowReaderBuilder, RecordBatchPartitionSplitter, schema_to_arrow_schema};
 use iceberg::metadata_columns::{RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS};
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{DataFile, DataFileFormat, PartitionKey, Schema, Struct};
+use iceberg::spec::{DataFile, DataFileFormat, Literal, PartitionKey, PrimitiveLiteral, Schema, Struct};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -22,7 +22,7 @@ use iceberg::{Catalog, Result, Runtime, TableCreation, TableIdent};
 use parquet::file::properties::WriterProperties;
 
 use crate::arrow_util::{conform, to_string_array};
-use crate::error::{ext, invalid};
+use crate::error::{ext, invalid, unexpected};
 use crate::registry::{self, DEFINITION_VERSION, DEFINITION_VERSION_COVERING, IncludedColumn, IndexDefinition};
 use crate::schema::{self, COL_FILE, COL_KEY, COL_POS, COL_SEQ};
 
@@ -35,6 +35,11 @@ pub const DEFAULT_BUCKETS: u32 = 16;
 
 /// Buffered Arrow bytes per index bucket before that bucket is sorted and flushed.
 pub const INDEX_BUCKET_FLUSH_BYTES: usize = 4 << 20;
+
+/// Rewrite a bucket once it already has more data files than this.
+/// Background compaction uses the same bound and still drops dead entries.
+/// A bucket with this many files or fewer is not rewritten.
+pub const INDEX_BUCKET_FILE_LIMIT: usize = 8;
 
 /// Options for [`IndexManager::create_index`].
 #[derive(Debug, Clone)]
@@ -393,6 +398,21 @@ async fn write_index_entries(
     writer.close().await
 }
 
+/// Files a writer commit removes because their bucket was folded into [`WrittenIndex::files`].
+pub(crate) struct FoldedBuckets {
+    pub removed: Vec<String>,
+    /// Rows copied from `removed`. Subtract from the writer's close count to get new entries.
+    pub rewritten: u64,
+}
+
+/// Index files produced for one table, including a fold of buckets already over
+/// [`INDEX_BUCKET_FILE_LIMIT`]. `entries` counts only rows that were not copied.
+pub(crate) struct WrittenIndex {
+    pub files: Vec<DataFile>,
+    pub removed: Vec<String>,
+    pub entries: u64,
+}
+
 /// Writes index rows. Each bucket is buffered, sorted on flush, and written with a column
 /// index. A file is globally ordered by `index_key` when one flush covers that bucket;
 /// a later flush of the same bucket can overlap, and readers fall back when page ranges do.
@@ -510,7 +530,10 @@ impl IndexEntryWriter {
         let Some(buf) = self.buckets.remove(key) else {
             return Ok(());
         };
-        let merged = arrow_select::concat::concat_batches(&buf.batches[0].schema(), &buf.batches).map_err(ext("concat index bucket"))?;
+        // Copied index rows are plain Utf8 / Int64. New rows use a dictionary path and a
+        // run-length sequence. Cast each batch before concat so a fold can mix the two.
+        let aligned = buf.batches.iter().map(|batch| conform(batch, &self.idx_arrow)).collect::<Result<Vec<_>>>()?;
+        let merged = arrow_select::concat::concat_batches(&aligned[0].schema(), &aligned).map_err(ext("concat index bucket"))?;
         let sorted = sort_by_key(&merged)?;
         let plain = conform(&sorted, &self.idx_arrow)?;
         self.entries += plain.num_rows() as u64;
@@ -524,6 +547,126 @@ impl IndexEntryWriter {
         }
         Ok((self.writer.close().await?, self.entries))
     }
+
+    /// Copy rows already stored in the index schema. Used to fold an existing bucket.
+    pub(crate) async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let batch = conform(batch, &self.idx_arrow)?;
+        let cols = batch.columns();
+        if cols.len() < 4 {
+            return Err(invalid("index schema is missing columns"));
+        }
+        let files = Arc::new(to_string_array(&cols[1])?);
+        let includes = cols[4..].to_vec();
+        self.write_with(&cols[0], files, cols[2].clone(), cols[3].clone(), &includes).await
+    }
+
+    /// Writer for `index_table` with every bucket that already has more than
+    /// [`INDEX_BUCKET_FILE_LIMIT`] files copied in. The caller's snapshot must drop
+    /// [`FoldedBuckets::removed`] and add [`Self::close_folded`]'s files together.
+    /// A bucket at or under the limit is left unread.
+    pub(crate) async fn open_folding(index_table: &Table) -> Result<(Self, FoldedBuckets)> {
+        let (tasks, removed) = buckets_over_limit(index_table).await?;
+        let mut writer = Self::new(index_table)?;
+        let rewritten = copy_index_tasks(index_table, tasks, &mut writer).await?;
+        Ok((writer, FoldedBuckets { removed, rewritten }))
+    }
+
+    /// Finish a writer opened by [`Self::open_folding`]. `entries` excludes copied rows.
+    pub(crate) async fn close_folded(self, fold: FoldedBuckets) -> Result<WrittenIndex> {
+        let (files, total) = self.close().await?;
+        if total < fold.rewritten {
+            return Err(unexpected(format!("index fold wrote {total} rows after copying {}", fold.rewritten)));
+        }
+        Ok(WrittenIndex {
+            files,
+            removed: fold.removed,
+            entries: total - fold.rewritten,
+        })
+    }
+}
+
+/// Tasks in buckets that already have more than [`INDEX_BUCKET_FILE_LIMIT`] files, and
+/// the paths the same snapshot must remove. Grouping matches `query::task_bucket_id`:
+/// one file split into several tasks counts once, and tasks with no single bucket id
+/// form one group.
+async fn buckets_over_limit(index_table: &Table) -> Result<(Vec<FileScanTask>, Vec<String>)> {
+    let Some(snapshot) = index_table.metadata().current_snapshot() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let names: Vec<String> = index_table
+        .metadata()
+        .current_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    let tasks: Vec<FileScanTask> = index_table
+        .scan()
+        .snapshot_id(snapshot.snapshot_id())
+        .select(names.iter().map(String::as_str))
+        .build()?
+        .plan_files()
+        .await?
+        .try_collect()
+        .await?;
+    let mut counts: HashMap<Option<i32>, HashSet<String>> = HashMap::new();
+    for task in &tasks {
+        counts.entry(task_bucket_id(task)).or_default().insert(task.data_file_path().to_string());
+    }
+    let fat: HashSet<Option<i32>> = counts
+        .into_iter()
+        .filter(|(_, files)| files.len() > INDEX_BUCKET_FILE_LIMIT)
+        .map(|(id, _)| id)
+        .collect();
+    if fat.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut removed = BTreeSet::new();
+    let mut out = Vec::new();
+    for task in tasks {
+        if fat.contains(&task_bucket_id(&task)) {
+            removed.insert(task.data_file_path().to_string());
+            out.push(task);
+        }
+    }
+    Ok((out, removed.into_iter().collect()))
+}
+
+fn task_bucket_id(task: &FileScanTask) -> Option<i32> {
+    let partition = task.partition()?;
+    let fields = partition.fields();
+    if fields.len() != 1 {
+        return None;
+    }
+    match fields[0].as_ref().and_then(Literal::as_primitive_literal) {
+        Some(PrimitiveLiteral::Int(id)) => Some(id),
+        _ => None,
+    }
+}
+
+async fn copy_index_tasks(index_table: &Table, tasks: Vec<FileScanTask>, writer: &mut IndexEntryWriter) -> Result<u64> {
+    if tasks.is_empty() {
+        return Ok(0);
+    }
+    let mut stream = ArrowReaderBuilder::new(index_table.file_io().clone(), Runtime::current())
+        .with_data_file_concurrency_limit(INDEX_BUCKET_FILE_LIMIT)
+        .build()
+        .read(futures::stream::iter(tasks.into_iter().map(Ok)).boxed())?
+        .stream();
+    let mut rows = 0u64;
+    while let Some(batch) = stream.try_next().await? {
+        let n = batch.num_rows() as u64;
+        if n == 0 {
+            continue;
+        }
+        writer.write_batch(&batch).await?;
+        rows += n;
+    }
+    Ok(rows)
 }
 
 fn sort_by_key(batch: &RecordBatch) -> Result<RecordBatch> {
