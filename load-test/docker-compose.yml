@@ -37,6 +37,9 @@ services:
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-secret}
       POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,${ROOT_CLIENT_ID:-root},${ROOT_CLIENT_SECRET:-s3cr3t}
       polaris.realm-context.realms: POLARIS
+      # Catalog access-token lifetime. Quarkus maps this name; the smallrye-jwt
+      # lifespan below does not. Default is PT1H, shorter than the 6h run.
+      polaris.authentication.token-broker.max-token-generation: PT8H
       quarkus.otel.sdk.disabled: "true"
       quarkus.smallrye-jwt.new-token.lifespan: "86400"
       JAVA_OPTS: "-Xmx2g -Xms512m"
