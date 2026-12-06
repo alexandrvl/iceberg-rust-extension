@@ -607,20 +607,38 @@ pub(crate) async fn lookup_impl(
                 if eq_ids.is_empty() {
                     let r = read_positions_with(table.file_io(), task.data_file_path(), task.file_size_in_bytes(), &positions, read_schema, opts).await?;
                     let r = match r {
-                        PointRead::Rows(b) if with_positions => PointRead::Rows(vec![attach_positions(read_schema, &b, task.data_file_path(), &positions)?]),
+                        PointRead::Rows(b, read_pos) if with_positions => {
+                            if read_pos.len() != positions.len() {
+                                return Err(unexpected(format!(
+                                    "point read of {} returned {} rows for {} positions",
+                                    task.data_file_path(),
+                                    read_pos.len(),
+                                    positions.len()
+                                )));
+                            }
+                            PointRead::Rows(vec![attach_positions(read_schema, &b, task.data_file_path(), &read_pos)?], read_pos)
+                        }
                         r => r,
                     };
                     return Ok::<_, iceberg::Error>((deleted.len(), r, task));
                 }
                 // Equality deletes: read the equality columns too, drop matching rows, then
-                // project back. Rows keep their positions, so `_file`/`_pos` stay exact.
+                // project back. `_pos` is the row number of the decoded row.
                 let ext_schema = with_fields(read_schema, full_arrow, &eq_ids);
                 let r = read_positions_with(table.file_io(), task.data_file_path(), task.file_size_in_bytes(), &positions, &ext_schema, opts).await?;
-                let b = match r {
-                    PointRead::Rows(b) => b,
+                let (b, read_pos) = match r {
+                    PointRead::Rows(b, read_pos) => (b, read_pos),
                     other => return Ok((deleted.len(), other, task)),
                 };
-                let mut b = attach_positions(&ext_schema, &b, task.data_file_path(), &positions)?;
+                if read_pos.len() != positions.len() {
+                    return Err(unexpected(format!(
+                        "point read of {} returned {} rows for {} positions",
+                        task.data_file_path(),
+                        read_pos.len(),
+                        positions.len()
+                    )));
+                }
+                let mut b = attach_positions(&ext_schema, &b, task.data_file_path(), &read_pos)?;
                 let before = b.num_rows();
                 for set in resolver.equality_deletes(&task, schema).await? {
                     let keep = set.keep_mask(&b, schema)?;
@@ -628,7 +646,7 @@ pub(crate) async fn lookup_impl(
                 }
                 let eq_deleted = before - b.num_rows();
                 let b = conform(&b, if with_positions { read_schema_x } else { read_schema })?;
-                Ok((deleted.len() + eq_deleted, PointRead::Rows(vec![b]), task))
+                Ok((deleted.len() + eq_deleted, PointRead::Rows(vec![b], vec![]), task))
             }
         })
         .buffer_unordered(POINT_READ_CONCURRENCY);
@@ -638,7 +656,7 @@ pub(crate) async fn lookup_impl(
     while let Some((deleted, read, task)) = outcomes.try_next().await? {
         stats.deleted_rows += deleted;
         match read {
-            PointRead::Rows(b) => {
+            PointRead::Rows(b, _) => {
                 stats.point_read_files += 1;
                 for b in b {
                     let b = recheck_probes(&b, &read_schema_x, &ready, combine)?;
@@ -2132,8 +2150,9 @@ fn with_position_fields(schema: &ArrowSchemaRef) -> ArrowSchemaRef {
     Arc::new(arrow_schema::Schema::new(fields))
 }
 
-/// Point-read rows (one per position, ascending) + `_file`/`_pos` columns.
-fn attach_positions(schema: &ArrowSchemaRef, batches: &[RecordBatch], path: &str, positions: &BTreeSet<i64>) -> Result<RecordBatch> {
+/// Point-read rows plus `_file`/`_pos`. `positions` is the parquet row number of each row, in
+/// the same order as the concatenated batches. That is the position a later delete must name.
+fn attach_positions(schema: &ArrowSchemaRef, batches: &[RecordBatch], path: &str, positions: &[i64]) -> Result<RecordBatch> {
     let b = arrow_select::concat::concat_batches(schema, batches).map_err(crate::error::ext("concat point reads"))?;
     if b.num_rows() != positions.len() {
         return Err(unexpected(format!(

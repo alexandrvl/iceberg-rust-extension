@@ -163,17 +163,23 @@ impl<'a> SnapshotBuilder<'a> {
                 return Err(invalid("add_delete_files got a data file"));
             }
         }
-        let operation = match (
-            self.added_data.is_empty(),
-            self.added_deletes.is_empty() && self.removed_deletes.is_empty(),
-            self.removed_data.is_empty(),
-        ) {
-            (false, true, true) => Operation::Append,
-            // Rewrite: data (and possibly the DVs of removed files) replaced, no rows changed.
-            (false, _, false) if self.added_deletes.is_empty() => Operation::Replace,
-            (true, _, true) => Operation::Delete,
-            (true, _, false) if self.added_deletes.is_empty() => Operation::Delete,
-            _ => Operation::Overwrite,
+        let no_files = self.added_data.is_empty() && self.added_deletes.is_empty() && self.removed_deletes.is_empty() && self.removed_data.is_empty();
+        let operation = if self.binpack && no_files {
+            // Manifest rewrite only: same live files, packed list.
+            Operation::Replace
+        } else {
+            match (
+                self.added_data.is_empty(),
+                self.added_deletes.is_empty() && self.removed_deletes.is_empty(),
+                self.removed_data.is_empty(),
+            ) {
+                (false, true, true) => Operation::Append,
+                // Rewrite: data (and possibly the DVs of removed files) replaced, no rows changed.
+                (false, _, false) if self.added_deletes.is_empty() => Operation::Replace,
+                (true, _, true) => Operation::Delete,
+                (true, _, false) if self.added_deletes.is_empty() => Operation::Delete,
+                _ => Operation::Overwrite,
+            }
         };
 
         let parent = meta.current_snapshot().cloned();

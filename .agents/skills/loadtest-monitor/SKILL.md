@@ -11,6 +11,7 @@ Automated procedure for monitoring, error diagnosis, remediation, and report val
 
 1. **Docker Compose Stack (Host Machine):**
    - The test containers (`seaweedfs`, `polaris`, `trino`, `iceberg-rest-server`, and `load-test-runner`) run directly on the **host**.
+   - Default `./run.sh` uses the query-scale overlay (`-f load-test/docker-compose.query-scale.yml`): `nginx` plus `iceberg-rest-query` (N replicas). Writes stay on `iceberg-rest-server`; lookups go through nginx. Use both compose files for `ps` / `logs` / `up` / `down` unless the run was `./run.sh --single`.
    - Container inspection (`docker compose ps`, `docker compose logs`, `docker stats`) and container lifecycle actions (`docker compose up`, `docker compose restart`, `docker compose down`) run on the **host**.
 
 2. **Remediation & Issue Fixing Sandbox (Multipass VM):**
@@ -48,6 +49,7 @@ Automated procedure for monitoring, error diagnosis, remediation, and report val
 docker compose -f load-test/docker-compose.yml ps
 ```
 - Ensure `seaweedfs`, `polaris`, `trino`, and `iceberg-rest-server` are healthy.
+- If nginx is present, it must be healthy too, and `iceberg-rest-query` replicas must be healthy. Writes must not be load-balanced onto query replicas.
 - If any service exited (e.g. exit 137 OOM or crash), check host container logs immediately:
   ```sh
   docker compose -f load-test/docker-compose.yml logs --tail 100 <service-name>
@@ -78,7 +80,8 @@ When a failure occurs, separate inspection (host) from remediation (Multipass VM
 |---|---|---|
 | **Exit code 137 (OOM)** | Memory starvation from JVM or unconstrained buffer | Adjust `JAVA_OPTS: "-Xmx2g"` in Polaris or `JAVA_TOOL_OPTIONS: "-Xmx3g"` in Trino. Restart container on host: `docker compose -f load-test/docker-compose.yml restart <service>`. |
 | **Connection Refused / Service Crash** | Container died | Inspect logs (`docker compose -f load-test/docker-compose.yml logs --tail 100 <service>`). Restart container on host. |
-| **Rust Code Bug / Panic** | Logic bug in `iceberg-rest-server` or `init` | **Fix in Multipass:**<br>1. Apply code fix.<br>2. Run `mp-env -c "cd ~/iceberg-rust-extension && CARGO_TARGET_DIR=~/target/iceberg-index-ext cargo check --all-features"` in the VM.<br>3. Run `mp-env -c "cd ~/iceberg-rust-extension && CARGO_TARGET_DIR=~/target/iceberg-index-ext cargo test --all-features"` in the VM.<br>4. Rebuild on host: `docker compose -f load-test/docker-compose.yml up -d --build iceberg-rest-server`. |
+| **Rust Code Bug / Panic** | Logic bug in `iceberg-rest-server` | **Fix in Multipass:**<br>1. Apply code fix.<br>2. Run `mp-env -c "cd ~/iceberg-rust-extension && CARGO_TARGET_DIR=~/target/iceberg-index-ext cargo check --all-features"` in the VM.<br>3. Run `mp-env -c "cd ~/iceberg-rust-extension && CARGO_TARGET_DIR=~/target/iceberg-index-ext cargo test --all-features"` in the VM.<br>4. Rebuild on host: `docker compose -f load-test/docker-compose.yml up -d --build iceberg-rest-server`. |
+| **Python soak / init failure** | Bug in `load-test/runner` (catalog init, index create, ingest) | Fix the Python files. Rebuild on host: `docker compose -f load-test/docker-compose.yml up -d --build init-table load-test-runner`. Schema/index changes are `load-test/config/loadtest.yaml` (no image rebuild if the file is bind-mounted). |
 | **Catalog 409 Conflict storm** | Too many concurrent workers committing simultaneously | Check `CONCURRENCY` in `loadtest.env`; maintain at 4 workers with exponential backoff. Restart runner on host. |
 | **Interval gaps detected** | Inconsistent reading type or non-contiguous interval emission | Verify `r_type = READING_TYPES[cid % len(READING_TYPES)]` in `generator.py`. |
 | **Duplicate Surrogate Keys** | Multiple workers emitting same customer simultaneously | Ensure customer pool is strictly sharded across workers (`cust_start` to `cust_end`). |

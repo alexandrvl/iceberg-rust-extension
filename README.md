@@ -58,6 +58,10 @@ m.delete(&ident, Selection::Keys { column: "email".into(), keys }, None).await?;
 
 let maint = Maintenance::new(catalog.clone(), committer);
 maint.compact_data_files(&ident, DataCompactionOptions::default()).await?;
+maint.rewrite_manifests(&ident).await?;
+// The REST server can run this in the background (`server.optimize.enabled`). Clients do not call it.
+// Optional `optimize.auto_index` may create `auto_<column>` indexes from `/query` history.
+// `expire_interval_ms` expires snapshots (and local orphans) on the writer.
 maint.compact_index(&ident, "idx_email").await?;
 // Unreferenced files older than 3 days, in the base and index tables (local paths; implement
 // `FileLister` for object stores, since `FileIO` cannot list in iceberg 0.11).
@@ -93,7 +97,8 @@ first and intersects when that side is wide. One `OR` across indexed columns uni
 ### HTTP server
 
 `iceberg-rest-server` (feature `server`) answers key lookups and full-row writes for tables named
-in a YAML file. It does not create the table or the index. Appends and merge-on-read writes to one
+in a YAML file. It does not create the table. Indexes are created with
+`POST /v1/tables/{ns}/{table}/indexes`, or with `IndexManager` / SQL. Appends and merge-on-read writes to one
 table can share a commit when `group_commit_linger_ms` is non-zero (default 0).
 `group_commit_max_batch_rows` defaults to 50000. Merge-on-write stays one request per commit. See
 [docs/REST_SERVICE_GUIDE.md](docs/REST_SERVICE_GUIDE.md) and [config.example.yaml](config.example.yaml).
@@ -108,6 +113,8 @@ docker run --rm -p 8080:8080 \
 
 ```sh
 curl -s localhost:8080/health
+
+curl -s -H "Authorization: Bearer $ADMIN" localhost:8080/metrics
 
 curl -s -H "Authorization: Bearer $READ" -H 'content-type: application/json' \
   -d '{"column":"id","keys":[1,2],"select":["id","amount"]}' \
@@ -124,6 +131,10 @@ curl -s -H "Authorization: Bearer $WRITE" -H 'content-type: application/json' \
 curl -s -H "Authorization: Bearer $WRITE" -H 'content-type: application/json' \
   -d '{"mode":"merge_on_write","records":[{"id":9,"email":"n@example.com","amount":3}]}' \
   localhost:8080/v1/tables/analytics/clickstream/write
+
+curl -s -H "Authorization: Bearer $WRITE" -H 'content-type: application/json' \
+  -d '{"name":"idx_id","column":"id","buckets":16}' \
+  localhost:8080/v1/tables/analytics/clickstream/indexes
 ```
 
 A read token cannot write, and a write token cannot query. Admin tokens apply only to tables

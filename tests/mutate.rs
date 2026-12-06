@@ -21,7 +21,9 @@ use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_index_ext::commit::{CatalogSwapCommitter, TableChange, TableCommitter};
 use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
-use iceberg_index_ext::{CreateIndexOptions, DataCompactionOptions, IndexManager, IndexedQuery, Maintenance, RefreshOutcome, RowMutator, Selection, WriteMode};
+use iceberg_index_ext::{
+    CreateIndexOptions, DataCompactionOptions, IndexManager, IndexOrigin, IndexUse, IndexedQuery, Maintenance, RefreshOutcome, RowMutator, Selection, WriteMode,
+};
 use parquet::file::properties::WriterProperties;
 
 struct Env {
@@ -1156,6 +1158,45 @@ async fn write_rows_merge_on_write(version: FormatVersion) {
     assert_eq!(delete_count(&env).await, 0);
 }
 
+async fn write_rows_mor_across_two_files_keeps_replacements(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..4, 10).await;
+    append(&env, 4..8, 10).await;
+    index_id(&env).await;
+    assert_eq!(live_data_paths(&env).await.len(), 2);
+    let m = mutator(&env);
+    let batch = id_batch(
+        &env,
+        &[
+            (1, "replaced-a@example.com", 111),
+            (5, "replaced-b@example.com", 555),
+            (9, "new@example.com", 90),
+        ],
+    )
+    .await;
+    m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap();
+    let expect = vec![(0, 0), (1, 111), (2, 20), (3, 30), (4, 40), (5, 555), (6, 60), (7, 70), (9, 90)];
+    assert_eq!(scan_ids(&env, None).await, expect);
+    assert_eq!(lookup_ids(&env, &[1, 5, 9]).await, scan_ids(&env, Some(&[1, 5, 9])).await);
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut referenced = Vec::new();
+    for t in &tasks {
+        for d in t.deletes() {
+            if d.file_type == iceberg::spec::DataContentType::PositionDeletes {
+                referenced.push(d.referenced_data_file.clone());
+            }
+        }
+    }
+    if version == FormatVersion::V2 {
+        assert!(!referenced.is_empty(), "expected position deletes");
+        assert!(
+            referenced.iter().all(|r| r.is_some()),
+            "position deletes must name one data file: {referenced:?}"
+        );
+    }
+}
+
 async fn write_rows_lagging_index_is_not_advanced(version: FormatVersion) {
     let env = setup(version).await;
     append(&env, 0..4, 10).await;
@@ -1176,6 +1217,7 @@ async fn write_rows_v2() {
     write_rows_merge_on_read_insert_only_matches_scan(FormatVersion::V2).await;
     write_rows_merge_on_write(FormatVersion::V2).await;
     write_rows_lagging_index_is_not_advanced(FormatVersion::V2).await;
+    write_rows_mor_across_two_files_keeps_replacements(FormatVersion::V2).await;
 }
 
 #[tokio::test]
@@ -1185,6 +1227,7 @@ async fn write_rows_v3() {
     write_rows_merge_on_read_insert_only_matches_scan(FormatVersion::V3).await;
     write_rows_merge_on_write(FormatVersion::V3).await;
     write_rows_lagging_index_is_not_advanced(FormatVersion::V3).await;
+    write_rows_mor_across_two_files_keeps_replacements(FormatVersion::V3).await;
 }
 
 #[tokio::test]
@@ -1361,10 +1404,9 @@ fn ids_in_bucket(buckets: u32, bucket: i32, n: usize) -> Vec<i64> {
     out
 }
 
-/// Nine writer commits leave 9 files. The next commit folds that bucket in the same index
-/// snapshot, and the following lookup reads the folded file. A merge-on-read that crosses the
-/// same limit still applies v2/v3 deletes.
-async fn writer_commit_folds_bucket_over_file_limit(version: FormatVersion, fmt: DataFileFormat) {
+/// Writer commits append index files and do not fold a bucket that is already over the file
+/// limit. Index compaction does that rewrite. A merge-on-read past the limit still applies deletes.
+async fn writer_commit_does_not_fold_over_limit_bucket(version: FormatVersion, fmt: DataFileFormat) {
     let env = setup(version).await;
     index_id_with(&env, 1).await;
     for id in 0..8 {
@@ -1388,12 +1430,8 @@ async fn writer_commit_folds_bucket_over_file_limit(version: FormatVersion, fmt:
     assert_eq!(o.index_entries, 1, "{o:?}");
     assert_eq!(o.attempts, 1, "{o:?}");
     let files10 = index_data_files(&env).await;
-    assert_eq!(files10.len(), 1, "folded files: {files10:?}");
-    assert!(files10.iter().all(|p| !files9.contains(p)), "old index file still live: {files10:?}");
-    let idx = idx_id_table(&env).await;
-    let current = idx.metadata().current_snapshot().unwrap();
-    assert_eq!(idx.metadata().snapshots().count(), snap9.count + 1);
-    assert_eq!(current.parent_snapshot_id(), Some(snap9.current));
+    assert_eq!(files10.len(), 10, "writer commit folded the bucket: {files10:?}");
+    assert!(files9.iter().all(|p| files10.contains(p)), "writer commit removed an index file: {files10:?}");
     let pointers10 = index_pointers(&env).await;
     assert_eq!(pointers10.len(), pointers9.len() + 1, "{pointers10:?}");
     for pointer in &pointers9 {
@@ -1407,8 +1445,7 @@ async fn writer_commit_folds_bucket_over_file_limit(version: FormatVersion, fmt:
         append_one(&env, id).await;
     }
     let before_mor = index_data_files(&env).await;
-    assert_eq!(before_mor.len(), 9, "{before_mor:?}");
-    let snap = index_snap(&env).await;
+    assert_eq!(before_mor.len(), 18, "{before_mor:?}");
     let pointers = index_pointers(&env).await;
 
     let batch = id_batch(&env, &[(0, "replaced@example.com", 999)]).await;
@@ -1419,12 +1456,11 @@ async fn writer_commit_folds_bucket_over_file_limit(version: FormatVersion, fmt:
     assert_eq!(o.index_entries, 1, "{o:?}");
     assert_eq!(o.attempts, 1, "{o:?}");
     let after_mor = index_data_files(&env).await;
-    assert_eq!(after_mor.len(), 1, "{after_mor:?}");
-    assert!(after_mor.iter().all(|p| !before_mor.contains(p)), "old index file still live: {after_mor:?}");
-    let idx = idx_id_table(&env).await;
-    let current = idx.metadata().current_snapshot().unwrap();
-    assert_eq!(idx.metadata().snapshots().count(), snap.count + 1);
-    assert_eq!(current.parent_snapshot_id(), Some(snap.current));
+    assert_eq!(after_mor.len(), before_mor.len() + 1, "{after_mor:?}");
+    assert!(
+        before_mor.iter().all(|p| after_mor.contains(p)),
+        "merge-on-read folded the index: {after_mor:?}"
+    );
     let pointers_after = index_pointers(&env).await;
     assert_eq!(pointers_after.len(), pointers.len() + 1, "{pointers_after:?}");
     for pointer in &pointers {
@@ -1437,19 +1473,31 @@ async fn writer_commit_folds_bucket_over_file_limit(version: FormatVersion, fmt:
     let formats = delete_file_formats(&env).await;
     assert!(!formats.is_empty());
     assert!(formats.iter().all(|f| *f == fmt), "{formats:?}");
+
+    let ic = Maintenance::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())))
+        .compact_index(&env.ident, "idx_id")
+        .await
+        .unwrap();
+    assert!(ic.committed, "{ic:?}");
+    assert!(
+        index_data_files(&env).await.len() < after_mor.len(),
+        "index compaction did not rewrite the bucket"
+    );
+    assert_indexed_ids(&env, &ids).await;
+    assert_eq!(scan_ids(&env, Some(&[0])).await, vec![(0, 999)]);
 }
 
 #[tokio::test]
-async fn writer_commit_folds_bucket_over_file_limit_v2() {
-    writer_commit_folds_bucket_over_file_limit(FormatVersion::V2, DataFileFormat::Parquet).await;
+async fn writer_commit_does_not_fold_over_limit_bucket_v2() {
+    writer_commit_does_not_fold_over_limit_bucket(FormatVersion::V2, DataFileFormat::Parquet).await;
 }
 
 #[tokio::test]
-async fn writer_commit_folds_bucket_over_file_limit_v3() {
-    writer_commit_folds_bucket_over_file_limit(FormatVersion::V3, DataFileFormat::Puffin).await;
+async fn writer_commit_does_not_fold_over_limit_bucket_v3() {
+    writer_commit_does_not_fold_over_limit_bucket(FormatVersion::V3, DataFileFormat::Puffin).await;
 }
 
-/// A bucket at or under 8 files keeps its files when another bucket is folded in the same commit.
+/// A write into a fat bucket adds one index file and does not rewrite a small bucket.
 async fn small_bucket_is_left_alone(version: FormatVersion) {
     let env = setup(version).await;
     index_id_with(&env, 2).await;
@@ -1474,8 +1522,8 @@ async fn small_bucket_is_left_alone(version: FormatVersion) {
     let after = index_files_by_bucket(&env).await;
     assert_eq!(after.get(&1).cloned().unwrap(), small_files, "small bucket was rewritten: {after:?}");
     let fat_after = after.get(&0).cloned().unwrap_or_default();
-    assert_eq!(fat_after.len(), 1, "{after:?}");
-    assert!(fat_after.is_disjoint(before.get(&0).unwrap()), "fat bucket kept an old file: {after:?}");
+    assert_eq!(fat_after.len(), 10, "{after:?}");
+    assert!(before.get(&0).unwrap().is_subset(&fat_after), "write removed a fat-bucket file: {after:?}");
     let idx = idx_id_table(&env).await;
     let current = idx.metadata().current_snapshot().unwrap();
     assert_eq!(idx.metadata().snapshots().count(), snap.count + 1);
@@ -1500,6 +1548,83 @@ async fn small_bucket_is_left_alone_v2() {
 #[tokio::test]
 async fn small_bucket_is_left_alone_v3() {
     small_bucket_is_left_alone(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn shadow_index_is_maintained() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..20, 20).await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    mgr.create_index(
+        &env.ident,
+        "auto_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 4,
+            use_state: IndexUse::Shadow,
+            origin: IndexOrigin::Auto,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let o = append_one(&env, 99).await;
+    assert!(o.index_entries > 0, "{o:?}");
+    let q = IndexedQuery::new(env.catalog.clone());
+    let k = [Datum::string("user99@example.com")];
+    let r = q.get_by_keys(&env.ident, "email", &k, None).await.unwrap();
+    assert!(!r.stats.used_index, "{:?}", r.stats);
+    assert_eq!(r.num_rows(), 1);
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = iceberg_index_ext::registry::get_index(table.metadata(), "auto_email").unwrap().unwrap();
+    let forced = q.get_by_keys_on(&table, Some(&def), "email", &k, None).await.unwrap();
+    assert!(forced.stats.used_index, "{:?}", forced.stats);
+    assert_eq!(forced.num_rows(), 1);
+}
+
+#[tokio::test]
+async fn disabled_index_skipped_by_writers() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..10, 10).await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    mgr.create_index(
+        &env.ident,
+        "idx_id",
+        "id",
+        CreateIndexOptions {
+            buckets: 4,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    mgr.create_index(
+        &env.ident,
+        "auto_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 4,
+            use_state: IndexUse::Active,
+            origin: IndexOrigin::Auto,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    mgr.set_use_state(&env.ident, "auto_email", IndexUse::Disabled).await.unwrap();
+    let before_email = named_index_data_files(&env, "auto_email").await;
+    let o = append_one(&env, 99).await;
+    // One row, only the PK index is maintained. A second writer would have produced 2 entries.
+    assert_eq!(o.index_entries, 1, "{o:?}");
+    assert_eq!(named_index_data_files(&env, "auto_email").await, before_email);
+}
+
+async fn named_index_data_files(env: &Env, name: &str) -> usize {
+    let base = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = iceberg_index_ext::registry::get_index(base.metadata(), name).unwrap().unwrap();
+    let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
+    let tasks: Vec<_> = idx.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    tasks.iter().map(|t| t.data_file_path().to_string()).collect::<BTreeSet<_>>().len()
 }
 
 async fn scan_notes(env: &Env, keys: &[&str]) -> Vec<(i64, i64, Option<String>)> {

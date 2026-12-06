@@ -4,7 +4,8 @@
 //!   allows at most one DV per data file, so an existing DV is read, merged and its manifest
 //!   entry removed; positions from v2 positional delete files still referencing the data
 //!   file are merged too (readers may ignore those once a DV exists).
-//! * Format v2: one Parquet position delete file (`file_path`, `pos`, sorted) per partition.
+//! * Format v2: one sorted Parquet position delete file per data file, with
+//!   `referenced_data_file` set so it does not apply to other files in the partition.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -227,23 +228,30 @@ async fn write_position_delete_files(table: &Table, files: Vec<FileDeletes>) -> 
 
     let mut out = DeleteWrite::default();
     for ((partition, spec_id), (task, by_file)) in groups {
-        let name = format!("{}-pos-deletes.parquet", uuid::Uuid::new_v4());
-        let path = location(table, &task, &partition, &name)?;
-        let (paths, pos): (Vec<&str>, Vec<i64>) = by_file.iter().flat_map(|(f, ps)| ps.iter().map(move |p| (f.as_str(), *p))).unzip();
-        let batch = RecordBatch::try_new(
-            arrow.clone(),
-            vec![Arc::new(StringArray::from(paths)) as ArrayRef, Arc::new(Int64Array::from(pos)) as ArrayRef],
-        )
-        .map_err(ext("build position delete batch"))?;
-        let mut w = builder.build(table.file_io().new_output(&path)?).await?;
-        w.write(&batch).await?;
-        let referenced = (by_file.len() == 1).then(|| by_file.keys().next().unwrap().clone());
-        for mut b in w.close().await? {
-            b.content(DataContentType::PositionDeletes)
-                .partition(partition.clone())
-                .partition_spec_id(spec_id)
-                .referenced_data_file(referenced.clone());
-            out.added.push((b.build().map_err(ext("build position delete entry"))?, spec_id));
+        // One file per data file, with referenced_data_file set. A partition-scoped
+        // v2 delete (referenced_data_file unset) applies to every data file in the
+        // partition whose sequence number is <= the delete, including the replacement
+        // file written in the same snapshot. Readers then drop those rows at the
+        // positions named for other files, and compaction persists the loss.
+        for (data_path, positions) in by_file {
+            let name = format!("{}-pos-deletes.parquet", uuid::Uuid::new_v4());
+            let path = location(table, &task, &partition, &name)?;
+            let paths: Vec<&str> = positions.iter().map(|_| data_path.as_str()).collect();
+            let pos: Vec<i64> = positions.iter().copied().collect();
+            let batch = RecordBatch::try_new(
+                arrow.clone(),
+                vec![Arc::new(StringArray::from(paths)) as ArrayRef, Arc::new(Int64Array::from(pos)) as ArrayRef],
+            )
+            .map_err(ext("build position delete batch"))?;
+            let mut w = builder.build(table.file_io().new_output(&path)?).await?;
+            w.write(&batch).await?;
+            for mut b in w.close().await? {
+                b.content(DataContentType::PositionDeletes)
+                    .partition(partition.clone())
+                    .partition_spec_id(spec_id)
+                    .referenced_data_file(Some(data_path.clone()));
+                out.added.push((b.build().map_err(ext("build position delete entry"))?, spec_id));
+            }
         }
     }
     Ok(out)

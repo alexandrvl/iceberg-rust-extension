@@ -8,7 +8,8 @@
 //! | 4  | `data_sequence_number` | long             |
 //! | 5+ | included column names  | base column type |
 //!
-//! Partitioned by `bucket(N, index_key)`, sorted by `index_key`. Included columns are
+//! Partitioned by `bucket(N, index_key)`, sorted by `index_key`. The index table is always
+//! Iceberg format version 3, independent of the base table. Included columns are
 //! definition version 2: top-level primitives, nullability copied from the base field.
 //!
 //! A `(file_path, pos)` pointer is immutable (Iceberg data files are never modified), so

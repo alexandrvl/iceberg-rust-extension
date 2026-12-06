@@ -60,6 +60,7 @@ pub async fn query(
         .query
         .get_by_keys_on_with_limit(&loaded, def.as_ref(), &body.column, &keys, projection.as_deref(), Some(cap))
         .await?;
+    state.metrics.record_query(&format!("{ns}.{table}"), &body.column, &keys, &result.stats);
     let files_scanned = result.stats.point_read_files + result.stats.fallback_files + result.stats.scan_routed_files + result.stats.catchup_files;
     let micros = result.stats.plan_us + result.stats.index_us + result.stats.point_read_us + result.stats.data_scan_us;
     let rows = batches_to_json(&result.batches, cap)?;
@@ -70,6 +71,15 @@ pub async fn query(
             "files_scanned": files_scanned,
             "duration_ms": micros as f64 / 1000.0,
             "used_index": result.stats.used_index,
+            "plan_us": result.stats.plan_us,
+            "index_us": result.stats.index_us,
+            "point_read_us": result.stats.point_read_us,
+            "data_scan_us": result.stats.data_scan_us,
+            "plan_cached": result.stats.plan_cached,
+            "catchup_files": result.stats.catchup_files,
+            "layout_scan": result.stats.layout_scan,
+            "footer_hits": result.stats.footer_hits,
+            "footer_misses": result.stats.footer_misses,
         }
     })))
 }

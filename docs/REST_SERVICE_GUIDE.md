@@ -4,9 +4,9 @@
 Iceberg REST catalog protocol. The binary is built with `--features server` and does not include
 DataFusion.
 
-The table must already exist, and a merge write needs an index on the primary key
-(`IndexManager::create_index`, or SQL `CREATE INDEX`). Name that table in `tables`. The server
-does not create either.
+The table must already exist in the catalog. A merge write needs an index on the primary key.
+Create that index with `POST /v1/tables/{ns}/{table}/indexes`, `IndexManager::create_index`, or
+SQL `CREATE INDEX`. Name the table in `tables`. The server does not create tables.
 
 ## Config
 
@@ -54,17 +54,41 @@ memory.
 | `POST /v1/tables/{ns}/{table}/query` | read |
 | `GET /v1/tables/{ns}/{table}/indexes` | read |
 | `POST /v1/tables/{ns}/{table}/write` | write |
+| `POST /v1/tables/{ns}/{table}/indexes` | write |
 | `POST /v1/tables/{ns}/{table}/indexes/refresh` | write |
+| `GET /metrics` and `GET /v1/metrics` | any known token |
 
 Query body: `column`, `keys`, optional `select`, optional `limit`. The response `rows` array is
 capped at `min(limit, max_rows)`. `stats.matched_rows` is the lookup row count,
 `files_scanned` is point-read plus fallback plus scan-routed plus catch-up files, and
 `duration_ms` is those stages' microseconds converted to milliseconds. `used_index` is false
-when the lookup fell back to a scan.
+when the lookup fell back to a scan. Additive `stats` fields split that duration:
+`plan_us`, `index_us`, `point_read_us`, `data_scan_us`, plus `plan_cached`, `catchup_files`,
+`layout_scan`, `footer_hits`, and `footer_misses`.
+
+`GET /metrics` is Prometheus text format (`text/plain; version=0.0.4`). Histograms use seconds
+and a `table` label (`ns.table`). Write stages are `prepare`, `lock_wait`, `mutate`, and `total`
+on `iceberg_index_write_stage_duration_seconds`. Query stages are `plan`, `index`, `point_read`,
+`data_scan`, and `total` on `iceberg_index_query_stage_duration_seconds`. Counters cover
+conflicts, layout scans, footer cache hits/misses, optimizer runs/skips/failures, and index
+compaction. Scrape with a bearer token:
+
+```yaml
+scrape_configs:
+  - job_name: iceberg-index
+    metrics_path: /metrics
+    bearer_token_file: /etc/prometheus/iceberg_token
+    static_configs:
+      - targets: ["iceberg-rest-server:8080"]
+```
 
 Write body: optional `mode`, required `records` (a JSON array of objects). `rows_affected` is
 the incoming row count. `snapshot_id` is null when nothing was committed. An empty `records`
 array does not commit.
+
+Create-index body: required `name` and `column`, optional `buckets` (default 16), optional
+`included` (covering columns). The new index is `origin=user` and `use_state=active`. A name
+that already exists is `400`. The call holds the per-table write lock. Drop is not exposed.
 
 `POST /write` has no client idempotency store. Sending the same append again writes it again.
 The catalog commit still sends `RestCommitter`'s `Idempotency-Key` on its own retries.
@@ -77,6 +101,19 @@ mode. `group_commit_max_batch_rows` defaults to 50000. Each response keeps its o
 `merge_on_write` is never grouped. Different tables, and append vs merge-on-read, are not
 grouped together. A per-table lock still serializes commits so concurrent groups do not
 overlap. Auth and `allow_mode_override` are still decided per request.
+
+Background data compaction (`server.optimize`) is off unless `enabled: true`. It inspects
+file and delete counts (and recent `/query` `layout_scan` rate) **without** the write lock,
+then rewrites at most `max_files_per_pass` data files of **one partition** per commit,
+remapping indexes, under the same per-table lock. Skip ticks do not block ingest.
+`rewrite_manifests_plan_us` packs a long manifest list when cold `plan_us` is high.
+`expire_interval_ms` (default 0) refreshes indexes, expires old snapshots, and on local
+storage deletes orphans. Query replicas that share the writer YAML must set
+`ICEBERG_OPTIMIZE=false` and `ICEBERG_EXPIRE=false`. `/write` and `/query` JSON do not
+change. A write may wait on the lock while a compact pass commits. `optimize.auto_index`
+(default false) can create `auto_<column>` equality indexes from `/query` history as Shadow,
+promote them after a replay, and disable (not drop) them on regression. Primary-key indexes
+are never auto-created or auto-disabled.
 
 Binary column values in `records` follow arrow-json and are hexadecimal strings.
 

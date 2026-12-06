@@ -1,5 +1,6 @@
 mod health;
 mod index;
+mod metrics;
 mod query;
 mod write;
 
@@ -12,7 +13,8 @@ use serde_json::json;
 use crate::error::invalid;
 
 pub use health::health;
-pub use index::{list as list_indexes, refresh as refresh_indexes};
+pub use index::{create as create_index, list as list_indexes, refresh as refresh_indexes};
+pub use metrics::metrics;
 pub use query::query;
 pub use write::write;
 

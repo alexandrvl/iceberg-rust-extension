@@ -27,6 +27,7 @@ server = [
     "dep:arrow-json",
     "dep:iceberg-catalog-rest",
     "dep:iceberg-storage-opendal",
+    "dep:prometheus",
 ]
 
 [dependencies]
@@ -60,6 +61,7 @@ tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter
 arrow-json = { version = "58.4", optional = true }
 iceberg-catalog-rest = { version = "0.11.0", optional = true }
 iceberg-storage-opendal = { version = "0.11.0", default-features = false, features = ["opendal-s3"], optional = true }
+prometheus = { version = "0.14", optional = true }
 
 [[bin]]
 name = "iceberg-rest-server"

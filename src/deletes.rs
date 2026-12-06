@@ -3,9 +3,10 @@
 //! `iceberg::delete_vector` is private in 0.11, so deletion vectors (`deletion-vector-v1`
 //! Puffin blobs) and v2 positional delete files are decoded here.
 //!
-//! A [`DeleteResolver`] lives for one lookup and reads every delete file at most once:
-//! v2 positional delete files are usually partition-scoped and shared by many data files,
-//! so one read collects the positions of *all* data files that have index hits.
+//! A [`DeleteResolver`] lives for one lookup and reads every delete file at most once.
+//! Writers in this crate emit one v2 position-delete file per data file. Files written
+//! elsewhere may still be partition-scoped and shared, so one read collects the
+//! positions of every data file that has index hits.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};

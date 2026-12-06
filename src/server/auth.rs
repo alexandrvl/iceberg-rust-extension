@@ -31,6 +31,9 @@ pub fn authorize(config: &ServerConfig, method: &str, path: &str, token: Option<
     if is_health(method, path) {
         return Ok(());
     }
+    if is_metrics(method, path) {
+        return authorize_known_token(config, token);
+    }
     let Some((table, action)) = route_action(method, path) else {
         return Ok(());
     };
@@ -74,6 +77,27 @@ pub fn is_health(method: &str, path: &str) -> bool {
     method.eq_ignore_ascii_case("GET") && (path == "/health" || path == "/v1/health")
 }
 
+pub fn is_metrics(method: &str, path: &str) -> bool {
+    method.eq_ignore_ascii_case("GET") && (path == "/metrics" || path == "/v1/metrics")
+}
+
+fn authorize_known_token(config: &ServerConfig, token: Option<&str>) -> Result<(), AuthFailure> {
+    let Some(token) = token.filter(|t| !t.is_empty()) else {
+        return Err(AuthFailure {
+            status: 401,
+            body: json!({"error": "missing_bearer_token"}),
+        });
+    };
+    if known_token(config, token) {
+        Ok(())
+    } else {
+        Err(AuthFailure {
+            status: 401,
+            body: json!({"error": "invalid_token"}),
+        })
+    }
+}
+
 fn route_action(method: &str, path: &str) -> Option<(String, Action)> {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() < 4 || parts[0] != "v1" || parts[1] != "tables" {
@@ -85,6 +109,7 @@ fn route_action(method: &str, path: &str) -> Option<(String, Action)> {
         ("POST", ["query"]) => Action::Read,
         ("GET", ["indexes"]) => Action::Read,
         ("POST", ["write"]) => Action::Write,
+        ("POST", ["indexes"]) => Action::Write,
         ("POST", ["indexes", "refresh"]) => Action::Write,
         _ => return None,
     };
@@ -174,6 +199,16 @@ tables:
         assert_eq!(hidden.body["error"], "table_not_exposed");
         assert!(authorize(&cfg, "POST", "/v1/tables/ns/orders/query", Some("read-token")).is_ok());
         assert!(authorize(&cfg, "POST", "/v1/tables/ns/orders/write", Some("admin-token")).is_ok());
+        assert!(authorize(&cfg, "POST", "/v1/tables/ns/orders/indexes", Some("write-token")).is_ok());
+        let create_denied = authorize(&cfg, "POST", "/v1/tables/ns/orders/indexes", Some("read-token")).unwrap_err();
+        assert_eq!(create_denied.body["action"], "write");
         assert!(authorize(&cfg, "GET", "/health", None).is_ok());
+        let metrics_missing = authorize(&cfg, "GET", "/metrics", None).unwrap_err();
+        assert_eq!(metrics_missing.status, 401);
+        assert_eq!(metrics_missing.body["error"], "missing_bearer_token");
+        assert!(authorize(&cfg, "GET", "/metrics", Some("read-token")).is_ok());
+        assert!(authorize(&cfg, "GET", "/v1/metrics", Some("admin-token")).is_ok());
+        let metrics_bad = authorize(&cfg, "GET", "/metrics", Some("nope")).unwrap_err();
+        assert_eq!(metrics_bad.body["error"], "invalid_token");
     }
 }

@@ -1,6 +1,8 @@
 # 1M Smart Meter Black-Box Ingestion Load Test
 
-This is a self-contained, black-box end-to-end load test simulating **1,000,000 electricity customers** whose smart meters measure consumption every 15 minutes. Readings are ingested into an Apache Iceberg table using `iceberg-rest-server`, maintaining secondary covering indexes, testing Merge-on-Read deduplication and revisions, optimizing the table via Trino, and verifying 100% data integrity with dual-engine validation.
+This is a self-contained, black-box end-to-end load test simulating **1,000,000 electricity customers** whose smart meters measure consumption every 15 minutes. Readings are ingested into an Apache Iceberg table using `iceberg-rest-server`, maintaining secondary covering indexes, testing Merge-on-Read deduplication and revisions, and verifying 100% data integrity with dual-engine validation.
+
+The soak harness is **Python only** (catalog init, index create, ingest, oracle). Schema and indexes live in `config/loadtest.yaml`. The product under test (`iceberg-rest-server`) stays Rust.
 
 **Notice:** This testing suite is strictly black-box. It does not touch or modify any repository project files.
 
@@ -20,18 +22,21 @@ This is a self-contained, black-box end-to-end load test simulating **1,000,000 
 |           |                         |                            v              |
 |           |                +------------------+      +-----------------------+  |
 |           +--------------- |      trino       |      |      init-table       |  |
-|           |                |   (Trino 484)    |      | (Creates Table & Idx) |  |
+|           |                |   (Trino 484)    |      | (Python: PolarIS tbl) |  |
 |           |                +------------------+      +-----------------------+  |
 |           |                         ^                            |              |
 |           v                         |                            v              |
 |  +--------------------------------------------+      +-----------------------+  |
 |  |            iceberg-rest-server             | <--- |   load-test-runner    |  |
-|  |    (REST Ingestion & Secondary Indexes)    |      | (Simulator & Oracle)  |  |
+|  |    (REST ingest, indexes, MoR)             |      | (Python soak+oracle)  |  |
 |  +--------------------------------------------+      +-----------------------+  |
+|  Default `./run.sh`: nginx in front of one writer (`iceberg-rest-server`) and     |
+|  N query replicas (`iceberg-rest-query`). Writes stay on the writer; `POST /query`|
+|  is load-balanced. Host port REST_PORT is nginx. `./run.sh --single` skips this.  |
 |                                                                  |              |
 |                                                                  v              |
 |                                                      +-----------------------+  |
-|                                                      |   ./reports/*.md      |  |
+|                                                      | ./reports/load_test_* |  |
 |                                                      |  (Host-Mounted Volume)|  |
 |                                                      +-----------------------+  |
 +---------------------------------------------------------------------------------+
@@ -42,39 +47,47 @@ This is a self-contained, black-box end-to-end load test simulating **1,000,000 
 ## Key Features & Semantics
 
 1. **Surrogate Key & Deduplication:**
-   * Primary key: `surrogate_key = sha256(eic_code + interval_start + reading_type + value)`.
+   * Primary key: `surrogate_key = sha256(eic_code + interval_start + reading_type + value + status)`.
    * Secondary index: `idx_surrogate_key` on `surrogate_key` (64 buckets).
-   * Identical interval retransmissions (same EIC, interval, type, value) have the exact same surrogate key and are 100% suppressed by `MergeOnRead` position deletes.
+   * Exact retransmissions (same EIC, interval, type, value, **and** status) reuse that key and are suppressed by `MergeOnRead`.
+   * A value change or a status flip (`ESTIMATED` ↔ `VALIDATED`) is a **new** surrogate key. MoR cannot find the previous row by the new key.
 2. **Revisions & Deactivation with Secondary Covering Index:**
-   * Business key: `interval_id = eic_code + "#" + interval_start + "#" + reading_type`.
+   * Business key: `interval_id = eic_code + "#" + interval_start + "#" + reading_type` (no value, no status).
    * Secondary covering index: `idx_interval_id` on `interval_id` with `INCLUDE (surrogate_key, value, status, active)`.
-   * When a provider sends a revised value (e.g., status changing from `ESTIMATED` to `VALIDATED`), it often arrives in a *different batch*. The runner queries `POST /v1/tables/.../query` by `interval_id` to lookup the previous value directly from the index, then emits:
-     - Deactivation record: old `surrogate_key`, `active: false`.
-     - Revised record: new `surrogate_key`, new `value`, `status: VALIDATED`, `active: true`.
-   * Both records stay in Iceberg history, while maintaining exactly one active record per interval.
+   * A successor (value and/or status) looks up `POST /query` by **`interval_id`**, never by the new surrogate key. The value is bumped until the surrogate is one this worker has not emitted: returning to an earlier value and status is the same primary key, and MoR would replace the inactive row. Then it emits:
+     - Deactivation: previous `surrogate_key`, previous value/status, `active: false` (MoR updates that PK).
+     - Successor: new `surrogate_key`, new value and/or status, `active: true`.
+   * If the lookup misses (lagging replica, no covering index yet), the worker still deactivates the last surrogate key it wrote for that interval.
+   * Both keys stay in Iceberg; exactly one `active=true` row per `interval_id`.
 3. **Dynamic Random Batching:**
    * Ingestion batch sizes vary dynamically between **1 and 5,000 records** per HTTP request.
-4. **Post-Test Trino Compaction & Verification:**
-   * Runs `ALTER TABLE iceberg.metering.meter_readings EXECUTE optimize` in Trino 484 to rewrite data files and purge position deletes.
+4. **Post-Test Verification:**
+   * Data files are rewritten during ingest by the writer's `server.optimize` loop. The runner does not call Trino `EXECUTE optimize` (it races that loop and writes files with no page index).
    * Compares Trino SQL results against the accounting oracle to ensure zero data loss.
    * Cross-checks point lookups between the REST server secondary index and Trino SQL for bit-for-bit parity.
    * Exports an exhaustive Markdown test report to `./reports/load_test_report_<timestamp>.md`.
 
 ---
 
-## Configuration (`loadtest.env`)
+## Configuration
 
-Edit `load-test/loadtest.env` (or override via environment variables):
+Table schema and index definitions: edit `load-test/config/loadtest.yaml`. Soak knobs can stay in
+that file or be overridden by `load-test/loadtest.env` / the environment.
 
-| Variable | Default | Description |
-|---|---|---|
-| `LOAD_TEST_DURATION` | `3h` | Test run duration (e.g. `30s`, `15m`, `1h`, `3h`) |
-| `SIMULATED_CUSTOMERS` | `1000000` | Size of the smart meter customer pool |
-| `CONCURRENCY` | `8` | Concurrent async HTTP ingestion workers |
-| `MIN_BATCH_SIZE` | `1` | Minimum batch size per HTTP POST request |
-| `MAX_BATCH_SIZE` | `5000` | Maximum batch size per HTTP POST request |
-| `DUPLICATE_RATE` | `0.05` | Frequency of exact duplicate re-transmissions (5%) |
-| `REVISION_RATE` | `0.03` | Frequency of value revisions / status updates (3%) |
+| YAML path | Env override | Default | Description |
+|---|---|---|---|
+| `table.*` / `indexes` | — | see YAML | Namespace, schema, operator indexes |
+| `soak.duration` | `LOAD_TEST_DURATION` | `3h` | Test run duration (`30s`, `15m`, `1h`, `3h`) |
+| `soak.customers` | `SIMULATED_CUSTOMERS` | `1000000` | Size of the smart meter customer pool |
+| `soak.concurrency` | `CONCURRENCY` | `8` | Concurrent async HTTP ingestion workers |
+| `soak.min_batch_size` | `MIN_BATCH_SIZE` | `1` | Minimum batch size per HTTP POST |
+| `soak.max_batch_size` | `MAX_BATCH_SIZE` | `5000` | Maximum batch size per HTTP POST |
+| `soak.duplicate_rate` | `DUPLICATE_RATE` | `0.05` | Exact duplicate re-transmissions |
+| `soak.revision_rate` | `REVISION_RATE` | `0.03` | Value revisions / status updates |
+| — | `REST_QUERY_REPLICAS` | `3` | Query replicas behind nginx (default `./run.sh`) |
+| — | `DYNAMIC_INDEXES` | `0` | `1` skips covering indexes with `skip_if_dynamic: true` and turns on writer auto-index. MoR still creates PK `idx_surrogate_key` (never auto-created). Forces single REST. `./run.sh --dynamic-indexes` |
+
+Copy `loadtest.env.example` to `loadtest.env` for tokens and duration. Schema/index changes go in YAML only.
 
 ---
 
@@ -87,13 +100,16 @@ cd load-test
 ./watch.sh
 ```
 * **Passive Watcher (No Self-Start):** The watcher never runs `docker compose up` on its own. You start the test stack on the host (e.g. `./run.sh` or `docker compose up`), and `watch.sh` attaches to and monitors the running containers.
-* **Host Docker Compose Stack:** Docker Compose services (`seaweedfs`, `polaris`, `trino`, `iceberg-rest-server`, `load-test-runner`) run on the host machine.
+* **Host Docker Compose Stack:** Default `./run.sh` runs `seaweedfs`, `polaris`, `trino`, `iceberg-rest-server` (writer), `nginx`, `iceberg-rest-query` replicas, and `load-test-runner`. Use `./run.sh --single` for one REST process.
 * **Multipass Remediation Sandbox:** If any failure occurs, the AI watcher executes all diagnostic builds, cargo checks, and code-fixing commands inside the **Multipass VM (`agent-sandbox`)** via `mp-env`, strictly adhering to repo guidelines by not compiling on the host. Once verified in the VM, the container is rebuilt/restarted on the host.
 * **Every 10 minutes:** Gemini checks container states, memory usage, and throughput logs on the host. If any service fails, it automatically diagnoses and repairs the failure.
 * **Upon completion:** Gemini validates all Trino SQL invariants, 15-minute contiguity, and index health.
 * **Teardown:** If all assertions pass, Gemini reports the final summary and optionally cleans up the host containers.
 
 ### Full 3-Hour Run (Manual)
+Default `./run.sh` is query-scale: one writer, nginx, and `REST_QUERY_REPLICAS` (default 3)
+query replicas. Host `REST_PORT` (18088) is nginx.
+
 ```bash
 cd load-test
 ./run.sh
@@ -101,7 +117,36 @@ cd load-test
 or with Docker Compose directly:
 ```bash
 cd load-test
-docker compose --env-file loadtest.env up --build
+docker compose --env-file loadtest.env \
+  -f docker-compose.yml -f docker-compose.query-scale.yml \
+  up --build --scale iceberg-rest-query=3
+```
+
+One writer keeps MoR group-commit and the per-table mutex. Nginx sends `POST /write` and
+index create/refresh to `iceberg-rest-server`, and load-balances `POST /query` across
+`iceberg-rest-query`. Needs Docker Compose 2.24+ (`ports: !override`).
+The writer runs on-the-fly data compaction (`server.optimize.enabled`); query replicas set
+`ICEBERG_OPTIMIZE=false`. Auto-index is off unless `DYNAMIC_INDEXES=1`.
+
+### Dynamic indexes soak
+Skips operator covering index `idx_interval_id` (`skip_if_dynamic: true` in YAML). The runner
+still creates PK `idx_surrogate_key` because merge-on-read `index_required` never auto-creates
+a primary-key index. The writer sets `ICEBERG_AUTO_INDEX=1` and query-scale is off so `/query`
+history lands in the same process that ticks auto-index. After ingest the runner waits up to
+600s for `auto_interval_id`.
+
+```bash
+cd load-test
+LOAD_TEST_DURATION=15m ./run.sh --dynamic-indexes
+# or DYNAMIC_INDEXES=1 ./run.sh --single
+```
+
+Single REST process (no nginx):
+
+```bash
+cd load-test
+./run.sh --single
+# or QUERY_SCALE=0 ./run.sh
 ```
 
 ### Quick Smoke Test (e.g. 1 minute)
@@ -112,14 +157,31 @@ LOAD_TEST_DURATION=1m SIMULATED_CUSTOMERS=10000 ./run.sh
 ```
 
 ### Teardown
-To shut down the stack and remove data volumes:
 ```bash
 cd load-test
-docker compose down -v
+docker compose --env-file loadtest.env -f docker-compose.yml -f docker-compose.query-scale.yml down -v
+```
+Single-process run:
+
+```bash
+cd load-test
+docker compose --env-file loadtest.env -f docker-compose.yml down -v
 ```
 
 ---
 
 ## Test Reports
 
-Test reports are written to `./reports/load_test_report_<timestamp>.md` upon test completion and can be inspected directly on your host machine.
+Each soak writes a run directory on the host-mounted `./reports` volume:
+
+```
+reports/load_test_<timestamp>/
+  method.md              how the soak was driven (endpoints, batching, verification)
+  run.json               config (no tokens), start/end, verdict
+  metrics.jsonl          one JSON object every 10s (client oracle + GET /metrics)
+  metrics.csv            the same series for spreadsheets
+  prometheus_final.txt   last raw Prometheus scrape
+  report.md              full markdown report (also copied to load_test_report_<timestamp>.md)
+```
+
+The progress line prints client write p50/p95/p99 plus server stage averages (`prepare`, `lock_wait`, `mutate`, query) so lock wait vs compact vs mutate is visible while the soak runs. Histogram `interval_*` columns in the CSV are the mean of the last 10-second window, not the process lifetime.

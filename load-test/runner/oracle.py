@@ -92,12 +92,12 @@ class AccountingOracle:
 
     def get_expected_metrics(self) -> Dict[str, Any]:
         with self.lock:
-            # Revisions add a new row to history
-            # Fresh adds a new row
-            # Duplicates and deactivations update existing rows via surrogate key
+            # Fresh: one new active interval. Revision: one new active surrogate_key.
+            # Deactivation: MoR-updates the previous surrogate_key to active=false (same PK, still one live row).
+            # Live row count = fresh + revisions (deactivations do not add a PK).
             expected_total_rows = self.total_fresh_rows + self.total_revision_rows
             expected_active_rows = self.total_fresh_rows
-            expected_inactive_rows = self.total_revision_rows
+            expected_inactive_rows = self.total_deactivation_rows
             
             return {
                 "expected_total_rows": expected_total_rows,

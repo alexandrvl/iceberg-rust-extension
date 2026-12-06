@@ -9,15 +9,13 @@
 //! 3. UPDATE only: writes the transformed rows as new data files;
 //! 4. for every index synced to the current snapshot, appends entries for the new rows to
 //!    the index table and advances `synced_snapshot_id` to the new snapshot in the *same*
-//!    base-table commit. A bucket that already has more than
-//!    [`INDEX_BUCKET_FILE_LIMIT`](crate::manager::INDEX_BUCKET_FILE_LIMIT) files is rewritten
-//!    in that same index snapshot (the old files are removed; copied rows keep their
-//!    `(file_path, pos)`). A bucket at or under the limit is left in place. Deleted rows need
-//!    no index change: their pointers are filtered by the delete files at lookup time and
-//!    purged by index compaction. Indexes that lag behind are left alone; lookups serve the
-//!    new files through catch-up. Several indexes on the shared-scan path share a 64 MiB
-//!    Arrow buffer budget and at most two overlapping PUTs; the in-memory tap path stays
-//!    one writer at a time and drops the tapped rows after the last index.
+//!    base-table commit. Over-limit buckets are left for background index compaction so a
+//!    commit does not rewrite the index under the write lock. Deleted rows need no index
+//!    change: their pointers are filtered by the delete files at lookup time and purged by
+//!    index compaction. Indexes that lag behind are left alone; lookups serve the new files
+//!    through catch-up. Several indexes on the shared-scan path share a 64 MiB Arrow buffer
+//!    budget and at most two overlapping PUTs; the in-memory tap path stays one writer at a
+//!    time and drops the tapped rows after the last index.
 //!
 //! Commit order with a non-atomic committer: index tables first, base table last. If the
 //! base commit fails, the index tables only hold pointers into files that never became live,
@@ -72,7 +70,7 @@ pub enum WriteMode {
 }
 
 /// Result of [`RowMutator::write_rows`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WriteOutcome {
     /// Incoming row count. Zero when nothing was committed.
     pub rows: u64,
@@ -82,6 +80,10 @@ pub struct WriteOutcome {
     pub index_entries: u64,
     /// Commit attempts used. Zero when no commit ran. Greater than one after a conflict retry.
     pub attempts: u32,
+    /// Microseconds waiting for the per-table write lock. Zero outside the HTTP server.
+    pub lock_wait_us: u64,
+    /// Microseconds in `write_rows` while that lock was held. Zero outside the HTTP server.
+    pub mutate_us: u64,
 }
 
 /// Which rows a mutation targets (before the optional [`RowFilter`]).
@@ -165,6 +167,7 @@ impl RowMutator {
                 snapshot_id: Some(snapshot_id),
                 index_entries,
                 attempts: attempt + 1,
+                ..Default::default()
             })),
             Err(e) if is_conflict(&e) => Ok(None),
             Err(e) => Err(e),
@@ -242,12 +245,7 @@ impl RowMutator {
         let batches: Vec<RecordBatch> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
         let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
         if rows == 0 {
-            return Ok(WriteOutcome {
-                rows: 0,
-                snapshot_id: None,
-                index_entries: 0,
-                attempts: 0,
-            });
+            return Ok(WriteOutcome::default());
         }
         let mut attempt = 0;
         loop {
@@ -367,7 +365,7 @@ impl RowMutator {
                     rows,
                     snapshot_id: Some(new_id),
                     index_entries,
-                    attempts: 0,
+                    ..Default::default()
                 })
             }
             WriteMode::MergeOnWrite => {
@@ -474,7 +472,7 @@ impl RowMutator {
             rows,
             snapshot_id: Some(new_id),
             index_entries,
-            attempts: 0,
+            ..Default::default()
         })
     }
 
@@ -517,7 +515,7 @@ impl RowMutator {
             rows,
             snapshot_id: Some(new_id),
             index_entries,
-            attempts: 0,
+            ..Default::default()
         })
     }
 
@@ -874,6 +872,7 @@ async fn commit_seeded(
     let new_id = snap.snapshot_id();
     let advancing: Vec<IndexDefinition> = indexes
         .values()
+        .filter(|def| def.is_maintained())
         .filter(|def| match (def.synced_snapshot_id, &sync) {
             (Some(have), IndexSync::At(want)) if have == *want => true,
             (None, IndexSync::First) => true,
@@ -888,7 +887,8 @@ async fn commit_seeded(
     } else {
         let tables = try_join_all(advancing.iter().map(|def| async {
             let ident = def.index_ident()?;
-            catalog.load_table(&ident).await
+            let loaded = catalog.load_table(&ident).await?;
+            crate::manager::ensure_index_v3(catalog, loaded).await
         }))
         .await?;
         let written = match tapped.as_mut() {
@@ -987,10 +987,20 @@ async fn commit_changes(committer: &dyn TableCommitter, index_changes: Vec<Table
 
 /// Write rows (table schema) as new data files of `table`.
 pub(crate) async fn write_data_files(table: &Table, batches: Vec<RecordBatch>) -> Result<Vec<DataFile>> {
+    write_data_files_with(table, batches, false).await
+}
+
+/// Like [`write_data_files`]. `page_index` writes Parquet offset/column indexes so a later
+/// point read can skip pages (compaction must set this; ingest writers keep the default).
+pub(crate) async fn write_data_files_with(table: &Table, batches: Vec<RecordBatch>, page_index: bool) -> Result<Vec<DataFile>> {
     let schema = table.metadata().current_schema().clone();
     let spec = table.metadata().default_partition_spec().clone();
+    let mut props = WriterProperties::builder();
+    if page_index {
+        props = props.set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page);
+    }
     let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-        ParquetWriterBuilder::new(WriterProperties::builder().build(), schema.clone()),
+        ParquetWriterBuilder::new(props.build(), schema.clone()),
         table.file_io().clone(),
         DefaultLocationGenerator::new(table.metadata())?,
         DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
@@ -1019,11 +1029,16 @@ async fn index_from_tap(defs: &[IndexDefinition], index_tables: &[Table], closed
     // stack N bucket buffers on that heap. One writer at a time, full 64 MiB budget.
     let mut out = Vec::with_capacity(defs.len());
     for (def, index_table) in defs.iter().zip(index_tables) {
-        let (mut writer, fold) = IndexEntryWriter::open_folding(index_table).await?;
+        let mut writer = IndexEntryWriter::new(index_table)?;
         for slice in index_slices(closed, seq, def)? {
             writer.write_with(&slice.key, slice.path, slice.positions, slice.seqs, &slice.includes).await?;
         }
-        out.push(writer.close_folded(fold).await?);
+        let (files, entries) = writer.close().await?;
+        out.push(WrittenIndex {
+            files,
+            removed: Vec::new(),
+            entries,
+        });
     }
     closed.streams.clear();
     Ok(out)
@@ -1050,11 +1065,13 @@ async fn index_new_files_all(base: &Table, defs: &[IndexDefinition], index_table
     let budget = index_write_budget(defs.len());
     let flush_gate = Arc::new(tokio::sync::Semaphore::new(INDEX_WRITE_CONCURRENCY));
     let mut writers = Vec::with_capacity(defs.len());
-    let mut folds = Vec::with_capacity(defs.len());
     for index_table in index_tables {
-        let (writer, fold) = IndexEntryWriter::open_folding_with(index_table, budget, Some(flush_gate.clone())).await?;
-        writers.push(writer);
-        folds.push(fold);
+        writers.push(IndexEntryWriter::with_limits(
+            index_table,
+            &crate::manager::CreateIndexOptions::default(),
+            budget,
+            Some(flush_gate.clone()),
+        )?);
     }
     for f in files {
         let input = base.file_io().new_input(f.file_path())?;
@@ -1090,8 +1107,13 @@ async fn index_new_files_all(base: &Table, defs: &[IndexDefinition], index_table
         }
     }
     let mut out = Vec::with_capacity(writers.len());
-    for (writer, fold) in writers.into_iter().zip(folds) {
-        out.push(writer.close_folded(fold).await?);
+    for writer in writers {
+        let (files, entries) = writer.close().await?;
+        out.push(WrittenIndex {
+            files,
+            removed: Vec::new(),
+            entries,
+        });
     }
     Ok(out)
 }

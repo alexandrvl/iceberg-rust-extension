@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use iceberg::{Error, Result};
@@ -30,11 +30,17 @@ pub(crate) struct TableWriteLocks {
 
 impl TableWriteLocks {
     pub(crate) async fn acquire(&self, table: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.acquire_timed(table).await.0
+    }
+
+    pub(crate) async fn acquire_timed(&self, table: &str) -> (tokio::sync::OwnedMutexGuard<()>, u64) {
         let lock = {
             let mut map = self.inner.lock().unwrap();
             map.entry(table.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
         };
-        lock.lock_owned().await
+        let started = Instant::now();
+        let guard = lock.lock_owned().await;
+        (guard, started.elapsed().as_micros() as u64)
     }
 }
 
@@ -59,6 +65,8 @@ struct Shared {
     snapshot_id: Option<i64>,
     index_entries: u64,
     attempts: u32,
+    lock_wait_us: u64,
+    mutate_us: u64,
 }
 
 impl WriteGroups {
@@ -87,6 +95,8 @@ impl WriteGroups {
                 snapshot_id: shared.snapshot_id,
                 index_entries: shared.index_entries,
                 attempts: shared.attempts,
+                lock_wait_us: shared.lock_wait_us,
+                mutate_us: shared.mutate_us,
             }),
             Ok(Err(err)) => Err(unshare(err)),
             Err(_) => Err(crate::error::unexpected("write group dropped")),
@@ -169,12 +179,15 @@ impl WriteGroups {
         // Hold the table lock across write_rows so a later group cannot commit until this
         // one has finished (avoids 409 storms). The next flight may still coalesce while
         // this commit runs.
-        let _gate = self.locks.acquire(table).await;
+        let (_gate, lock_wait_us) = self.locks.acquire_timed(table).await;
+        let mutate_started = Instant::now();
         let shared = match commit(all).await {
             Ok(outcome) => Ok(Shared {
                 snapshot_id: outcome.snapshot_id,
                 index_entries: outcome.index_entries,
                 attempts: outcome.attempts,
+                lock_wait_us,
+                mutate_us: mutate_started.elapsed().as_micros() as u64,
             }),
             Err(err) => Err(Arc::new(err)),
         };

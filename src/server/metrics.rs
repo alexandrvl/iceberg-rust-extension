@@ -1,0 +1,572 @@
+//! Per-table ring of recent write/query samples plus Prometheus histograms.
+//!
+//! The ring feeds [`crate::optimize::decide`]. Counters and histograms are scraped from
+//! `GET /metrics` in Prometheus text format (`text/plain; version=0.0.4`).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+use iceberg::spec::Datum;
+use prometheus::{Encoder, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder};
+
+use crate::optimize::FlightWindow;
+use crate::query::LookupStats;
+
+const CAP: usize = 256;
+const KEY_CAP: usize = 64;
+
+/// Seconds. Writes under the compact lock can sit in the 1–30s range.
+const WRITE_BUCKETS: [f64; 14] = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+/// Seconds. Query stages are often sub-millisecond on a warm plan.
+const QUERY_BUCKETS: [f64; 14] = [0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
+
+#[derive(Clone)]
+enum Sample {
+    Query {
+        layout_scan: bool,
+        used_index: bool,
+        column: String,
+        keys: Vec<Datum>,
+        catchup_files: usize,
+        scan_routed_files: usize,
+        point_read_files: usize,
+        plan_cached: bool,
+        plan_us: u64,
+    },
+    Write {
+        conflict: bool,
+        duration_ms: f64,
+        index_entries: u64,
+    },
+}
+
+/// One write sample for [`FlightRing::record_write`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteSample {
+    pub conflict: bool,
+    pub error: bool,
+    pub duration_ms: f64,
+    pub prepare_ms: f64,
+    pub lock_wait_ms: f64,
+    pub mutate_ms: f64,
+    pub index_entries: u64,
+    pub attempts: u32,
+    pub rows: u64,
+}
+
+/// Equality-query history of one column in the ring.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ColumnHistory {
+    pub queries: u32,
+    pub used_index: u32,
+    pub layout_scans: u32,
+    pub catchup: u32,
+    pub scan_routed_no_point: u32,
+    pub key_counts: Vec<usize>,
+    pub replay: Vec<Vec<Datum>>,
+}
+
+impl ColumnHistory {
+    pub(crate) fn median_keys(&self) -> usize {
+        if self.key_counts.is_empty() {
+            return 0;
+        }
+        let mut v = self.key_counts.clone();
+        v.sort_unstable();
+        v[self.key_counts.len() / 2]
+    }
+}
+
+struct Prom {
+    registry: Registry,
+    write_stage: HistogramVec,
+    write_attempts: HistogramVec,
+    write_requests: IntCounterVec,
+    write_conflicts: IntCounterVec,
+    write_errors: IntCounterVec,
+    write_rows: IntCounterVec,
+    write_index_entries: IntCounterVec,
+    query_stage: HistogramVec,
+    query_requests: IntCounterVec,
+    query_layout_scans: IntCounterVec,
+    query_used_index: IntCounterVec,
+    query_catchup_files: IntCounterVec,
+    query_footer_hits: IntCounterVec,
+    query_footer_misses: IntCounterVec,
+    optimize_stage: HistogramVec,
+    optimize_runs: IntCounterVec,
+    optimize_failures: IntCounterVec,
+    optimize_skips: IntCounterVec,
+    index_compact_duration: HistogramVec,
+    index_compact_runs: IntCounterVec,
+    index_compact_failures: IntCounterVec,
+}
+
+impl Prom {
+    fn new() -> Self {
+        let registry = Registry::new();
+        let write_stage = hist(
+            "iceberg_index_write_stage_duration_seconds",
+            "Write request duration by stage (prepare, lock_wait, mutate, total).",
+            &["table", "stage"],
+            &WRITE_BUCKETS,
+            &registry,
+        );
+        let write_attempts = hist(
+            "iceberg_index_write_attempts",
+            "Commit attempts per write request. Greater than 1 after a conflict retry.",
+            &["table"],
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 8.0],
+            &registry,
+        );
+        Self {
+            write_stage,
+            write_attempts,
+            write_requests: counter(
+                "iceberg_index_write_requests_total",
+                "Write requests that finished (ok, conflict, or error).",
+                &["table"],
+                &registry,
+            ),
+            write_conflicts: counter(
+                "iceberg_index_write_conflicts_total",
+                "Write requests that failed with a catalog commit conflict.",
+                &["table"],
+                &registry,
+            ),
+            write_errors: counter(
+                "iceberg_index_write_errors_total",
+                "Write requests that failed for a reason other than conflict.",
+                &["table"],
+                &registry,
+            ),
+            write_rows: counter("iceberg_index_write_rows_total", "Incoming rows on successful writes.", &["table"], &registry),
+            write_index_entries: counter(
+                "iceberg_index_write_index_entries_total",
+                "Index entries written on successful writes.",
+                &["table"],
+                &registry,
+            ),
+            query_stage: hist(
+                "iceberg_index_query_stage_duration_seconds",
+                "Lookup duration by stage (plan, index, point_read, data_scan, total).",
+                &["table", "stage"],
+                &QUERY_BUCKETS,
+                &registry,
+            ),
+            query_requests: counter(
+                "iceberg_index_query_requests_total",
+                "Key-lookup requests that finished.",
+                &["table"],
+                &registry,
+            ),
+            query_layout_scans: counter(
+                "iceberg_index_query_layout_scans_total",
+                "Lookups that scanned because the dominant file has no offset index.",
+                &["table"],
+                &registry,
+            ),
+            query_used_index: counter(
+                "iceberg_index_query_used_index_total",
+                "Lookups that used a secondary index.",
+                &["table"],
+                &registry,
+            ),
+            query_catchup_files: counter(
+                "iceberg_index_query_catchup_files_total",
+                "Base files scanned because the index lagged the snapshot.",
+                &["table"],
+                &registry,
+            ),
+            query_footer_hits: counter(
+                "iceberg_index_query_footer_hits_total",
+                "Parquet footers served from the metadata cache.",
+                &["table"],
+                &registry,
+            ),
+            query_footer_misses: counter(
+                "iceberg_index_query_footer_misses_total",
+                "Parquet footers loaded from storage.",
+                &["table"],
+                &registry,
+            ),
+            optimize_stage: hist(
+                "iceberg_index_optimize_stage_duration_seconds",
+                "Background data compact / manifest rewrite duration by stage (lock_wait, total).",
+                &["table", "stage"],
+                &WRITE_BUCKETS,
+                &registry,
+            ),
+            optimize_runs: counter(
+                "iceberg_index_optimize_runs_total",
+                "Optimizer ticks that ran a compact or manifest rewrite (ok or fail).",
+                &["table"],
+                &registry,
+            ),
+            optimize_failures: counter(
+                "iceberg_index_optimize_failures_total",
+                "Optimizer ticks that returned an error.",
+                &["table"],
+                &registry,
+            ),
+            optimize_skips: counter(
+                "iceberg_index_optimize_skips_total",
+                "Optimizer ticks that decided Skip.",
+                &["table"],
+                &registry,
+            ),
+            index_compact_duration: hist(
+                "iceberg_index_index_compact_duration_seconds",
+                "Background index compaction duration.",
+                &["table"],
+                &WRITE_BUCKETS,
+                &registry,
+            ),
+            index_compact_runs: counter(
+                "iceberg_index_index_compact_runs_total",
+                "Background index compaction attempts.",
+                &["table"],
+                &registry,
+            ),
+            index_compact_failures: counter(
+                "iceberg_index_index_compact_failures_total",
+                "Background index compaction attempts that failed.",
+                &["table"],
+                &registry,
+            ),
+            registry,
+        }
+    }
+}
+
+fn hist(name: &'static str, help: &'static str, labels: &[&str], buckets: &[f64], registry: &Registry) -> HistogramVec {
+    let v = HistogramVec::new(HistogramOpts::new(name, help).buckets(buckets.to_vec()), labels).unwrap_or_else(|e| panic!("prometheus {name}: {e}"));
+    registry
+        .register(Box::new(v.clone()))
+        .unwrap_or_else(|e| panic!("prometheus register {name}: {e}"));
+    v
+}
+
+fn counter(name: &'static str, help: &'static str, labels: &[&str], registry: &Registry) -> IntCounterVec {
+    let v = IntCounterVec::new(Opts::new(name, help), labels).unwrap_or_else(|e| panic!("prometheus {name}: {e}"));
+    registry
+        .register(Box::new(v.clone()))
+        .unwrap_or_else(|e| panic!("prometheus register {name}: {e}"));
+    v
+}
+
+/// Lock-protected rings keyed by `namespace.table`, plus a private Prometheus registry.
+pub(crate) struct FlightRing {
+    inner: Mutex<HashMap<String, VecDeque<Sample>>>,
+    prom: Prom,
+}
+
+impl Default for FlightRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FlightRing {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            prom: Prom::new(),
+        }
+    }
+
+    pub(crate) fn record_query(&self, table: &str, column: &str, keys: &[Datum], stats: &LookupStats) {
+        let mut stored = keys.to_vec();
+        stored.truncate(KEY_CAP);
+        let duration_us = stats.plan_us + stats.index_us + stats.point_read_us + stats.data_scan_us;
+        self.push(
+            table,
+            Sample::Query {
+                layout_scan: stats.layout_scan,
+                used_index: stats.used_index,
+                column: column.to_string(),
+                keys: stored,
+                catchup_files: stats.catchup_files,
+                scan_routed_files: stats.scan_routed_files,
+                point_read_files: stats.point_read_files,
+                plan_cached: stats.plan_cached,
+                plan_us: stats.plan_us,
+            },
+        );
+        let t = &[table];
+        let p = &self.prom;
+        p.query_requests.with_label_values(t).inc();
+        if stats.layout_scan {
+            p.query_layout_scans.with_label_values(t).inc();
+        }
+        if stats.used_index {
+            p.query_used_index.with_label_values(t).inc();
+        }
+        p.query_catchup_files.with_label_values(t).inc_by(stats.catchup_files as u64);
+        p.query_footer_hits.with_label_values(t).inc_by(stats.footer_hits);
+        p.query_footer_misses.with_label_values(t).inc_by(stats.footer_misses);
+        p.query_stage.with_label_values(&[table, "plan"]).observe(us_to_s(stats.plan_us));
+        p.query_stage.with_label_values(&[table, "index"]).observe(us_to_s(stats.index_us));
+        p.query_stage.with_label_values(&[table, "point_read"]).observe(us_to_s(stats.point_read_us));
+        p.query_stage.with_label_values(&[table, "data_scan"]).observe(us_to_s(stats.data_scan_us));
+        p.query_stage.with_label_values(&[table, "total"]).observe(us_to_s(duration_us));
+    }
+
+    pub(crate) fn record_write(&self, table: &str, sample: WriteSample) {
+        self.push(
+            table,
+            Sample::Write {
+                conflict: sample.conflict,
+                duration_ms: sample.duration_ms,
+                index_entries: sample.index_entries,
+            },
+        );
+        let t = &[table];
+        let p = &self.prom;
+        p.write_requests.with_label_values(t).inc();
+        if sample.conflict {
+            p.write_conflicts.with_label_values(t).inc();
+        }
+        if sample.error {
+            p.write_errors.with_label_values(t).inc();
+        }
+        if !sample.conflict && !sample.error {
+            p.write_rows.with_label_values(t).inc_by(sample.rows);
+            p.write_index_entries.with_label_values(t).inc_by(sample.index_entries);
+        }
+        p.write_stage.with_label_values(&[table, "prepare"]).observe(ms_to_s(sample.prepare_ms));
+        p.write_stage.with_label_values(&[table, "lock_wait"]).observe(ms_to_s(sample.lock_wait_ms));
+        p.write_stage.with_label_values(&[table, "mutate"]).observe(ms_to_s(sample.mutate_ms));
+        p.write_stage.with_label_values(&[table, "total"]).observe(ms_to_s(sample.duration_ms));
+        if sample.attempts > 0 {
+            p.write_attempts.with_label_values(t).observe(f64::from(sample.attempts));
+        }
+    }
+
+    pub(crate) fn record_optimize(&self, table: &str, ok: bool, skipped: bool, duration_ms: u64, lock_wait_ms: u64) {
+        let t = &[table];
+        let p = &self.prom;
+        if lock_wait_ms > 0 {
+            p.optimize_stage.with_label_values(&[table, "lock_wait"]).observe(ms_to_s(lock_wait_ms as f64));
+        }
+        if skipped {
+            p.optimize_skips.with_label_values(t).inc();
+            return;
+        }
+        p.optimize_runs.with_label_values(t).inc();
+        if !ok {
+            p.optimize_failures.with_label_values(t).inc();
+        }
+        p.optimize_stage.with_label_values(&[table, "total"]).observe(ms_to_s(duration_ms as f64));
+    }
+
+    pub(crate) fn record_index_compact(&self, table: &str, ok: bool, duration_ms: u64) {
+        let t = &[table];
+        let p = &self.prom;
+        p.index_compact_runs.with_label_values(t).inc();
+        if !ok {
+            p.index_compact_failures.with_label_values(t).inc();
+        }
+        p.index_compact_duration.with_label_values(t).observe(ms_to_s(duration_ms as f64));
+    }
+
+    fn push(&self, table: &str, sample: Sample) {
+        let mut map = self.inner.lock().unwrap();
+        let ring = map.entry(table.to_string()).or_default();
+        if ring.len() >= CAP {
+            ring.pop_front();
+        }
+        ring.push_back(sample);
+    }
+
+    pub(crate) fn window(&self, table: &str) -> FlightWindow {
+        let map = self.inner.lock().unwrap();
+        let Some(ring) = map.get(table) else {
+            return FlightWindow::default();
+        };
+        let mut out = FlightWindow::default();
+        let mut write_ms = Vec::new();
+        let mut plan_us = Vec::new();
+        for s in ring {
+            match s {
+                Sample::Query {
+                    layout_scan,
+                    plan_cached,
+                    plan_us: pus,
+                    ..
+                } => {
+                    out.queries += 1;
+                    if *layout_scan {
+                        out.layout_scans += 1;
+                    }
+                    if *plan_cached {
+                        out.plan_cached += 1;
+                    }
+                    plan_us.push(*pus);
+                }
+                Sample::Write {
+                    conflict,
+                    duration_ms,
+                    index_entries,
+                } => {
+                    out.writes += 1;
+                    out.index_entries += *index_entries;
+                    if *conflict {
+                        out.conflicts += 1;
+                    }
+                    write_ms.push(*duration_ms);
+                }
+            }
+        }
+        out.write_p50_ms = p50_f64(&mut write_ms);
+        out.plan_us_p50 = p50_u64(&mut plan_us);
+        out
+    }
+
+    /// Prometheus text exposition. `content_type` is what scrapers must send as `Content-Type`.
+    pub(crate) fn encode_prometheus(&self) -> prometheus::Result<(Vec<u8>, String)> {
+        let encoder = TextEncoder::new();
+        let families = self.prom.registry.gather();
+        let mut buf = Vec::new();
+        encoder.encode(&families, &mut buf)?;
+        Ok((buf, encoder.format_type().to_string()))
+    }
+
+    pub(crate) fn column_history(&self, table: &str, column: &str) -> ColumnHistory {
+        let map = self.inner.lock().unwrap();
+        let Some(ring) = map.get(table) else {
+            return ColumnHistory::default();
+        };
+        let mut out = ColumnHistory::default();
+        for s in ring {
+            let Sample::Query {
+                layout_scan,
+                used_index,
+                column: col,
+                keys,
+                catchup_files,
+                scan_routed_files,
+                point_read_files,
+                ..
+            } = s
+            else {
+                continue;
+            };
+            if col != column {
+                continue;
+            }
+            out.queries += 1;
+            if *used_index {
+                out.used_index += 1;
+            }
+            if *layout_scan {
+                out.layout_scans += 1;
+            }
+            if *catchup_files > 0 {
+                out.catchup += 1;
+            }
+            if *scan_routed_files > 0 && *point_read_files == 0 {
+                out.scan_routed_no_point += 1;
+            }
+            out.key_counts.push(keys.len());
+            if !keys.is_empty() {
+                out.replay.push(keys.clone());
+            }
+        }
+        out
+    }
+
+    /// Query counts per column, highest first.
+    pub(crate) fn query_columns(&self, table: &str) -> Vec<(String, u32)> {
+        let map = self.inner.lock().unwrap();
+        let Some(ring) = map.get(table) else {
+            return Vec::new();
+        };
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        for s in ring {
+            if let Sample::Query { column, .. } = s {
+                *counts.entry(column.clone()).or_default() += 1;
+            }
+        }
+        let mut v: Vec<(String, u32)> = counts.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
+    }
+}
+
+fn ms_to_s(ms: f64) -> f64 {
+    ms / 1000.0
+}
+
+fn us_to_s(us: u64) -> f64 {
+    us as f64 / 1_000_000.0
+}
+
+fn p50_f64(v: &mut [f64]) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(v[v.len() / 2])
+}
+
+fn p50_u64(v: &mut [u64]) -> Option<u64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    Some(v[v.len() / 2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_and_exposes_prometheus_text() {
+        let ring = FlightRing::default();
+        let stats = LookupStats {
+            layout_scan: true,
+            plan_us: 1_000,
+            ..LookupStats::default()
+        };
+        for _ in 0..CAP + 10 {
+            ring.record_query("ns.a", "email", &[Datum::string("a@x")], &stats);
+        }
+        ring.record_write(
+            "ns.b",
+            WriteSample {
+                conflict: true,
+                error: false,
+                duration_ms: 12.0,
+                prepare_ms: 1.0,
+                lock_wait_ms: 8.0,
+                mutate_ms: 3.0,
+                index_entries: 0,
+                attempts: 1,
+                rows: 2,
+            },
+        );
+        let a = ring.window("ns.a");
+        assert_eq!(a.queries, CAP as u32);
+        assert_eq!(a.layout_scans, CAP as u32);
+        assert_eq!(a.conflicts, 0);
+        let b = ring.window("ns.b");
+        assert_eq!(b.conflicts, 1);
+        assert_eq!(b.queries, 0);
+        assert_eq!(b.writes, 1);
+        let hist = ring.column_history("ns.a", "email");
+        assert_eq!(hist.queries, CAP as u32);
+        assert_eq!(hist.median_keys(), 1);
+        assert_eq!(ring.query_columns("ns.a")[0].0, "email");
+
+        let (body, content_type) = ring.encode_prometheus().unwrap();
+        let text = String::from_utf8(body).unwrap();
+        assert!(content_type.contains("text/plain"), "{content_type}");
+        assert!(text.contains("# TYPE iceberg_index_write_stage_duration_seconds histogram"), "{text}");
+        assert!(text.contains("# TYPE iceberg_index_write_conflicts_total counter"), "{text}");
+        assert!(text.contains("iceberg_index_write_conflicts_total{table=\"ns.b\"} 1"), "{text}");
+        assert!(text.contains("stage=\"lock_wait\""), "{text}");
+        assert!(text.contains("iceberg_index_query_layout_scans_total{table=\"ns.a\"}"), "{text}");
+    }
+}

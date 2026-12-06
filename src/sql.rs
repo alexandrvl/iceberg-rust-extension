@@ -189,7 +189,7 @@ impl ExactFilters {
     fn from_table(t: &Table) -> Self {
         Self {
             schema: Some(t.metadata().current_schema().clone()),
-            indexes: registry::list_indexes(t.metadata()).unwrap_or_default(),
+            indexes: visible_indexes(registry::list_indexes(t.metadata()).unwrap_or_default()),
         }
     }
 
@@ -244,7 +244,7 @@ impl IndexedTableProvider {
     /// Row selection + exact row filter for DML `filters` (an index is used when one applies).
     async fn dml_selection(&self, state: &dyn Session, filters: &[Expr]) -> DFResult<(Selection, Option<RowFilter>, Vec<String>)> {
         let table = self.query.catalog().load_table(&self.ident).await.map_err(df)?;
-        let indexes = registry::list_indexes(table.metadata()).map_err(df)?;
+        let indexes = visible_indexes(registry::list_indexes(table.metadata()).map_err(df)?);
         let selection = if let Some((def, keys, _)) = choose_index(&table, &indexes, filters) {
             Selection::Keys {
                 column: def.column.clone(),
@@ -389,7 +389,7 @@ impl TableProvider for IndexedTableProvider {
 
     async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> DFResult<Arc<dyn ExecutionPlan>> {
         let table = self.query.catalog().load_table(&self.ident).await.map_err(df)?;
-        let indexes = registry::list_indexes(table.metadata()).map_err(df)?;
+        let indexes = visible_indexes(registry::list_indexes(table.metadata()).map_err(df)?);
         let schema = self.schema();
         let planned = plan_lookup(&table, &indexes, filters);
         let served = planned.as_ref().map(|p| p.served.clone()).unwrap_or_default();
@@ -520,6 +520,10 @@ impl TableProvider for IndexedTableProvider {
     }
 }
 
+fn visible_indexes(indexes: BTreeMap<String, IndexDefinition>) -> BTreeMap<String, IndexDefinition> {
+    indexes.into_iter().filter(|(_, def)| def.planner_visible()).collect()
+}
+
 struct PlannedLookup {
     combine: IndexCombine,
     probes: Vec<IndexProbe>,
@@ -571,6 +575,9 @@ fn plan_lookup(table: &Table, indexes: &BTreeMap<String, IndexDefinition>, filte
 
 fn single_probe(schema: &Schema, indexes: &BTreeMap<String, IndexDefinition>, filter: &Expr) -> Option<IndexProbe> {
     for def in indexes.values() {
+        if !def.planner_visible() {
+            continue;
+        }
         let Some(field) = schema.field_by_id(def.column_field_id) else { continue };
         if field.name != def.column {
             continue;
@@ -627,6 +634,9 @@ fn choose_index(table: &Table, indexes: &BTreeMap<String, IndexDefinition>, filt
     let schema = table.metadata().current_schema();
     let mut best: Option<(IndexDefinition, Vec<Datum>, usize)> = None;
     for def in indexes.values() {
+        if !def.planner_visible() {
+            continue;
+        }
         let Some(field) = schema.field_by_id(def.column_field_id) else { continue };
         if field.name != def.column {
             continue;

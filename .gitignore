@@ -4,3 +4,4 @@ Cargo.lock.bak
 load-test/policy.toml
 load-test/watch.sh
 /load-test/reports
+load-test/runner/__pycache__/

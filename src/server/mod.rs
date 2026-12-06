@@ -8,6 +8,7 @@ mod config;
 mod group;
 mod handlers;
 mod json;
+mod metrics;
 mod state;
 
 use std::sync::Arc;
@@ -27,7 +28,7 @@ use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use crate::error::ext;
 
 pub use config::ServerConfig;
-pub use state::AppState;
+pub use state::{AppState, expire_once, optimize_once};
 
 /// Router used by the binary and by in-process tests.
 pub fn router(state: Arc<AppState>) -> Router {
@@ -36,9 +37,14 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(handlers::health))
         .route("/v1/health", get(handlers::health))
+        .route("/metrics", get(handlers::metrics))
+        .route("/v1/metrics", get(handlers::metrics))
         .route("/v1/tables/{namespace}/{table}/query", post(handlers::query))
         .route("/v1/tables/{namespace}/{table}/write", post(handlers::write))
-        .route("/v1/tables/{namespace}/{table}/indexes", get(handlers::list_indexes))
+        .route(
+            "/v1/tables/{namespace}/{table}/indexes",
+            get(handlers::list_indexes).post(handlers::create_index),
+        )
         .route("/v1/tables/{namespace}/{table}/indexes/refresh", post(handlers::refresh_indexes))
         .layer(middleware::from_fn_with_state(state.clone(), authorize_request))
         .layer(RequestBodyLimitLayer::new(limit))
@@ -52,7 +58,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 /// Bind `config.server.listen` and serve until SIGINT.
-pub async fn serve(config: ServerConfig) -> iceberg::Result<()> {
+pub async fn serve(mut config: ServerConfig) -> iceberg::Result<()> {
+    config.apply_optimize_env();
     let state = AppState::connect(config).await?;
     let listen = state.config.server.listen.clone();
     let app = router(state);

@@ -123,6 +123,9 @@ distributed key index.
 | `pos` | long | row position in the file (`_pos`) |
 | `data_sequence_number` | long | data sequence number of the base file (diagnostics and compaction) |
 
+- **Format version:** always 3. The index table does not follow the base table. `TableCreation`
+  sets format v3. `iceberg-catalog-rest` 0.11 omits that field from the create request, so a
+  table that comes back as another version is upgraded before the first snapshot.
 - **Partition spec:** `bucket(N, index_key)`, with N = 16 by default. A point lookup touches a
   single bucket.
 - **Sort order:** `index_key ASC`. Rows are buffered per bucket and sorted when that bucket is flushed
@@ -397,25 +400,28 @@ The crate writes:
 - **v3 tables:** one Puffin file per commit, with one `deletion-vector-v1` blob per data file.
   Any existing DV, and any v2 position deletes for that file, are merged into the new DV, and the
   old DV manifest entry is removed.
-- **v2 tables:** one sorted Parquet position delete file per partition.
+- **v2 tables:** one sorted Parquet position delete file per data file, with
+  `referenced_data_file` set. A partition-scoped delete (that field unset) also applies to
+  data files added in the same snapshot, so a replacement row at an overlapping position is
+  deleted and the next compaction stores the loss.
 
 ### Mutation pipeline (`RowMutator`)
 1. **Find target rows.** Use an index lookup (`Selection::Keys`, which returns `_file`/`_pos`) or a
-   predicate scan. Then apply the exact `RowFilter`.
+   predicate scan. Then apply the exact `RowFilter`. `_pos` is the parquet row number of the row
+   that was read. A delete uses that position, so a neighbor is not removed when row order and
+   the requested positions disagree.
 2. **UPDATE only:** stream matched batches through the transform into new data files. Positions for
    the index are assigned after those files close, per partition. The new rows are not collected
    into one vector first.
 3. **Write deletes:** DVs or position deletes for the old positions.
 4. **Update indexes.** Every index synced to the parent snapshot gets entries for the new rows, and
    its `synced_snapshot_id` moves forward in the same base commit. Lagging indexes are left alone;
-   catch-up and a later refresh cover them. A bucket that already has more than
-   `INDEX_BUCKET_FILE_LIMIT` (8) files is rewritten in that same index snapshot: its rows are
-   copied as the same `(file_path, pos)` pointers and the old files are removed. A bucket at or
-   under 8 files is left as it is, apart from the new file this commit adds. The next lookup
-   reads the folded files without waiting for a background compaction commit. When the new
-   files are already on disk, each file is opened once and up to two index writers flush at
-   once (`INDEX_WRITE_CONCURRENCY`). Close is one writer at a time. The tap path (rows still
-   in memory) stays sequential and drops the tapped batches after the last index.
+   catch-up and a later refresh cover them. A commit does not rewrite buckets that already have
+   more than `INDEX_BUCKET_FILE_LIMIT` (8) files. Background index compaction does that, at most
+   once every 30 seconds and under the table write lock. When the new files are already on disk,
+   each file is opened once and up to two index writers flush at once (`INDEX_WRITE_CONCURRENCY`).
+   Close is one writer at a time. The tap path (rows still in memory) stays sequential and drops
+   the tapped batches after the last index.
 5. **Build the snapshot.** `SnapshotBuilder` writes the data and delete manifests (rewriting any
    delete manifest whose DVs were replaced) and the manifest list (with v3 row lineage). It adds
    summary totals and emits `AddSnapshot` and `SetSnapshotRef(main)` with the requirements
@@ -508,12 +514,17 @@ indexes collect dead entries.
   deletes applied:
   - It removes the old files, plus every DV or position delete file whose data files have all
     been rewritten.
+  - **`max_files`** caps one commit (the on-the-fly optimizer uses 8). A file-scoped delete is
+    removed with its data file. A partition-scoped delete written by another engine stays until
+    every data file it covers has been rewritten. New Parquet files get a page/offset index.
   - **Pointer remap:** synced indexes get entries for the new files in the same commit.
+  - The REST writer can run this in the background (`server.optimize`, see
+    [`ON_THE_FLY_OPTIMIZE.md`](./ON_THE_FLY_OPTIMIZE.md)). Clients do not call it. Query replicas
+    set `ICEBERG_OPTIMIZE=false`.
 - **`compact_index`** rewrites the index table, keeping only entries that are live at the synced
   snapshot. Files with equality deletes keep all their entries. It makes no commit when nothing
-  is dead and no bucket has more than `INDEX_BUCKET_FILE_LIMIT` (8) files. Writer commits fold
-  over-limit buckets themselves. This pass still drops dead entries, and it still folds buckets
-  that grew through refresh rather than a writer commit.
+  is dead and no bucket has more than `INDEX_BUCKET_FILE_LIMIT` (8) files. Writer commits do
+  not fold those buckets. This pass drops dead entries and rewrites buckets over the file limit.
 - **`expire_snapshots`** refreshes all indexes first, then expires snapshots on the base and index
   tables. Any index whose synced snapshot disappeared is rebuilt.
 - **`remove_orphan_files`** deletes files under the base and index table locations that no
@@ -794,7 +805,7 @@ The tests cover:
 - A cross-column `OR` wider than 4096 index rows scans the planned snapshot. Two cross-column
   `OR` filters in one query do too.
 - The HTTP server does not expose SQL, predicate strings, row delete/update, composite primary keys,
-  nested JSON, format v1, catalog OAuth refresh, a client `Idempotency-Key` cache, index create/drop,
+  nested JSON, format v1, catalog OAuth refresh, a client `Idempotency-Key` cache, index drop,
   multi-level namespaces, or Glue/Hive/SQL catalogs. `server` does not pull DataFusion. A retried
   `POST /write` can append twice; the catalog commit still sends `RestCommitter`'s `Idempotency-Key`.
   Admin tokens see only tables named in the config. Merge-on-write holds affected files in memory
@@ -819,8 +830,19 @@ The tests cover:
 - Merge-on-write is never grouped. Two merge-on-read requests in one linger window that share
   a primary key fail the group (`duplicate primary key`).
 - Point reads still coalesce with the existing 1 MiB reader. Deletes are not buffered across commits.
-- Orphan-file listing for object stores needs a user-supplied `FileLister`.
-- Compaction output is not binned by partition.
+- Orphan-file listing for object stores needs a user-supplied `FileLister`. The expire timer
+  skips orphans unless `catalog.storage` is `local`.
+- On-the-fly data compaction is implemented (`server.optimize`, grouped `compact_data_files`,
+  one partition per `max_files` pass, layout-scan rewrite, `rewrite_manifests` when a cold plan
+  is slow). `optimize_once` inspects `TableHealth` outside the write lock and caches it per
+  snapshot. `expire_interval_ms` runs `expire_snapshots` (and local orphan cleanup) on the writer.
+  `optimize_once` also expires when the base table or an index has more snapshots than
+  `expire_retain_last`.
+  Auto-index from `/query` equality history is implemented (`IndexUse` Active/Shadow/Disabled).
+  Default load-test YAML keeps `auto_index: false`; `./run.sh --dynamic-indexes` is the dedicated
+  soak. PK / `origin=User` indexes are never auto-disabled. `GET /metrics` is Prometheus text
+  (write/query stage histograms, compact counters). See
+  [`docs/ON_THE_FLY_OPTIMIZE.md`](./ON_THE_FLY_OPTIMIZE.md).
 - Internals should move to upstream APIs when they land: #3134 (`TransactionAction` / custom
   requirements), #2678 / #2203 (RowDelta, DV writing), and #2784 (multi-table commit).
 - Catalog support expansions: PostgreSQL (`SqlCatalog`), AWS Glue (`GlueCatalog`), and Hive Metastore (`HmsCatalog`)

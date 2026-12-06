@@ -11,7 +11,7 @@ use futures::{StreamExt, TryStreamExt};
 use iceberg::arrow::{ArrowReaderBuilder, RecordBatchPartitionSplitter, schema_to_arrow_schema};
 use iceberg::metadata_columns::{RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS};
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{DataFile, DataFileFormat, Literal, PartitionKey, PrimitiveLiteral, Schema, Struct};
+use iceberg::spec::{DataFile, DataFileFormat, FormatVersion, Literal, PartitionKey, PrimitiveLiteral, Schema, Struct};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -25,12 +25,15 @@ use parquet::file::properties::WriterProperties;
 
 use crate::arrow_util::{conform, to_string_array};
 use crate::error::{ext, invalid, unexpected};
-use crate::registry::{self, DEFINITION_VERSION, DEFINITION_VERSION_COVERING, IncludedColumn, IndexDefinition};
+use crate::registry::{self, DEFINITION_VERSION, DEFINITION_VERSION_COVERING, IncludedColumn, IndexDefinition, IndexOrigin, IndexUse};
 use crate::schema::{self, COL_FILE, COL_KEY, COL_POS, COL_SEQ};
 
 /// Marker properties on index tables.
 pub const PROP_BASE_TABLE: &str = "ext.index.base-table";
 pub const PROP_INDEX_NAME: &str = "ext.index.name";
+
+/// Index tables are always format v3. The base table's format version is not copied.
+const INDEX_FORMAT_VERSION: FormatVersion = FormatVersion::V3;
 
 /// Default number of buckets of an index table.
 pub const DEFAULT_BUCKETS: u32 = 16;
@@ -70,6 +73,10 @@ pub struct CreateIndexOptions {
     pub max_row_group_rows: Option<usize>,
     #[doc(hidden)]
     pub page_row_limit: Option<usize>,
+    /// Planner/writer mode of the new definition. Default [`IndexUse::Active`].
+    pub use_state: IndexUse,
+    /// Who created the index. Default [`IndexOrigin::User`] (never auto-disabled).
+    pub origin: IndexOrigin,
 }
 
 impl Default for CreateIndexOptions {
@@ -81,6 +88,8 @@ impl Default for CreateIndexOptions {
             flush_bytes: INDEX_BUCKET_FLUSH_BYTES,
             max_row_group_rows: None,
             page_row_limit: None,
+            use_state: IndexUse::Active,
+            origin: IndexOrigin::User,
         }
     }
 }
@@ -156,6 +165,8 @@ impl IndexManager {
             synced_snapshot_id: None,
             synced_sequence_number: 0,
             included,
+            use_state: opts.use_state,
+            origin: opts.origin,
         };
         let entries = self.build_generation(&table, &mut def, &opts).await?;
         self.save_definition(base, &def).await?;
@@ -167,6 +178,9 @@ impl IndexManager {
     pub async fn refresh_index(&self, base: &TableIdent, name: &str) -> Result<RefreshOutcome> {
         let table = self.catalog.load_table(base).await?;
         let mut def = self.definition(&table, name)?;
+        if !def.is_maintained() {
+            return Ok(RefreshOutcome::UpToDate);
+        }
         let Some(current) = table.metadata().current_snapshot().cloned() else {
             return Ok(RefreshOutcome::UpToDate);
         };
@@ -184,7 +198,7 @@ impl IndexManager {
             .filter(|t| !covered.contains(t.data_file_path()))
             .collect();
         let files = tasks.len();
-        let index_table = self.catalog.load_table(&def.index_ident()?).await?;
+        let index_table = ensure_index_v3(self.catalog.as_ref(), self.catalog.load_table(&def.index_ident()?).await?).await?;
         let (data_files, entries) = write_index_entries(&table, &index_table, &def, tasks, &CreateIndexOptions::default()).await?;
         if !data_files.is_empty() {
             commit_append(self.catalog.as_ref(), &index_table, data_files).await?;
@@ -213,6 +227,18 @@ impl IndexManager {
     pub async fn list_indexes(&self, base: &TableIdent) -> Result<Vec<IndexDefinition>> {
         let table = self.catalog.load_table(base).await?;
         Ok(registry::list_indexes(table.metadata())?.into_values().collect())
+    }
+
+    /// Property-only update of [`IndexDefinition::use_state`]. Does not rewrite the index table.
+    pub async fn set_use_state(&self, base: &TableIdent, name: &str, use_state: IndexUse) -> Result<IndexDefinition> {
+        let table = self.catalog.load_table(base).await?;
+        let mut def = self.definition(&table, name)?;
+        if def.use_state == use_state {
+            return Ok(def);
+        }
+        def.use_state = use_state;
+        self.save_definition(base, &def).await?;
+        Ok(def)
     }
 
     fn definition(&self, table: &Table, name: &str) -> Result<IndexDefinition> {
@@ -248,6 +274,7 @@ impl IndexManager {
             .schema(idx_schema.clone())
             .partition_spec(schema::index_partition_spec(def.buckets)?)
             .sort_order(schema::index_sort_order(&idx_schema)?)
+            .format_version(INDEX_FORMAT_VERSION)
             .properties([
                 (PROP_BASE_TABLE.to_string(), table.identifier().to_string()),
                 (PROP_INDEX_NAME.to_string(), def.name.clone()),
@@ -255,7 +282,7 @@ impl IndexManager {
             .build();
         let ident = def.index_ident()?;
         self.drop_orphan(table, def, &ident).await?;
-        let index_table = self.catalog.create_table(ident.namespace(), creation).await?;
+        let index_table = ensure_index_v3(self.catalog.as_ref(), self.catalog.create_table(ident.namespace(), creation).await?).await?;
 
         let Some(current) = table.metadata().current_snapshot().cloned() else {
             return Ok(0);
@@ -617,11 +644,16 @@ impl IndexEntryWriter {
     /// [`INDEX_BUCKET_FILE_LIMIT`] files copied in. The caller's snapshot must drop
     /// [`FoldedBuckets::removed`] and add [`Self::close_folded`]'s files together.
     /// A bucket at or under the limit is left unread.
+    ///
+    /// Writer commits do not call this. Background [`crate::Maintenance::compact_index`]
+    /// rewrites over-limit buckets so a commit does not copy the index under the write lock.
+    #[allow(dead_code)]
     pub(crate) async fn open_folding(index_table: &Table) -> Result<(Self, FoldedBuckets)> {
         Self::open_folding_with(index_table, INDEX_WRITE_BUFFER_BYTES, None).await
     }
 
     /// [`Self::open_folding`] with a per-writer buffer cap and optional PUT gate.
+    #[allow(dead_code)]
     pub(crate) async fn open_folding_with(index_table: &Table, max_buffered: usize, flush_gate: Option<Arc<Semaphore>>) -> Result<(Self, FoldedBuckets)> {
         let (tasks, removed) = buckets_over_limit(index_table).await?;
         let mut writer = Self::with_limits(index_table, &CreateIndexOptions::default(), max_buffered, flush_gate)?;
@@ -630,6 +662,7 @@ impl IndexEntryWriter {
     }
 
     /// Finish a writer opened by [`Self::open_folding`]. `entries` excludes copied rows.
+    #[allow(dead_code)]
     pub(crate) async fn close_folded(self, fold: FoldedBuckets) -> Result<WrittenIndex> {
         let (files, total) = self.close().await?;
         if total < fold.rewritten {
@@ -727,6 +760,21 @@ async fn copy_index_tasks(index_table: &Table, tasks: Vec<FileScanTask>, writer:
 fn sort_by_key(batch: &RecordBatch) -> Result<RecordBatch> {
     let idx = arrow_ord::sort::sort_to_indices(batch.column(0), None, None).map_err(ext("sort index batch"))?;
     arrow_select::take::take_record_batch(batch, &idx).map_err(ext("sort index batch"))
+}
+
+/// Make `table` format v3 before an index snapshot is written.
+///
+/// Memory, Glue, HMS, and SQL catalogs honor `TableCreation::format_version`. The REST
+/// create body in `iceberg-catalog-rest` 0.11 does not, so those catalogs return their
+/// default (usually v2). Upgrade then, including an index that was created earlier as v2.
+/// A v3 table is returned unchanged, so a retried upgrade is not committed again.
+pub(crate) async fn ensure_index_v3(catalog: &dyn Catalog, table: Table) -> Result<Table> {
+    if table.metadata().format_version() == INDEX_FORMAT_VERSION {
+        return Ok(table);
+    }
+    let tx = Transaction::new(&table);
+    let tx = tx.upgrade_table_version().set_format_version(INDEX_FORMAT_VERSION).apply(tx)?;
+    tx.commit(catalog).await
 }
 
 async fn commit_append(catalog: &dyn Catalog, table: &Table, files: Vec<DataFile>) -> Result<Table> {

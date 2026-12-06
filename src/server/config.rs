@@ -37,6 +37,182 @@ fn default_group_rows() -> u64 {
     50_000
 }
 
+fn default_opt_interval() -> u64 {
+    5_000
+}
+
+fn default_opt_cooldown() -> u64 {
+    2_000
+}
+
+fn default_opt_min_files() -> usize {
+    8
+}
+
+fn default_opt_max_files() -> usize {
+    8
+}
+
+fn default_layout_rate() -> f64 {
+    0.05
+}
+
+fn default_backoff() -> u32 {
+    3
+}
+
+fn default_max_auto_indexes() -> usize {
+    2
+}
+
+fn default_min_query_samples() -> u32 {
+    32
+}
+
+fn default_max_selectivity() -> f64 {
+    0.10
+}
+
+fn default_shadow_samples() -> u32 {
+    32
+}
+
+fn default_promote_factor() -> f64 {
+    0.8
+}
+
+fn default_write_regress_pct() -> f64 {
+    15.0
+}
+
+fn default_disable_windows() -> u32 {
+    2
+}
+
+fn default_auto_index_cooldown() -> u64 {
+    600_000
+}
+
+fn default_index_margin_bytes() -> i64 {
+    crate::query::DEFAULT_ROUTE_MARGIN_BYTES
+}
+
+fn default_rewrite_plan_us() -> u64 {
+    10_000
+}
+
+fn default_small_file_bytes() -> Option<u64> {
+    Some(32 << 20)
+}
+
+/// Background data compaction. Off unless `enabled` is true. Query replicas must leave it off.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptimizeSection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_opt_interval")]
+    pub interval_ms: u64,
+    #[serde(default = "default_opt_cooldown")]
+    pub cooldown_ms: u64,
+    #[serde(default = "default_opt_min_files")]
+    pub min_files_with_deletes: usize,
+    #[serde(default = "default_opt_min_files")]
+    pub min_delete_files: usize,
+    #[serde(default = "default_opt_max_files")]
+    pub max_files_per_pass: usize,
+    /// 0 skips small-file binpack. Default 32 MiB.
+    #[serde(default = "default_small_file_bytes")]
+    pub small_file_bytes: Option<u64>,
+    #[serde(default = "default_layout_rate")]
+    pub layout_scan_rate: f64,
+    #[serde(default = "default_backoff")]
+    pub backoff_conflicts: u32,
+    /// Create equality indexes from `/query` history. Off until compact is proven.
+    #[serde(default)]
+    pub auto_index: bool,
+    #[serde(default = "default_max_auto_indexes")]
+    pub max_auto_indexes: usize,
+    #[serde(default = "default_min_query_samples")]
+    pub min_query_samples: u32,
+    #[serde(default = "default_max_selectivity")]
+    pub max_selectivity: f64,
+    #[serde(default = "default_shadow_samples")]
+    pub shadow_samples: u32,
+    /// Index path must be this times faster than scan to promote. `0` skips the speed check.
+    #[serde(default = "default_promote_factor")]
+    pub promote_factor: f64,
+    #[serde(default = "default_write_regress_pct")]
+    pub write_regress_pct: f64,
+    #[serde(default = "default_disable_windows")]
+    pub disable_windows: u32,
+    #[serde(default = "default_auto_index_cooldown")]
+    pub auto_index_cooldown_ms: u64,
+    /// Extra bytes on the index-path estimate (same default as lookup routing). Tests may set 0.
+    #[serde(default = "default_index_margin_bytes")]
+    pub index_margin_bytes: i64,
+    /// Cold-plan p50 `plan_us` (µs) that triggers a manifest rewrite. `0` disables.
+    #[serde(default = "default_rewrite_plan_us")]
+    pub rewrite_manifests_plan_us: u64,
+    /// Snapshot expiry + optional orphan cleanup. `0` disables the timer.
+    #[serde(default)]
+    pub expire_interval_ms: u64,
+    /// Expire snapshots older than this many milliseconds. Omit to use table properties.
+    #[serde(default)]
+    pub expire_max_age_ms: Option<u64>,
+    /// Keep at least this many snapshots. Omit to use table properties.
+    #[serde(default)]
+    pub expire_retain_last: Option<usize>,
+    /// Delete unreferenced files older than this. `None` or `0` skips orphan listing (needed on S3).
+    #[serde(default)]
+    pub orphan_max_age_ms: Option<u64>,
+}
+
+impl Default for OptimizeSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_ms: default_opt_interval(),
+            cooldown_ms: default_opt_cooldown(),
+            min_files_with_deletes: default_opt_min_files(),
+            min_delete_files: default_opt_min_files(),
+            max_files_per_pass: default_opt_max_files(),
+            small_file_bytes: Some(32 << 20),
+            layout_scan_rate: default_layout_rate(),
+            backoff_conflicts: default_backoff(),
+            auto_index: false,
+            max_auto_indexes: default_max_auto_indexes(),
+            min_query_samples: default_min_query_samples(),
+            max_selectivity: default_max_selectivity(),
+            shadow_samples: default_shadow_samples(),
+            promote_factor: default_promote_factor(),
+            write_regress_pct: default_write_regress_pct(),
+            disable_windows: default_disable_windows(),
+            auto_index_cooldown_ms: default_auto_index_cooldown(),
+            index_margin_bytes: default_index_margin_bytes(),
+            rewrite_manifests_plan_us: default_rewrite_plan_us(),
+            expire_interval_ms: 0,
+            expire_max_age_ms: None,
+            expire_retain_last: None,
+            orphan_max_age_ms: None,
+        }
+    }
+}
+
+impl OptimizeSection {
+    pub(crate) fn policy(&self) -> crate::optimize::OptimizePolicy {
+        crate::optimize::OptimizePolicy {
+            min_files_with_deletes: self.min_files_with_deletes,
+            min_delete_files: self.min_delete_files,
+            max_files_per_pass: self.max_files_per_pass.max(1),
+            small_file_bytes: self.small_file_bytes.filter(|n| *n > 0),
+            layout_scan_rate: self.layout_scan_rate,
+            backoff_conflicts: self.backoff_conflicts,
+            rewrite_manifests_plan_us: self.rewrite_manifests_plan_us,
+        }
+    }
+}
+
 /// `server` section.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +234,9 @@ pub struct ServerSection {
     /// Incoming rows that may share one append or merge-on-read commit.
     #[serde(default = "default_group_rows")]
     pub group_commit_max_batch_rows: u64,
+    /// Writer-only background compaction. Default off. Query replicas must keep this off.
+    #[serde(default)]
+    pub optimize: OptimizeSection,
 }
 
 /// `rest` or `memory`.
@@ -196,6 +375,21 @@ impl ServerConfig {
         if self.server.max_json_bytes == 0 || self.server.max_rows == 0 {
             return Err(invalid("server.max_json_bytes and server.max_rows must be >= 1"));
         }
+        if self.server.optimize.max_files_per_pass == 0 {
+            return Err(invalid("server.optimize.max_files_per_pass must be >= 1"));
+        }
+        if !(0.0..=1.0).contains(&self.server.optimize.layout_scan_rate) {
+            return Err(invalid("server.optimize.layout_scan_rate must be between 0 and 1"));
+        }
+        if !(0.0..=1.0).contains(&self.server.optimize.max_selectivity) {
+            return Err(invalid("server.optimize.max_selectivity must be between 0 and 1"));
+        }
+        if self.server.optimize.promote_factor < 0.0 {
+            return Err(invalid("server.optimize.promote_factor must be >= 0"));
+        }
+        if self.server.optimize.disable_windows == 0 {
+            return Err(invalid("server.optimize.disable_windows must be >= 1"));
+        }
         reject_empty_tokens("admin_tokens", &self.admin_tokens)?;
         match self.catalog.kind {
             CatalogKind::Rest => {
@@ -241,6 +435,26 @@ impl ServerConfig {
             }
         }
         Ok(())
+    }
+
+    /// `ICEBERG_OPTIMIZE=0|false` forces the loop off (query replicas). `1|true` forces it on.
+    /// `ICEBERG_AUTO_INDEX` likewise forces `optimize.auto_index`.
+    /// `ICEBERG_EXPIRE=0|false` forces `optimize.expire_interval_ms = 0`.
+    pub fn apply_optimize_env(&mut self) {
+        match std::env::var("ICEBERG_OPTIMIZE") {
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.enabled = false,
+            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => self.server.optimize.enabled = true,
+            _ => {}
+        }
+        match std::env::var("ICEBERG_AUTO_INDEX") {
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.auto_index = false,
+            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => self.server.optimize.auto_index = true,
+            _ => {}
+        }
+        match std::env::var("ICEBERG_EXPIRE") {
+            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.expire_interval_ms = 0,
+            _ => {}
+        }
     }
 
     /// Open the catalog and the committer described by this file.
@@ -458,6 +672,26 @@ tables:
 "#,
         );
         assert!(ServerConfig::from_yaml(&locked).is_ok());
+    }
+
+    #[test]
+    fn optimize_defaults_off() {
+        let cfg = ServerConfig::from_yaml(&rest_shell(
+            r#"
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+"#,
+        ))
+        .unwrap();
+        assert!(!cfg.server.optimize.enabled);
+        assert_eq!(cfg.server.optimize.max_files_per_pass, 8);
+        assert_eq!(cfg.server.optimize.min_delete_files, 8);
+        assert!(!cfg.server.optimize.auto_index);
+        assert_eq!(cfg.server.optimize.max_auto_indexes, 2);
+        assert_eq!(cfg.server.optimize.min_query_samples, 32);
+        assert_eq!(cfg.server.optimize.rewrite_manifests_plan_us, 10_000);
+        assert_eq!(cfg.server.optimize.expire_interval_ms, 0);
     }
 
     #[test]

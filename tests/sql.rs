@@ -18,6 +18,7 @@ use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_index_ext::sql::IndexedSession;
+use iceberg_index_ext::{IndexManager, IndexUse};
 use parquet::file::properties::WriterProperties;
 
 struct Env {
@@ -356,4 +357,21 @@ async fn create_index_include_projects_from_the_index() {
     let b = collect(&s, "SELECT amount FROM ice.ns.orders WHERE email = 'user7@example.com'").await;
     let amount = b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
     assert_eq!(amount, 70);
+}
+
+#[tokio::test]
+async fn sql_plan_ignores_disabled() {
+    let env = setup().await;
+    append(&env, 0..300, 100).await;
+    let s = session(&env).await;
+    collect(&s, "CREATE INDEX idx_email ON ns.orders (email) WITH (buckets = 4)").await;
+    let q = "SELECT id FROM ice.ns.orders WHERE email = 'user7@example.com'";
+    assert!(explain(&s, q).await.contains("IndexedIcebergScanExec"));
+    IndexManager::new(env.catalog.clone())
+        .set_use_state(&env.ident, "idx_email", IndexUse::Disabled)
+        .await
+        .unwrap();
+    let plan = explain(&s, q).await;
+    assert!(!plan.contains("IndexedIcebergScanExec"), "{plan}");
+    assert_eq!(ids(&collect(&s, q).await), vec![7]);
 }

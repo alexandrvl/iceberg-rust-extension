@@ -3,9 +3,8 @@
 //! * [`Maintenance::compact_index`] — rewrites an index table keeping only *live* entries:
 //!   pointers into files still live at the index's synced snapshot and not deleted there.
 //!   A bucket with more than [`INDEX_BUCKET_FILE_LIMIT`] files is rewritten even when every
-//!   entry is live. Writer commits fold a bucket over that limit into the same snapshot as
-//!   their new index rows; this pass still drops dead entries, and it still folds buckets
-//!   that grew through refresh rather than a writer commit.
+//!   entry is live. Writer commits only append new index files. This pass drops dead entries
+//!   and rewrites buckets that grew past the file limit.
 //!   Pointers are immutable, so an entry dead at the synced snapshot stays dead (a rollback
 //!   past it makes the index non-ancestral, which forces a rebuild anyway).
 //! * [`Maintenance::compact_data_files`] — rewrites base data files that carry deletes (and
@@ -42,14 +41,14 @@ use roaring::RoaringTreemap;
 
 use crate::arrow_util::{conform, to_string_array};
 use crate::commit::{TableCommitter, is_conflict};
-use crate::deletes::DeleteResolver;
+use crate::deletes::{DeleteResolver, DvCache};
 use crate::error::{ext, feature, invalid, unexpected};
 use crate::manager::{IndexEntryWriter, IndexManager, RefreshOutcome, synced_is_ancestor};
-use crate::mutate::{IndexSync, commit_with_indexes, write_data_files};
+use crate::mutate::{IndexSync, commit_with_indexes, write_data_files_with};
 use crate::query::max_files_in_one_bucket;
 use crate::registry::{self, IndexDefinition};
 use crate::schema::{COL_FILE, COL_KEY, COL_POS, COL_SEQ};
-use crate::snapshot::{DeleteFileKey, SnapshotBuilder};
+use crate::snapshot::{DeleteFileKey, MANIFEST_BINPACK_MIN_MANIFESTS, SnapshotBuilder};
 
 /// Files whose delete sets are resolved concurrently.
 const DELETE_RESOLVE_CONCURRENCY: usize = 16;
@@ -71,13 +70,29 @@ pub struct IndexCompaction {
     pub committed: bool,
 }
 
+/// How [`DataCompactionOptions::max_files`] picks among eligible files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RewriteOrder {
+    /// Most attached delete files first, then smallest data file.
+    #[default]
+    DeletesDesc,
+    /// Smallest data file first, then most deletes.
+    SizeAsc,
+}
+
 /// Options for [`Maintenance::compact_data_files`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataCompactionOptions {
     /// Rewrite files that have position deletes / DVs / equality deletes.
     pub rewrite_files_with_deletes: bool,
     /// Also rewrite files smaller than this (only when at least two are found).
     pub small_file_bytes: Option<u64>,
+    /// Cap files rewritten in this commit. `None` rewrites every eligible file.
+    pub max_files: Option<usize>,
+    /// Order used when [`Self::max_files`] truncates the eligible set.
+    pub rewrite_order: RewriteOrder,
+    /// Always include these data-file paths (a dominant file with no page index).
+    pub force_paths: Vec<String>,
 }
 
 impl Default for DataCompactionOptions {
@@ -85,6 +100,9 @@ impl Default for DataCompactionOptions {
         Self {
             rewrite_files_with_deletes: true,
             small_file_bytes: None,
+            max_files: None,
+            rewrite_order: RewriteOrder::DeletesDesc,
+            force_paths: Vec::new(),
         }
     }
 }
@@ -100,6 +118,14 @@ pub struct DataCompaction {
     /// Index entries written for the new files (pointer remap), over all synced indexes.
     pub index_entries: u64,
     pub snapshot_id: Option<i64>,
+}
+
+/// Result of [`Maintenance::rewrite_manifests`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestRewrite {
+    pub manifests_before: usize,
+    pub manifests_after: usize,
+    pub committed: bool,
 }
 
 /// Options for [`Maintenance::expire_snapshots`]; unset fields use the table properties
@@ -190,7 +216,7 @@ impl Maintenance {
     async fn compact_index_once(&self, base: &TableIdent, name: &str) -> Result<IndexCompaction> {
         let table = self.catalog.load_table(base).await?;
         let def = registry::get_index(table.metadata(), name)?.ok_or_else(|| invalid(format!("index {name} not found on {base}")))?;
-        let index_table = self.catalog.load_table(&def.index_ident()?).await?;
+        let index_table = crate::manager::ensure_index_v3(self.catalog.as_ref(), self.catalog.load_table(&def.index_ident()?).await?).await?;
         let Some(index_snapshot) = index_table.metadata().current_snapshot().cloned() else {
             return Ok(IndexCompaction::default());
         };
@@ -305,6 +331,47 @@ impl Maintenance {
         self.retry(|| self.compact_data_once(base, &opts)).await
     }
 
+    /// Pack small manifests of `base` into fewer list entries. No data-file rewrite.
+    /// No-op when the list is at most [`MANIFEST_BINPACK_MIN_MANIFESTS`] long.
+    pub async fn rewrite_manifests(&self, base: &TableIdent) -> Result<ManifestRewrite> {
+        self.retry(|| self.rewrite_manifests_once(base)).await
+    }
+
+    async fn rewrite_manifests_once(&self, base: &TableIdent) -> Result<ManifestRewrite> {
+        let table = self.catalog.load_table(base).await?;
+        let Some(current) = table.metadata().current_snapshot().cloned() else {
+            return Ok(ManifestRewrite::default());
+        };
+        let before = table.manifest_list_reader(&current).load().await?.entries().len();
+        if before <= MANIFEST_BINPACK_MIN_MANIFESTS {
+            return Ok(ManifestRewrite {
+                manifests_before: before,
+                manifests_after: before,
+                committed: false,
+            });
+        }
+        let mut snap = SnapshotBuilder::new(&table);
+        snap.with_manifest_binpack(true);
+        snap.set_summary_property("ext.manifest.rewrite", "true");
+        let id = snap.snapshot_id();
+        let change = snap.build().await?;
+        match self.committer.commit(vec![change]).await {
+            Ok(()) => {}
+            Err(_) if crate::mutate::snapshot_landed(self.catalog.as_ref(), base, id).await => {}
+            Err(e) => return Err(e),
+        }
+        let table = self.catalog.load_table(base).await?;
+        let after = match table.metadata().current_snapshot() {
+            Some(s) => table.manifest_list_reader(s).load().await?.entries().len(),
+            None => 0,
+        };
+        Ok(ManifestRewrite {
+            manifests_before: before,
+            manifests_after: after,
+            committed: true,
+        })
+    }
+
     async fn compact_data_once(&self, base: &TableIdent, opts: &DataCompactionOptions) -> Result<DataCompaction> {
         let table = self.catalog.load_table(base).await?;
         let Some(current) = table.metadata().current_snapshot().cloned() else {
@@ -332,10 +399,11 @@ impl Maintenance {
                     .insert(t.data_file_path().to_string());
             }
         }
+        let force: HashSet<&str> = opts.force_paths.iter().map(String::as_str).collect();
         let mut chosen: Vec<FileScanTask> = Vec::new();
         let mut small: Vec<FileScanTask> = Vec::new();
         for t in tasks {
-            if opts.rewrite_files_with_deletes && !t.deletes().is_empty() {
+            if force.contains(t.data_file_path()) || (opts.rewrite_files_with_deletes && !t.deletes().is_empty()) {
                 chosen.push(t);
             } else if opts.small_file_bytes.is_some_and(|lim| t.file_size_in_bytes() < lim) {
                 small.push(t);
@@ -344,6 +412,24 @@ impl Maintenance {
         if small.len() >= 2 || (!small.is_empty() && !chosen.is_empty()) {
             chosen.append(&mut small);
         }
+        match opts.rewrite_order {
+            RewriteOrder::DeletesDesc => {
+                chosen.sort_by(|a, b| {
+                    b.deletes()
+                        .len()
+                        .cmp(&a.deletes().len())
+                        .then(a.file_size_in_bytes().cmp(&b.file_size_in_bytes()))
+                });
+            }
+            RewriteOrder::SizeAsc => {
+                chosen.sort_by(|a, b| {
+                    a.file_size_in_bytes()
+                        .cmp(&b.file_size_in_bytes())
+                        .then(b.deletes().len().cmp(&a.deletes().len()))
+                });
+            }
+        }
+        chosen = keep_one_partition(chosen, opts.max_files, !opts.force_paths.is_empty());
         // Removing a file requires reading all of it: refuse split tasks (byte ranges)
         // instead of silently losing the rows outside the planned range.
         if let Some(t) = chosen.iter().find(|t| t.start() != 0 || t.length() != t.file_size_in_bytes()) {
@@ -358,6 +444,7 @@ impl Maintenance {
             return Ok(DataCompaction::default());
         }
 
+        let expected_live = path_scoped_live_rows(&table, &chosen).await?;
         let removed_files: Vec<String> = chosen.iter().map(|t| t.data_file_path().to_string()).collect();
         // Position delete files (DVs, file-scoped or partition-scoped) all of whose live data
         // files are rewritten become useless and are removed. Equality deletes stay: they
@@ -385,10 +472,20 @@ impl Maintenance {
             .map(|b| conform(b, &arrow))
             .collect::<Result<Vec<_>>>()?;
         let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
+        // The Arrow reader is what gets committed. Our resolver counts by file path inside
+        // each delete file. A shorter Arrow read means a same-snapshot position delete was
+        // applied to a replacement row; committing that would store the loss.
+        if let Some(expected) = expected_live
+            && rows < expected
+        {
+            return Err(unexpected(format!(
+                "data compaction read {rows} live rows, path-scoped deletes leave {expected}; refusing to commit the loss"
+            )));
+        }
         let new_files = if batches.is_empty() {
             vec![]
         } else {
-            write_data_files(&table, batches).await?
+            write_data_files_with(&table, batches, true).await?
         };
 
         let mut snap = SnapshotBuilder::new(&table);
@@ -649,6 +746,38 @@ async fn referenced_files(table: &Table) -> Result<HashSet<String>> {
     Ok(out)
 }
 
+/// When `max_files` caps a pass, rewrite files of one partition only so output stays
+/// partition-aligned. `force` (layout rewrite of a named path) skips grouping.
+fn keep_one_partition(mut chosen: Vec<FileScanTask>, max: Option<usize>, force: bool) -> Vec<FileScanTask> {
+    if !force && max.is_some() {
+        let mut groups: BTreeMap<String, Vec<FileScanTask>> = BTreeMap::new();
+        for t in chosen {
+            groups.entry(partition_key(&t)).or_default().push(t);
+        }
+        chosen = groups
+            .into_values()
+            .max_by(|a, b| {
+                a.len().cmp(&b.len()).then_with(|| {
+                    let da: usize = a.iter().map(|t| t.deletes().len()).sum();
+                    let db: usize = b.iter().map(|t| t.deletes().len()).sum();
+                    da.cmp(&db)
+                })
+            })
+            .unwrap_or_default();
+    }
+    if let Some(n) = max {
+        chosen.truncate(n);
+    }
+    chosen
+}
+
+fn partition_key(task: &FileScanTask) -> String {
+    match task.partition() {
+        None => String::new(),
+        Some(s) => format!("{s:?}"),
+    }
+}
+
 async fn expire(catalog: &dyn Catalog, ident: &TableIdent, opts: &ExpireOptions) -> Result<usize> {
     let table = catalog.load_table(ident).await?;
     let before = table.metadata().snapshots().count();
@@ -663,6 +792,32 @@ async fn expire(catalog: &dyn Catalog, ident: &TableIdent, opts: &ExpireOptions)
     let tx = action.apply(tx)?;
     let table = tx.commit(catalog).await?;
     Ok(before.saturating_sub(table.metadata().snapshots().count()))
+}
+
+/// Live rows of `tasks` using path-scoped position deletes. `None` when a task has equality
+/// deletes (not countable by position) or a position delete that does not resolve.
+async fn path_scoped_live_rows(table: &Table, tasks: &[FileScanTask]) -> Result<Option<u64>> {
+    if tasks
+        .iter()
+        .any(|t| t.deletes().iter().any(|d| d.file_type == DataContentType::EqualityDeletes))
+    {
+        return Ok(None);
+    }
+    let wanted: BTreeSet<String> = tasks.iter().map(|t| t.data_file_path().to_string()).collect();
+    let resolver = DeleteResolver::new(table.file_io().clone(), wanted, Arc::new(DvCache::default()));
+    let mut seen = HashSet::new();
+    let mut live = 0u64;
+    for task in tasks {
+        if !seen.insert(task.data_file_path().to_string()) {
+            continue;
+        }
+        let (Some(deleted), Some(total)) = (resolver.all_deleted_positions(task).await?, task.record_count()) else {
+            return Ok(None);
+        };
+        let dropped = deleted.iter().filter(|pos| *pos < total).count() as u64;
+        live += total.saturating_sub(dropped);
+    }
+    Ok(Some(live))
 }
 
 /// Live positions of the files covered by an index at its synced snapshot.

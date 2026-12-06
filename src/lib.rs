@@ -17,6 +17,7 @@ mod error;
 pub mod maintenance;
 pub mod manager;
 pub mod mutate;
+pub mod optimize;
 pub mod point_reader;
 pub mod query;
 mod rebase;
@@ -33,10 +34,14 @@ mod tap;
 
 pub use commit::{CatalogSwapCommitter, TableChange, TableCommitter};
 pub use maintenance::{
-    DataCompaction, DataCompactionOptions, ExpireOptions, ExpireOutcome, FileLister, IndexCompaction, ListedFile, LocalFileLister, Maintenance, OrphanOptions,
-    OrphanOutcome,
+    DataCompaction, DataCompactionOptions, ExpireOptions, ExpireOutcome, FileLister, IndexCompaction, ListedFile, LocalFileLister, Maintenance,
+    ManifestRewrite, OrphanOptions, OrphanOutcome, RewriteOrder,
 };
 pub use manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
 pub use mutate::{MutationOutcome, RowMutator, Selection, WriteMode, WriteOutcome};
+pub use optimize::{
+    FlightWindow, IndexCostEstimate, IndexCostPolicy, OptimizeAction, OptimizePolicy, TableHealth, TableHealthCache, decide, estimate_index, inspect_table,
+    recommend_index,
+};
 pub use query::{IndexCombine, IndexProbe, IndexedQuery, LookupResult, LookupStats};
-pub use registry::{IncludedColumn, IndexDefinition};
+pub use registry::{IncludedColumn, IndexDefinition, IndexOrigin, IndexUse};

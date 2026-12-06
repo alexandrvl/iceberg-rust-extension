@@ -7,7 +7,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::expr::Reference;
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::spec::{DataFileFormat, Datum, NestedField, PrimitiveType, Schema, Type};
+use iceberg::spec::{DataFileFormat, Datum, FormatVersion, NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -16,7 +16,7 @@ use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator,
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
-use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexedQuery, RefreshOutcome};
+use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexOrigin, IndexUse, IndexedQuery, RefreshOutcome};
 use parquet::file::properties::WriterProperties;
 
 struct Env {
@@ -26,6 +26,10 @@ struct Env {
 }
 
 async fn setup() -> Env {
+    setup_version(FormatVersion::V2).await
+}
+
+async fn setup_version(version: FormatVersion) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let catalog = MemoryCatalogBuilder::default()
         .with_storage_factory(Arc::new(LocalFsStorageFactory))
@@ -46,7 +50,7 @@ async fn setup() -> Env {
         ])
         .build()
         .unwrap();
-    let creation = TableCreation::builder().name("orders".into()).schema(schema).build();
+    let creation = TableCreation::builder().name("orders".into()).schema(schema).format_version(version).build();
     catalog.create_table(&ns, creation).await.unwrap();
     Env {
         _dir: dir,
@@ -128,6 +132,21 @@ async fn scan_ids(env: &Env, keys: &[&str]) -> Vec<i64> {
 
 fn keys(k: &[&str]) -> Vec<Datum> {
     k.iter().map(|s| Datum::string(*s)).collect()
+}
+
+#[tokio::test]
+async fn index_table_is_v3_for_v2_and_v3_base() {
+    for version in [FormatVersion::V2, FormatVersion::V3] {
+        let env = setup_version(version).await;
+        append(&env, 0..10, 10).await;
+        let mgr = IndexManager::new(env.catalog.clone());
+        let def = mgr.create_index(&env.ident, "idx_email", "email", Default::default()).await.unwrap();
+        let base = env.catalog.load_table(&env.ident).await.unwrap();
+        let index = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
+        assert_eq!(base.metadata().format_version(), version);
+        assert_eq!(index.metadata().format_version(), FormatVersion::V3);
+        assert!(index.metadata().current_snapshot().is_some());
+    }
 }
 
 #[tokio::test]
@@ -455,5 +474,56 @@ async fn many_uncompacted_index_files_match_scan() {
     let r = q.get_by_keys(&env.ident, "email", &keys(&k), None).await.unwrap();
     assert!(r.stats.used_index, "{:?}", r.stats);
     assert!(r.stats.index_hits > 0, "{:?}", r.stats);
+    assert_eq!(ids(&r.batches), scan_ids(&env, &k).await);
+}
+
+#[tokio::test]
+async fn shadow_index_not_used_by_lookup() {
+    let env = setup().await;
+    append(&env, 0..500, 250).await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    mgr.create_index(
+        &env.ident,
+        "auto_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 4,
+            use_state: IndexUse::Shadow,
+            origin: IndexOrigin::Auto,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let k = ["user7@example.com"];
+    let q = IndexedQuery::new(env.catalog.clone());
+    let r = q.get_by_keys(&env.ident, "email", &keys(&k), None).await.unwrap();
+    assert!(!r.stats.used_index, "{:?}", r.stats);
+    assert_eq!(ids(&r.batches), scan_ids(&env, &k).await);
+}
+
+#[tokio::test]
+async fn promote_then_lookup_uses_index() {
+    let env = setup().await;
+    append(&env, 0..500, 250).await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    mgr.create_index(
+        &env.ident,
+        "auto_email",
+        "email",
+        CreateIndexOptions {
+            buckets: 4,
+            use_state: IndexUse::Shadow,
+            origin: IndexOrigin::Auto,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    mgr.set_use_state(&env.ident, "auto_email", IndexUse::Active).await.unwrap();
+    let k = ["user7@example.com"];
+    let q = IndexedQuery::new(env.catalog.clone());
+    let r = q.get_by_keys(&env.ident, "email", &keys(&k), None).await.unwrap();
+    assert!(r.stats.used_index, "{:?}", r.stats);
     assert_eq!(ids(&r.batches), scan_ids(&env, &k).await);
 }

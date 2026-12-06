@@ -1,0 +1,40 @@
+# Smart-meter soak: table schema, indexes, and defaults.
+# Env vars in loadtest.env (LOAD_TEST_DURATION, CONCURRENCY, DYNAMIC_INDEXES, …) override soak knobs.
+# Schema and indexes are edited here — no Rust rebuild.
+
+table:
+  namespace: metering
+  name: meter_readings
+  format_version: 2
+  schema:
+    - { name: surrogate_key, type: string, required: true }
+    - { name: interval_id, type: string, required: true }
+    - { name: eic_code, type: string, required: true }
+    - { name: interval_start, type: timestamp, required: true }
+    - { name: interval_end, type: timestamp, required: true }
+    - { name: reading_type, type: string, required: true }
+    - { name: value, type: double, required: true }
+    - { name: status, type: string, required: true }
+    - { name: active, type: boolean, required: true }
+    - { name: received_at, type: timestamp, required: true }
+
+# skip_if_dynamic: omitted when DYNAMIC_INDEXES=1 so the writer can build auto_<column>.
+# Merge-on-read still needs a PK index; never mark idx_surrogate_key skip_if_dynamic.
+indexes:
+  - name: idx_surrogate_key
+    column: surrogate_key
+    buckets: 64
+  - name: idx_interval_id
+    column: interval_id
+    buckets: 64
+    included: [surrogate_key, value, status, active]
+    skip_if_dynamic: true
+
+soak:
+  duration: 3h
+  customers: 1000000
+  concurrency: 8
+  min_batch_size: 1
+  max_batch_size: 5000
+  duplicate_rate: 0.05
+  revision_rate: 0.03

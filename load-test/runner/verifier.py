@@ -1,5 +1,6 @@
+import asyncio
 import time
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Optional
 import aiohttp
 import trino
 
@@ -36,42 +37,70 @@ class TestVerifier:
             data = await resp.json()
             return {"status": resp.status, "duration_ms": dur, "response": data}
 
-    async def verify_indexes_health(self, session: aiohttp.ClientSession) -> Dict[str, Any]:
+    async def verify_indexes_health(
+        self,
+        session: aiohttp.ClientSession,
+        dynamic_indexes: bool = False,
+        wait_sec: float = 0.0,
+        sample_keys: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        deadline = time.time() + max(0.0, wait_sec)
+        last: Dict[str, Any] = {"pass": False, "indexes": []}
+        keys = [k for k in (sample_keys or []) if k]
+        if dynamic_indexes and keys:
+            # FlightRing is 256 samples and skips auto-create while writes > 64.
+            # After a write-heavy soak, POST /query here so the writer can tick.
+            print("  priming writer /query history for auto-index (flush write-heavy FlightRing)...")
+            await self._poke_interval_queries(session, keys, n=200)
+        while True:
+            last = await self._list_indexes(session)
+            indexes = last.get("indexes") or []
+            last["pass"] = self._indexes_healthy(indexes, dynamic_indexes)
+            if last["pass"] or time.time() >= deadline:
+                return last
+            names = [idx.get("name") for idx in indexes]
+            print(f"  waiting for auto_interval_id (have {names}); compact-first may delay create...")
+            if keys:
+                await self._poke_interval_queries(session, keys, n=32)
+            await asyncio.sleep(5)
+
+    async def _list_indexes(self, session: aiohttp.ClientSession) -> Dict[str, Any]:
         url = f"{self.rest_url}/v1/tables/{self.trino_schema}/{self.table_name}/indexes"
         headers = {"Authorization": f"Bearer {self.read_token}", "Content-Type": "application/json"}
         async with session.get(url, headers=headers) as resp:
             if resp.status != 200:
-                return {"pass": False, "error": f"HTTP {resp.status}"}
+                body = await resp.text()
+                return {"pass": False, "error": f"HTTP {resp.status}: {body}", "indexes": []}
             data = await resp.json()
-            indexes = data.get("indexes", [])
-            all_synced = len(indexes) >= 2 and all(idx.get("synced") is True for idx in indexes)
-            return {
-                "pass": all_synced,
-                "indexes": indexes,
-            }
+            return {"pass": False, "indexes": data.get("indexes", [])}
 
-    def execute_trino_optimize(self) -> Dict[str, Any]:
-        conn = trino.dbapi.connect(
-            host=self.trino_host,
-            port=self.trino_port,
-            user=self.trino_user,
-            catalog=self.trino_catalog,
-            schema=self.trino_schema,
-        )
-        cur = conn.cursor()
-        t0 = time.time()
-        optimize_sql = f"ALTER TABLE {self.full_table} EXECUTE optimize"
-        print(f"Executing in Trino: {optimize_sql}...")
-        try:
-            cur.execute(optimize_sql)
-            rows = cur.fetchall()
-            dur_sec = time.time() - t0
-            return {"success": True, "duration_sec": dur_sec, "output": rows}
-        except Exception as e:
-            return {"success": False, "duration_sec": time.time() - t0, "error": str(e)}
-        finally:
-            cur.close()
-            conn.close()
+    async def _poke_interval_queries(self, session: aiohttp.ClientSession, keys: List[str], n: int) -> None:
+        url = f"{self.rest_url}/v1/tables/{self.trino_schema}/{self.table_name}/query"
+        headers = {"Authorization": f"Bearer {self.read_token}", "Content-Type": "application/json"}
+
+        async def one(iid: str) -> None:
+            payload = {"column": "interval_id", "keys": [iid], "select": ["surrogate_key"]}
+            try:
+                async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                    await resp.read()
+            except Exception:
+                pass
+
+        chosen = [keys[i % len(keys)] for i in range(n)]
+        await asyncio.gather(*[one(k) for k in chosen])
+
+    @staticmethod
+    def _indexes_healthy(indexes: List[Any], dynamic_indexes: bool) -> bool:
+        if not indexes or not all(idx.get("synced") is True for idx in indexes):
+            return False
+        names = {idx.get("name") for idx in indexes}
+        if dynamic_indexes:
+            if "idx_interval_id" in names:
+                return False
+            return "idx_surrogate_key" in names and any(
+                idx.get("origin") == "auto" and idx.get("column") == "interval_id" for idx in indexes
+            )
+        return "idx_surrogate_key" in names and "idx_interval_id" in names
 
     def run_trino_invariants(self, expected_metrics: Dict[str, Any]) -> Dict[str, Any]:
         conn = trino.dbapi.connect(

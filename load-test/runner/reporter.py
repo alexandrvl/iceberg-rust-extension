@@ -1,6 +1,77 @@
 import os
+import shutil
 from datetime import datetime, timezone
-from typing import Dict, Any
+from typing import Any, Dict, List, Optional
+
+from artifacts import RunArtifacts, method_doc
+
+
+def _fmt_ms(v: Optional[float]) -> str:
+    if v is None:
+        return "n/a"
+    return f"{v:.1f}"
+
+
+def _downsample(samples: List[Dict[str, Any]], max_rows: int = 36) -> List[Dict[str, Any]]:
+    if len(samples) <= max_rows:
+        return samples
+    step = max(1, len(samples) // max_rows)
+    out = list(samples[::step])
+    if samples[-1] is not out[-1]:
+        out.append(samples[-1])
+    return out
+
+
+def _metrics_table(samples: List[Dict[str, Any]]) -> str:
+    if not samples:
+        return "_No periodic samples were recorded._\n"
+    rows = ""
+    for s in _downsample(samples):
+        c = s.get("client") or {}
+        srv = s.get("server") or {}
+        iv = s.get("interval") or {}
+        rows += (
+            f"| {s.get('elapsed_s', 0):.0f} | {c.get('rows_total', 0):,} | {c.get('rows_per_sec', 0):,.0f} | "
+            f"{_fmt_ms(c.get('write_p50_ms'))} / {_fmt_ms(c.get('write_p95_ms'))} | "
+            f"{_fmt_ms(iv.get('write_lock_wait_ms'))} | {_fmt_ms(iv.get('write_mutate_ms'))} | "
+            f"{_fmt_ms(iv.get('query_total_ms'))} | {srv.get('write_conflicts', 0):.0f} | "
+            f"{srv.get('optimize_runs', 0):.0f}/{srv.get('optimize_failures', 0):.0f} | "
+            f"{srv.get('index_compact_runs', 0):.0f}/{srv.get('index_compact_failures', 0):.0f} |\n"
+        )
+    return (
+        "| Elapsed s | Rows | rows/s | Client write p50/p95 | Interval lock wait | Interval mutate | Interval query | Conflicts | Optimize ok/fail | Idx compact ok/fail |\n"
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+        f"{rows}"
+    )
+
+
+def _bottleneck(samples: List[Dict[str, Any]]) -> str:
+    if not samples:
+        return "No server scrapes."
+    last = samples[-1]
+    srv = last.get("server") or {}
+    iv = last.get("interval") or {}
+    stages = [
+        ("prepare", iv.get("write_prepare_ms") or srv.get("write_prepare_avg_ms")),
+        ("lock_wait", iv.get("write_lock_wait_ms") or srv.get("write_lock_wait_avg_ms")),
+        ("mutate", iv.get("write_mutate_ms") or srv.get("write_mutate_avg_ms")),
+        ("query", iv.get("query_total_ms") or srv.get("query_total_avg_ms")),
+    ]
+    numbered = [(n, v) for n, v in stages if v is not None]
+    if not numbered:
+        return "Server `/metrics` was not reachable or had no samples yet."
+    top = max(numbered, key=lambda x: x[1])
+    return (
+        f"Last scrape: write prepare `{_fmt_ms(srv.get('write_prepare_avg_ms'))}` ms, "
+        f"lock_wait `{_fmt_ms(srv.get('write_lock_wait_avg_ms'))}` ms, "
+        f"mutate `{_fmt_ms(srv.get('write_mutate_avg_ms'))}` ms, "
+        f"query `{_fmt_ms(srv.get('query_total_avg_ms'))}` ms (process averages). "
+        f"Last 10s window peak stage: **{top[0]}** ({_fmt_ms(top[1])} ms). "
+        f"Optimize runs `{srv.get('optimize_runs', 0):.0f}` / fail `{srv.get('optimize_failures', 0):.0f}`; "
+        f"index compact `{srv.get('index_compact_runs', 0):.0f}` / fail `{srv.get('index_compact_failures', 0):.0f}`; "
+        f"layout_scan `{srv.get('layout_scans', 0):.0f}`."
+    )
+
 
 class ReportGenerator:
     def __init__(self, reports_dir: str):
@@ -13,17 +84,17 @@ class ReportGenerator:
         duration_sec: float,
         expected_metrics: Dict[str, Any],
         latency_stats: Dict[str, Any],
-        optimize_result: Dict[str, Any],
         index_health: Dict[str, Any],
         trino_invariants: Dict[str, Any],
         cross_validation: Dict[str, Any],
+        artifacts: Optional[RunArtifacts] = None,
     ) -> str:
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        report_path = os.path.join(self.reports_dir, f"load_test_report_{timestamp}.md")
+        timestamp = artifacts.timestamp if artifacts else datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        report_path = artifacts.report_md_path if artifacts else os.path.join(self.reports_dir, f"load_test_report_{timestamp}.md")
+        samples = artifacts.samples if artifacts else []
 
         all_passed = (
-            optimize_result.get("success", False)
-            and index_health.get("pass", False)
+            index_health.get("pass", False)
             and all(check.get("pass", False) for check in trino_invariants.values())
             and cross_validation.get("pass", False)
         )
@@ -58,6 +129,16 @@ class ReportGenerator:
 **Generated:** {datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}  
 **Overall Verdict:** **{verdict}**  
 **Execution Duration:** {duration_sec:.1f}s ({duration_sec / 3600.0:.2f}h)  
+**Run directory:** `{artifacts.dir if artifacts else self.reports_dir}`  
+**Periodic samples:** `{len(samples)}` (every 10s from `GET /metrics`)
+
+---
+
+## 0. How this load test was run
+
+{method_doc(config, heading=False)}
+
+Result files in the run directory: `method.md`, `run.json`, `metrics.jsonl`, `metrics.csv`, `prometheus_final.txt`, `report.md`.
 
 ---
 
@@ -70,8 +151,9 @@ class ReportGenerator:
 | Concurrency (Workers) | `{config.get('concurrency', 4)}` | Parallel asynchronous HTTP ingestion clients |
 | Ingestion Batch Size | Random `[{config.get('min_batch_size', 1)}, {config.get('max_batch_size', 5000)}]` | Dynamic payload size per HTTP write request |
 | Duplicate Interval Rate | `{config.get('duplicate_rate', 0.05) * 100:.1f}%` | Rate of exact interval retransmissions |
-| Value Revision Rate | `{config.get('revision_rate', 0.03) * 100:.1f}%` | Rate of corrected values (ESTIMATED -> VALIDATED) |
+| Value Revision Rate | `{config.get('revision_rate', 0.03) * 100:.1f}%` | Rate of successors (value and/or ESTIMATED ↔ VALIDATED) |
 | Iceberg Format Version | `Format V2` | Uses position deletes for Merge-on-Read |
+| Dynamic indexes | `{'ON' if config.get('dynamic_indexes') else 'OFF'}` | When ON, no `idx_interval_id`; writer must create `auto_interval_id` |
 | Table Name | `{config.get('table_name', 'metering.meter_readings')}` | Target table exposed by `iceberg-rest-server` |
 
 ---
@@ -117,7 +199,7 @@ The smart meter network specification requires ingesting one measurement per cus
 | p99 | {latency_stats['write']['p99']:.2f} ms |
 | Max Latency | {latency_stats['write']['max']:.2f} ms |
 
-### Lookup Latency (POST /query via covering index `idx_interval_id`)
+### Lookup Latency (POST /query on `interval_id`)
 | Metric | Value (ms) |
 |---|---|
 | Avg Latency | {latency_stats['query']['avg']:.2f} ms |
@@ -128,10 +210,10 @@ The smart meter network specification requires ingesting one measurement per cus
 
 ---
 
-## 5. Secondary Index Health & Post-Trino Optimization
+## 5. Secondary Index Health
 
-* **Trino Optimization Statement:** `ALTER TABLE {config.get('trino_catalog', 'iceberg')}.{config.get('trino_schema', 'metering')}.{config.get('table_name', 'meter_readings')} EXECUTE optimize`
-* **Compaction Result:** `{'SUCCESS' if optimize_result.get('success') else 'FAILED'}` ({optimize_result.get('duration_sec', 0.0):.2f}s)
+Compaction is the writer's `server.optimize` loop (not Trino `EXECUTE optimize`).
+
 * **Index Revalidation Status:** `{'✅ ALL INDEXES SYNCED & HEALTHY' if index_health.get('pass') else '❌ INDEX SYNC ISSUE'}`
 
 | Index Name | Column | Synced Snapshot ID | Base Current Snapshot ID | Status |
@@ -161,18 +243,37 @@ The smart meter network specification requires ingesting one measurement per cus
 
 ---
 
-## 8. Conclusions & Findings
+## 8. Server bottleneck timeline (`GET /metrics` every 10s)
+
+{_bottleneck(samples)}
+
+Cumulative histogram averages are from process start. `Interval *` columns are the mean of the last scrape window.
+
+{_metrics_table(samples)}
+
+---
+
+## 9. Conclusions & Findings
 
 1. **15-Minute Load Capacity:** System ingested readings at `{avg_rows_per_sec:,.1f} rows/sec`, successfully fulfilling 15-minute interval requirements without backpressure.
 2. **Interval Contiguity:** Mathematical verification confirmed 0 gaps between 15-minute intervals across all customer time series.
 3. **Deduplication & Revisions:** Merge-on-Read suppressed duplicate transmissions, preserved full value history, and maintained exact active/inactive flags.
-4. **Index Synchronization:** Secondary indexes `idx_surrogate_key` and `idx_interval_id` remained 100% synchronized and valid after Trino compaction.
+4. **Index Synchronization:** Listed indexes remained synced with the writer snapshot{' (`auto_interval_id` from query history)' if config.get('dynamic_indexes') else ' (`idx_surrogate_key`, `idx_interval_id`)'}.
+5. **Write bottleneck:** {_bottleneck(samples)}
 """
+        os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
         with open(report_path, "w", encoding="utf-8") as f:
             f.write(md)
+        if artifacts:
+            shutil.copyfile(report_path, artifacts.report_copy_path)
+            published = artifacts.report_copy_path
+        else:
+            published = report_path
 
         print(f"\n==========================================")
-        print(f"Test Report written to: {report_path}")
+        print(f"Test Report written to: {published}")
+        if artifacts:
+            print(f"Run directory: {artifacts.dir}")
         print(f"Overall Result: {verdict}")
         print(f"==========================================\n")
-        return report_path
+        return published

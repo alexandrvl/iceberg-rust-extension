@@ -77,20 +77,20 @@ services:
 
   init-table:
     build:
-      context: ..
-      dockerfile: load-test/init/Dockerfile
+      context: ./runner
+      dockerfile: Dockerfile
+    command: ["init.py"]
     depends_on:
       polaris-setup:
         condition: service_healthy
     environment:
+      LOADTEST_CONFIG: /app/loadtest.yaml
       POLARIS_URI: http://polaris:8181/api/catalog
       CATALOG_NAME: ${CATALOG_NAME:-loadtest}
       ROOT_CLIENT_ID: ${ROOT_CLIENT_ID:-root}
       ROOT_CLIENT_SECRET: ${ROOT_CLIENT_SECRET:-s3cr3t}
-      S3_ENDPOINT: http://seaweedfs:8333
-      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-admin}
-      S3_SECRET_KEY: ${S3_SECRET_KEY:-secret}
-      S3_REGION: ${S3_REGION:-us-east-1}
+    volumes:
+      - ./config/loadtest.yaml:/app/loadtest.yaml:ro
 
   trino:
     image: ${TRINO_IMAGE:-trinodb/trino:484}
@@ -120,6 +120,7 @@ services:
       retries: 40
       start_period: 15s
 
+  # Writes + group commit. Query-scale overlay unbinds this host port and puts nginx on REST_PORT.
   iceberg-rest-server:
     build:
       context: ..
@@ -136,6 +137,7 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:-admin-token-loadtest-999}
       READ_TOKEN: ${READ_TOKEN:-read-token-loadtest-111}
       WRITE_TOKEN: ${WRITE_TOKEN:-write-token-loadtest-222}
+      ICEBERG_AUTO_INDEX: ${DYNAMIC_INDEXES:-0}
     ulimits:
       nofile:
         soft: 65536
@@ -185,9 +187,12 @@ services:
       MAX_BATCH_SIZE: ${MAX_BATCH_SIZE:-5000}
       DUPLICATE_RATE: ${DUPLICATE_RATE:-0.05}
       REVISION_RATE: ${REVISION_RATE:-0.03}
+      DYNAMIC_INDEXES: ${DYNAMIC_INDEXES:-0}
+      LOADTEST_CONFIG: /app/loadtest.yaml
       REPORTS_DIR: /reports
     volumes:
       - ./reports:/reports
+      - ./config/loadtest.yaml:/app/loadtest.yaml:ro
 
 volumes:
   seaweedfs-data:

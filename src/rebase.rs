@@ -138,7 +138,7 @@ pub(crate) async fn rebase(catalog: &dyn Catalog, committer: &dyn TableCommitter
             continue;
         }
         if !landed && (!index.files.is_empty() || !index.removed.is_empty()) {
-            let index_table = catalog.load_table(&index.ident).await?;
+            let index_table = crate::manager::ensure_index_v3(catalog, catalog.load_table(&index.ident).await?).await?;
             let mut isnap = SnapshotBuilder::new(&index_table);
             if !index.files.is_empty() {
                 isnap.add_data_files(index.spec_id, index.files.clone());

@@ -1,27 +1,21 @@
 import asyncio
-import os
 import random
 import sys
 import time
-from typing import Dict, Any
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
 import aiohttp
 import uvloop
 import trino
 
-from oracle import AccountingOracle
+from artifacts import RunArtifacts
+from config import load_spec, soak_settings
 from generator import SmartMeterDataGenerator
-from verifier import TestVerifier
+from indexes import ensure_indexes
+from oracle import AccountingOracle
+from prom import interval_stages, parse_prom_samples, server_snapshot, without_raw
 from reporter import ReportGenerator
-
-def parse_duration(d_str: str) -> float:
-    d_str = d_str.strip().lower()
-    if d_str.endswith("h"):
-        return float(d_str[:-1]) * 3600.0
-    if d_str.endswith("m"):
-        return float(d_str[:-1]) * 60.0
-    if d_str.endswith("s"):
-        return float(d_str[:-1])
-    return float(d_str)
+from verifier import TestVerifier
 
 async def wait_for_services(rest_url: str, trino_host: str, trino_port: int):
     print("Waiting for REST server and Trino to be ready...")
@@ -158,106 +152,200 @@ async def worker_loop(
         # Brief yield to event loop
         await asyncio.sleep(0.01)
 
-async def progress_monitor(stop_event: asyncio.Event, duration_sec: float, oracle: AccountingOracle):
-    start_t = time.time()
+async def scrape_server_metrics(session: aiohttp.ClientSession, rest_url: str, token: str) -> tuple[int, str, dict]:
+    try:
+        async with session.get(
+            f"{rest_url}/metrics",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=aiohttp.ClientTimeout(total=5),
+        ) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                return resp.status, text, {}
+            return resp.status, text, parse_prom_samples(text)
+    except Exception as e:
+        return 0, str(e), {}
+
+
+def build_tick(
+    elapsed: float,
+    now: float,
+    oracle: AccountingOracle,
+    last_rows: int,
+    last_t: float,
+    table: str,
+    prom_samples: dict,
+    prev_server: Optional[dict],
+) -> tuple[dict, int, float]:
+    metrics = oracle.get_expected_metrics()
+    latencies = oracle.get_latency_stats()
+    total_rows = (
+        metrics["total_fresh_rows"]
+        + metrics["total_duplicate_rows"]
+        + metrics["total_revision_rows"]
+        + metrics["total_deactivation_rows"]
+    )
+    delta_t = max(0.1, now - last_t)
+    rows_per_sec = (total_rows - last_rows) / delta_t
+    server = server_snapshot(prom_samples, table)
+    interval = interval_stages(prev_server, server)
+    sample = {
+        "elapsed_s": round(elapsed, 1),
+        "iso_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "client": {
+            "rows_total": total_rows,
+            "rows_per_sec": round(rows_per_sec, 1),
+            "write_ok": metrics["successful_write_requests"],
+            "write_err": metrics["failed_write_requests"],
+            "query_ok": metrics["successful_query_requests"],
+            "write_p50_ms": round(latencies["write"]["p50"], 2),
+            "write_p95_ms": round(latencies["write"]["p95"], 2),
+            "write_p99_ms": round(latencies["write"]["p99"], 2),
+            "query_p50_ms": round(latencies["query"]["p50"], 2),
+        },
+        "server": without_raw(server),
+        "interval": interval,
+    }
+    return sample, total_rows, now
+
+
+def print_tick(sample: dict, duration_sec: float) -> None:
+    c = sample["client"]
+    srv = sample.get("server") or {}
+    iv = sample.get("interval") or {}
+    elapsed = sample["elapsed_s"]
+    pct = min(100.0, (elapsed / max(1.0, duration_sec)) * 100.0)
+
+    def fmt(v):
+        return "n/a" if v is None else f"{v:.1f}ms"
+
+    lock_ms = iv.get("write_lock_wait_ms") if iv.get("write_lock_wait_ms") is not None else srv.get("write_lock_wait_avg_ms")
+    mutate_ms = iv.get("write_mutate_ms") if iv.get("write_mutate_ms") is not None else srv.get("write_mutate_avg_ms")
+    prepare_ms = iv.get("write_prepare_ms") if iv.get("write_prepare_ms") is not None else srv.get("write_prepare_avg_ms")
+    query_ms = iv.get("query_total_ms") if iv.get("query_total_ms") is not None else srv.get("query_total_avg_ms")
+    server_bit = ""
+    if srv.get("ok"):
+        server_bit = (
+            f" | srv write prepare={fmt(prepare_ms)} lock={fmt(lock_ms)} mutate={fmt(mutate_ms)}"
+            f" query={fmt(query_ms)} layout_scan={srv.get('layout_scans', 0):.0f}"
+            f" optimize={srv.get('optimize_runs', 0):.0f}/{srv.get('optimize_failures', 0):.0f}"
+            f" idx_compact={srv.get('index_compact_runs', 0):.0f}/{srv.get('index_compact_failures', 0):.0f}"
+        )
+    print(
+        f"[{elapsed:.0f}s / {duration_sec:.0f}s ({pct:.1f}%)] "
+        f"Total Rows: {c['rows_total']:,} | "
+        f"Rate: {c['rows_per_sec']:,.0f} rows/s | "
+        f"Reqs: {c['write_ok']:,} OK, {c['write_err']} Err | "
+        f"Lookups: {c['query_ok']:,} | "
+        f"Write Latency: p50={c['write_p50_ms']:.1f}ms, p95={c['write_p95_ms']:.1f}ms, p99={c['write_p99_ms']:.1f}ms"
+        f"{server_bit}"
+    )
+
+
+async def progress_monitor(
+    session: aiohttp.ClientSession,
+    stop_event: asyncio.Event,
+    duration_sec: float,
+    oracle: AccountingOracle,
+    rest_url: str,
+    admin_token: str,
+    table: str,
+    artifacts: RunArtifacts,
+    start_t: float,
+):
     last_rows = 0
     last_t = start_t
+    prev_server: Optional[dict] = None
+    last_prom_text = ""
 
-    while not stop_event.is_set():
-        await asyncio.sleep(10)
+    async def tick() -> None:
+        nonlocal last_rows, last_t, prev_server, last_prom_text
         now = time.time()
-        elapsed = now - start_t
-        metrics = oracle.get_expected_metrics()
-        latencies = oracle.get_latency_stats()
-        
-        total_rows = (
-            metrics["total_fresh_rows"]
-            + metrics["total_duplicate_rows"]
-            + metrics["total_revision_rows"]
-            + metrics["total_deactivation_rows"]
+        status, text, prom_samples = await scrape_server_metrics(session, rest_url, admin_token)
+        if status == 200:
+            last_prom_text = text
+        server_now = server_snapshot(prom_samples, table)
+        sample, last_rows, last_t = build_tick(
+            elapsed=now - start_t,
+            now=now,
+            oracle=oracle,
+            last_rows=last_rows,
+            last_t=last_t,
+            table=table,
+            prom_samples=prom_samples,
+            prev_server=prev_server,
         )
-        
-        delta_rows = total_rows - last_rows
-        delta_t = now - last_t
-        current_rows_per_sec = delta_rows / max(0.1, delta_t)
-        last_rows = total_rows
-        last_t = now
-        
-        pct = min(100.0, (elapsed / duration_sec) * 100.0)
-        p50 = latencies["write"]["p50"]
-        p95 = latencies["write"]["p95"]
-        p99 = latencies["write"]["p99"]
+        if status != 200:
+            sample["server"]["scrape_status"] = status
+        prev_server = server_now
+        artifacts.append_sample(sample)
+        print_tick(sample, duration_sec)
 
-        print(
-            f"[{elapsed:.0f}s / {duration_sec:.0f}s ({pct:.1f}%)] "
-            f"Total Rows: {total_rows:,} | "
-            f"Rate: {current_rows_per_sec:,.0f} rows/s | "
-            f"Reqs: {metrics['successful_write_requests']:,} OK, {metrics['failed_write_requests']} Err | "
-            f"Lookups: {metrics['successful_query_requests']:,} | "
-            f"Write Latency: p50={p50:.1f}ms, p95={p95:.1f}ms, p99={p99:.1f}ms"
-        )
+    await tick()
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=10.0)
+        except asyncio.TimeoutError:
+            pass
+        await tick()
+    if last_prom_text:
+        artifacts.write_prometheus_final(last_prom_text)
 
 async def main_async():
-    rest_url = os.environ.get("REST_SERVER_URL", "http://iceberg-rest-server:8080")
-    trino_host = os.environ.get("TRINO_HOST", "trino")
-    trino_port = int(os.environ.get("TRINO_PORT", "8080"))
-    trino_user = os.environ.get("TRINO_USER", "loadtest")
-    trino_catalog = os.environ.get("TRINO_CATALOG", "iceberg")
-    table_ns = os.environ.get("TRINO_SCHEMA", "metering")
-    table_name = os.environ.get("TABLE_NAME", "meter_readings")
-    write_token = os.environ.get("WRITE_TOKEN", "write-token-loadtest-222")
-    read_token = os.environ.get("READ_TOKEN", "read-token-loadtest-111")
-    admin_token = os.environ.get("ADMIN_TOKEN", "admin-token-loadtest-999")
-    
-    duration_str = os.environ.get("LOAD_TEST_DURATION", "3h")
-    duration_sec = parse_duration(duration_str)
-    
-    simulated_customers = int(os.environ.get("SIMULATED_CUSTOMERS", "1000000"))
-    concurrency = int(os.environ.get("CONCURRENCY", "8"))
-    min_batch = int(os.environ.get("MIN_BATCH_SIZE", "1"))
-    max_batch = int(os.environ.get("MAX_BATCH_SIZE", "5000"))
-    duplicate_rate = float(os.environ.get("DUPLICATE_RATE", "0.05"))
-    revision_rate = float(os.environ.get("REVISION_RATE", "0.03"))
-    reports_dir = os.environ.get("REPORTS_DIR", "/reports")
-
-    config = {
-        "rest_url": rest_url,
-        "trino_host": trino_host,
-        "trino_port": trino_port,
-        "trino_user": trino_user,
-        "trino_catalog": trino_catalog,
-        "table_ns": table_ns,
-        "table_name": table_name,
-        "write_token": write_token,
-        "read_token": read_token,
-        "admin_token": admin_token,
-        "duration_str": duration_str,
-        "duration_sec": duration_sec,
-        "simulated_customers": simulated_customers,
-        "concurrency": concurrency,
-        "min_batch_size": min_batch,
-        "max_batch_size": max_batch,
-        "duplicate_rate": duplicate_rate,
-        "revision_rate": revision_rate,
-        "reports_dir": reports_dir,
-    }
+    spec = load_spec()
+    config = soak_settings(spec)
+    rest_url = config["rest_url"]
+    trino_host = config["trino_host"]
+    trino_port = config["trino_port"]
+    trino_user = config["trino_user"]
+    trino_catalog = config["trino_catalog"]
+    table_ns = config["table_ns"]
+    table_name = config["table_name"]
+    read_token = config["read_token"]
+    admin_token = config["admin_token"]
+    duration_str = config["duration_str"]
+    duration_sec = config["duration_sec"]
+    simulated_customers = config["simulated_customers"]
+    concurrency = config["concurrency"]
+    min_batch = config["min_batch_size"]
+    max_batch = config["max_batch_size"]
+    duplicate_rate = config["duplicate_rate"]
+    revision_rate = config["revision_rate"]
+    reports_dir = config["reports_dir"]
+    dynamic_indexes = config["dynamic_indexes"]
 
     print("\n==========================================")
     print("STARTING SMART METER BLACK-BOX LOAD TEST")
+    print(f"Config: {config.get('config_path')}")
     print(f"Target Duration: {duration_str} ({duration_sec:.0f} seconds)")
     print(f"Customers Pool: {simulated_customers:,}")
     print(f"Workers (Concurrency): {concurrency}")
     print(f"Batch Range: [{min_batch}, {max_batch}] rows")
     print(f"Duplicate Rate: {duplicate_rate * 100:.1f}%, Revision Rate: {revision_rate * 100:.1f}%")
+    print(f"Dynamic indexes: {'ON (no idx_interval_id; wait for auto_interval_id)' if dynamic_indexes else 'OFF (operator covering index)'}")
     print("==========================================\n")
 
     await wait_for_services(rest_url, trino_host, trino_port)
 
     oracle = AccountingOracle(sample_limit=1000)
     stop_event = asyncio.Event()
+    artifacts = RunArtifacts(reports_dir)
+    artifacts.write_manifest(config)
+    print(f"Writing run artifacts to {artifacts.dir}")
 
     connector = aiohttp.TCPConnector(limit=concurrency * 2, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
+        print("Ensuring secondary indexes via iceberg-rest-server HTTP...")
+        await ensure_indexes(
+            session,
+            rest_url,
+            admin_token,
+            table_ns,
+            table_name,
+            config["indexes"],
+            dynamic_indexes,
+        )
+
         # Spawn workers with partitioned generators
         workers = [
             asyncio.create_task(
@@ -278,10 +366,22 @@ async def main_async():
             )
             for i in range(concurrency)
         ]
-        monitor = asyncio.create_task(progress_monitor(stop_event, duration_sec, oracle))
+        start_time = time.time()
+        monitor = asyncio.create_task(
+            progress_monitor(
+                session,
+                stop_event,
+                duration_sec,
+                oracle,
+                rest_url,
+                admin_token,
+                f"{table_ns}.{table_name}",
+                artifacts,
+                start_time,
+            )
+        )
 
         # Run for specified duration
-        start_time = time.time()
         try:
             await asyncio.sleep(duration_sec)
         except asyncio.CancelledError:
@@ -291,7 +391,8 @@ async def main_async():
         print(f"\nTarget duration reached ({actual_duration:.1f}s). Stopping workers...")
         stop_event.set()
         await asyncio.gather(*workers, return_exceptions=True)
-        monitor.cancel()
+        await monitor
+        artifacts.write_csv()
 
         print("\nAll workers stopped. Starting Post-Test Verification...")
         verifier = TestVerifier(
@@ -306,19 +407,23 @@ async def main_async():
             table_name=table_name,
         )
 
-        # 1. Trino Optimize
-        print("Triggering Trino table optimization...")
-        optimize_result = verifier.execute_trino_optimize()
-        print(f"Trino optimize result: {optimize_result}")
-
-        # 2. Refresh secondary indexes after Trino compaction
-        print("Refreshing secondary indexes to align with compacted files...")
+        # Writer `server.optimize` already compacted during ingest. Trino `EXECUTE optimize`
+        # races that loop and writes files without a page index (`layout_scan`). Skip it.
+        print("Refreshing secondary indexes after ingest...")
         refresh_info = await verifier.refresh_indexes(session)
         print(f"Index refresh result: {refresh_info}")
 
-        # 3. Verify index health and sync status
         print("Revalidating secondary index health and synchronization...")
-        index_health = await verifier.verify_indexes_health(session)
+        wait_sec = 600.0 if dynamic_indexes else 0.0
+        sample_records = oracle.get_sample_records()
+        if dynamic_indexes:
+            print("DYNAMIC_INDEXES: waiting up to 600s for auto_interval_id (compact-first ticks Skip first)...")
+        index_health = await verifier.verify_indexes_health(
+            session,
+            dynamic_indexes=dynamic_indexes,
+            wait_sec=wait_sec,
+            sample_keys=list(sample_records.keys()),
+        )
         index_badge = "✅" if index_health["pass"] else "❌"
         print(f"  {index_badge} Secondary indexes health: {index_health}")
 
@@ -332,7 +437,6 @@ async def main_async():
 
         # 5. Cross-engine validation
         print("Cross-validating point lookups (REST covering index vs Trino SQL)...")
-        sample_records = oracle.get_sample_records()
         cross_validation = await verifier.cross_validate_lookups(session, sample_records, max_samples=200)
         badge = "✅" if cross_validation["pass"] else "❌"
         print(f"  {badge} Cross-engine verification: {cross_validation}")
@@ -340,29 +444,30 @@ async def main_async():
         # 6. Generate Markdown Report
         reporter = ReportGenerator(reports_dir)
         latency_stats = oracle.get_latency_stats()
+        all_passed = (
+            index_health.get("pass", False)
+            and all(check.get("pass", False) for check in trino_invariants.values())
+            and cross_validation.get("pass", False)
+        )
+        verdict = "PASSED" if all_passed else "FAILED"
         report_file = reporter.generate(
             config=config,
             duration_sec=actual_duration,
             expected_metrics=expected_metrics,
             latency_stats=latency_stats,
-            optimize_result=optimize_result,
             index_health=index_health,
             trino_invariants=trino_invariants,
             cross_validation=cross_validation,
+            artifacts=artifacts,
         )
-
-        all_passed = (
-            optimize_result.get("success", False)
-            and index_health.get("pass", False)
-            and all(check.get("pass", False) for check in trino_invariants.values())
-            and cross_validation.get("pass", False)
-        )
+        artifacts.finish_manifest(datetime.now(timezone.utc), actual_duration, verdict)
+        artifacts.close()
+        print(f"Artifacts: {artifacts.dir} (report {report_file})")
         if not all_passed:
             print("❌ Load test verification FAILED. See report for details.")
             sys.exit(1)
-        else:
-            print("✅ Load test verification PASSED with 100% integrity!")
-            sys.exit(0)
+        print("✅ Load test verification PASSED with 100% integrity!")
+        sys.exit(0)
 
 def main():
     uvloop.install()

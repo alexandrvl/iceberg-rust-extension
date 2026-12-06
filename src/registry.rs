@@ -18,6 +18,28 @@ pub const DEFINITION_VERSION: u32 = 1;
 /// Version 1 JSON (no `included` field) still loads.
 pub const DEFINITION_VERSION_COVERING: u32 = 2;
 
+/// How lookups and writers treat an index. Missing JSON field → [`IndexUse::Active`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexUse {
+    /// Planner uses it; writers maintain it.
+    #[default]
+    Active,
+    /// Writers maintain it; lookups ignore it (canary).
+    Shadow,
+    /// Lookups and writers ignore it. The index table is kept for re-enable.
+    Disabled,
+}
+
+/// Who created the index. Missing JSON field → [`IndexOrigin::User`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexOrigin {
+    #[default]
+    User,
+    Auto,
+}
+
 /// A top-level base column copied into the index next to the key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncludedColumn {
@@ -53,6 +75,12 @@ pub struct IndexDefinition {
     /// Payload columns stored beside the key. Empty for version 1.
     #[serde(default)]
     pub included: Vec<IncludedColumn>,
+    /// Planner/writer mode. Missing field loads as [`IndexUse::Active`].
+    #[serde(default)]
+    pub use_state: IndexUse,
+    /// Missing field loads as [`IndexOrigin::User`] (never auto-disabled).
+    #[serde(default)]
+    pub origin: IndexOrigin,
 }
 
 impl IndexDefinition {
@@ -72,6 +100,16 @@ impl IndexDefinition {
     /// Serialize to the property value.
     pub fn to_property_value(&self) -> Result<String> {
         serde_json::to_string(self).map_err(ext("serialize index definition"))
+    }
+
+    /// Lookups may use this definition.
+    pub fn planner_visible(&self) -> bool {
+        self.use_state == IndexUse::Active
+    }
+
+    /// Writers append entries for new data files.
+    pub fn is_maintained(&self) -> bool {
+        self.use_state != IndexUse::Disabled
     }
 
     /// Parse a property value.
@@ -94,6 +132,13 @@ impl IndexDefinition {
 /// Property key for an index name.
 pub fn property_key(name: &str) -> String {
     format!("{INDEX_PROPERTY_PREFIX}{name}")
+}
+
+/// Index name used for optimizer-created indexes (`auto_<column>`).
+pub fn auto_index_name(column: &str) -> Result<String> {
+    let name = format!("auto_{column}");
+    validate_index_name(&name)?;
+    Ok(name)
 }
 
 /// Validate an index name: `[a-zA-Z0-9_]+`.
@@ -123,8 +168,14 @@ pub fn get_index(metadata: &TableMetadata, name: &str) -> Result<Option<IndexDef
         .transpose()
 }
 
-/// Find an index on the given column (first by name order).
+/// Find an **active** index on the given column (first by name order). Shadow and
+/// disabled definitions are skipped so lookups fall back to a scan.
 pub fn find_index_for_column(metadata: &TableMetadata, column: &str) -> Result<Option<IndexDefinition>> {
+    Ok(list_indexes(metadata)?.into_values().find(|d| d.column == column && d.planner_visible()))
+}
+
+/// Any definition on `column`, including shadow/disabled (ops and the optimizer).
+pub fn find_index_for_column_any(metadata: &TableMetadata, column: &str) -> Result<Option<IndexDefinition>> {
     Ok(list_indexes(metadata)?.into_values().find(|d| d.column == column))
 }
 
@@ -146,6 +197,8 @@ mod tests {
             synced_snapshot_id: Some(42),
             synced_sequence_number: 3,
             included: vec![],
+            use_state: IndexUse::Active,
+            origin: IndexOrigin::User,
         };
         let v = d.to_property_value().unwrap();
         assert_eq!(IndexDefinition::from_property_value(&v).unwrap(), d);
@@ -158,6 +211,8 @@ mod tests {
         let def = IndexDefinition::from_property_value(v1).unwrap();
         assert_eq!(def.version, DEFINITION_VERSION);
         assert!(def.included.is_empty());
+        assert_eq!(def.use_state, IndexUse::Active);
+        assert_eq!(def.origin, IndexOrigin::User);
         let v1_with_include = r#"{"version":1,"name":"idx_email","column":"email","column_field_id":2,"index_namespace":["ns"],"index_table":"orders__idx_email","buckets":16,"generation":0,"synced_snapshot_id":null,"synced_sequence_number":0,"included":[{"name":"amount","field_id":3}]}"#;
         assert!(IndexDefinition::from_property_value(v1_with_include).is_err());
     }
@@ -167,5 +222,20 @@ mod tests {
         assert!(validate_index_name("idx_1").is_ok());
         assert!(validate_index_name("").is_err());
         assert!(validate_index_name("a.b").is_err());
+    }
+
+    #[test]
+    fn serde_index_use_default_active() {
+        let v1 = r#"{"version":1,"name":"idx_email","column":"email","column_field_id":2,"index_namespace":["ns"],"index_table":"orders__idx_email","buckets":16,"generation":0,"synced_snapshot_id":42,"synced_sequence_number":3}"#;
+        let def = IndexDefinition::from_property_value(v1).unwrap();
+        assert_eq!(def.use_state, IndexUse::Active);
+        assert_eq!(def.origin, IndexOrigin::User);
+        assert!(def.planner_visible() && def.is_maintained());
+        let mut shadow = def.clone();
+        shadow.use_state = IndexUse::Shadow;
+        shadow.origin = IndexOrigin::Auto;
+        assert!(!shadow.planner_visible() && shadow.is_maintained());
+        shadow.use_state = IndexUse::Disabled;
+        assert!(!shadow.planner_visible() && !shadow.is_maintained());
     }
 }

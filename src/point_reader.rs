@@ -2,17 +2,20 @@
 //!
 //! Uses `with_row_groups` + `with_row_selection` with the page index enabled, so only the
 //! pages containing the requested rows are fetched. Note the parquet-rs semantics: the row
-//! selection is relative to the *selected* row groups only.
+//! selection is relative to the *selected* row groups only. Each returned row carries its
+//! parquet row number. Callers must delete that position: zipping rows to the requested
+//! positions in request order deletes a neighbor when the reader order differs.
 //!
 //! `ArrowFileReader::new` already prefetches the footer with a 512 KiB hint and coalesces
 //! ranges closer than 1 MiB, so the per-file cost is one footer read plus the page reads.
 //! [`MetadataCache`] removes the footer read for files seen before.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_schema::SchemaRef as ArrowSchemaRef;
 use futures::TryStreamExt;
 use iceberg::Result;
@@ -20,6 +23,7 @@ use iceberg::arrow::ArrowFileReader;
 use iceberg::io::{FileIO, FileMetadata};
 use iceberg::spec::{Datum, PrimitiveLiteral};
 use parquet::arrow::ProjectionMask;
+use parquet::arrow::RowNumber;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::errors::ParquetError;
@@ -27,12 +31,14 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataR
 use parquet::file::statistics::Statistics;
 
 use crate::arrow_util::{conform, field_id};
-use crate::error::ext;
+use crate::error::{ext, unexpected};
 
 /// Outcome of a point read.
 pub enum PointRead {
-    /// Rows in ascending position order, conformed to the target schema.
-    Rows(Vec<RecordBatch>),
+    /// Rows conformed to the target schema, and the file position of each row in that
+    /// same order. The position is the parquet row number of the row that was decoded,
+    /// not the requested position it was paired with.
+    Rows(Vec<RecordBatch>, Vec<i64>),
     /// The file cannot be point-read (missing field ids / projected columns, schema
     /// evolution); the caller must fall back to a regular scan of this file.
     Unsupported,
@@ -160,16 +166,19 @@ pub async fn read_positions_with(
     opts: PointReadOptions<'_>,
 ) -> Result<PointRead> {
     if positions.is_empty() {
-        return Ok(PointRead::Rows(vec![]));
+        return Ok(PointRead::Rows(vec![], vec![]));
     }
     let (reader, meta) = open(file_io, path, file_size, opts.cache).await?;
+    let meta = with_row_numbers(meta)?;
     let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, meta);
+    // The row-number column is virtual, so it is not a parquet root. It is appended to every
+    // batch once the metadata requests it; putting its arrow index into the mask panics.
     let Some(roots) = project(builder.schema(), target) else {
         return Ok(PointRead::Unsupported);
     };
     let sel = select(builder.metadata(), positions);
     if sel.row_groups.is_empty() {
-        return Ok(PointRead::Rows(vec![])); // pointers beyond the file: stale entries
+        return Ok(PointRead::Rows(vec![], vec![])); // pointers beyond the file: stale entries
     }
     let SelectionPlan { row_groups, selectors, .. } = sel;
     let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
@@ -180,8 +189,54 @@ pub async fn read_positions_with(
         .build()
         .map_err(ext("build parquet point reader"))?;
     let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(ext("read parquet rows"))?;
-    let batches = batches.iter().map(|b| conform(b, target)).collect::<Result<Vec<_>>>()?;
-    Ok(PointRead::Rows(batches))
+    let mut file_positions = Vec::new();
+    let mut data = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let (batch, pos) = take_file_positions(&batch)?;
+        file_positions.extend(pos);
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        data.push(conform(&batch, target)?);
+    }
+    Ok(PointRead::Rows(data, file_positions))
+}
+
+const FILE_POS: &str = "_file_pos";
+
+/// Metadata whose schema includes the parquet row-number column. The file footer and offset
+/// index already loaded in `meta` are reused.
+fn with_row_numbers(meta: ArrowReaderMetadata) -> Result<ArrowReaderMetadata> {
+    let field = Arc::new(arrow_schema::Field::new(FILE_POS, arrow_schema::DataType::Int64, false).with_extension_type(RowNumber));
+    let options = ArrowReaderOptions::new()
+        .with_column_index_policy(PageIndexPolicy::Skip)
+        .with_offset_index_policy(PageIndexPolicy::Optional)
+        .with_virtual_columns(vec![field])
+        .map_err(ext("row position column"))?;
+    ArrowReaderMetadata::try_new(Arc::clone(meta.metadata()), options).map_err(ext("row position metadata"))
+}
+
+/// Split the parquet row number off `batch`. One position per row, in row order.
+fn take_file_positions(batch: &RecordBatch) -> Result<(RecordBatch, Vec<i64>)> {
+    let idx = batch.schema().index_of(FILE_POS).map_err(ext("row position column"))?;
+    let col = batch.column(idx);
+    let arr = col.as_any().downcast_ref::<Int64Array>().ok_or_else(|| unexpected("row position column"))?;
+    if arr.null_count() > 0 {
+        return Err(unexpected("row position column has nulls"));
+    }
+    let positions = arr.values().to_vec();
+    let mut cols = batch.columns().to_vec();
+    cols.remove(idx);
+    let fields: Vec<arrow_schema::FieldRef> = batch
+        .schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != idx)
+        .map(|(_, f)| f.clone())
+        .collect();
+    let data = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), cols).map_err(ext("drop row position"))?;
+    Ok((data, positions))
 }
 
 /// Whether reading `positions` of `path` (projecting `target`) is estimated to cost more than

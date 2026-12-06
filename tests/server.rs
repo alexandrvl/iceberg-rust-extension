@@ -24,8 +24,8 @@ use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_index_ext::commit::CatalogSwapCommitter;
-use iceberg_index_ext::server::{AppState, ServerConfig, router};
-use iceberg_index_ext::{CreateIndexOptions, IndexManager};
+use iceberg_index_ext::server::{AppState, ServerConfig, expire_once, optimize_once, router};
+use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexOrigin, IndexUse};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -37,6 +37,10 @@ struct Env {
 }
 
 async fn setup() -> Env {
+    setup_version(FormatVersion::V3).await
+}
+
+async fn setup_version(version: FormatVersion) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let catalog = MemoryCatalogBuilder::default()
         .with_storage_factory(Arc::new(LocalFsStorageFactory))
@@ -57,11 +61,7 @@ async fn setup() -> Env {
         ])
         .build()
         .unwrap();
-    let creation = TableCreation::builder()
-        .name("orders".into())
-        .schema(schema)
-        .format_version(FormatVersion::V3)
-        .build();
+    let creation = TableCreation::builder().name("orders".into()).schema(schema).format_version(version).build();
     catalog.create_table(&ns, creation).await.unwrap();
     Env {
         _dir: dir,
@@ -270,6 +270,8 @@ async fn http_auth_and_query_match_scan() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["indexes"][0]["name"], "idx_id");
     assert_eq!(body["indexes"][0]["synced"], true);
+    assert_eq!(body["indexes"][0]["use_state"], "active");
+    assert_eq!(body["indexes"][0]["origin"], "user");
 
     let (status, body) = call(
         &env,
@@ -307,6 +309,77 @@ async fn http_auth_and_query_match_scan() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(query_pairs(&body), scan_ids(&env, &[9]).await);
     assert_eq!(query_pairs(&body), vec![(9, 1)]);
+}
+
+#[tokio::test]
+async fn http_create_index_then_query_matches_scan() {
+    let env = setup().await;
+    append(&env, &[0, 1, 2]).await;
+
+    let (status, body) = call(
+        &env,
+        "POST",
+        "/v1/tables/ns/orders/indexes",
+        Some("read-token"),
+        Some(json!({"name": "idx_id", "column": "id", "buckets": 2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "forbidden");
+
+    let (status, body) = call(
+        &env,
+        "POST",
+        "/v1/tables/ns/orders/indexes",
+        Some("write-token"),
+        Some(json!({"name": "idx_id", "column": "id", "buckets": 2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "idx_id");
+    assert_eq!(body["column"], "id");
+    assert_eq!(body["buckets"], 2);
+    assert_eq!(body["origin"], "user");
+    assert_eq!(body["use_state"], "active");
+    assert_eq!(body["included"], json!([]));
+
+    let query = json!({"column":"id","keys":[0,2],"select":["id","amount"]});
+    let (status, body) = call(&env, "POST", "/v1/tables/ns/orders/query", Some("admin-token"), Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(query_pairs(&body), scan_ids(&env, &[0, 2]).await);
+    assert_eq!(body["stats"]["used_index"], true);
+
+    let (status, body) = call(
+        &env,
+        "POST",
+        "/v1/tables/ns/orders/indexes",
+        Some("admin-token"),
+        Some(json!({
+            "name": "idx_email",
+            "column": "email",
+            "buckets": 4,
+            "included": ["id", "amount"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["included"], json!(["id", "amount"]));
+
+    let (status, body) = call(&env, "GET", "/v1/tables/ns/orders/indexes", Some("read-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let names: Vec<&str> = body["indexes"].as_array().unwrap().iter().map(|idx| idx["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"idx_id"), "{body}");
+    assert!(names.contains(&"idx_email"), "{body}");
+
+    let (status, body) = call(
+        &env,
+        "POST",
+        "/v1/tables/ns/orders/indexes",
+        Some("write-token"),
+        Some(json!({"name": "idx_id", "column": "id", "buckets": 2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
 fn config_with(extra_server: &str, table: &str) -> ServerConfig {
@@ -486,6 +559,48 @@ fn is_index_compaction(changes: &[iceberg_index_ext::TableChange]) -> bool {
     })
 }
 
+/// Blocks data-compaction commits until `gate` is set. Other commits pass through.
+struct HoldDataCommitter {
+    inner: CatalogSwapCommitter,
+    gate: tokio::sync::watch::Receiver<bool>,
+    inflight: tokio::sync::watch::Sender<usize>,
+    inflight_count: Arc<std::sync::atomic::AtomicUsize>,
+    started: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::fmt::Debug for HoldDataCommitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HoldDataCommitter").finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl iceberg_index_ext::TableCommitter for HoldDataCommitter {
+    async fn commit(&self, changes: Vec<iceberg_index_ext::TableChange>) -> iceberg::Result<()> {
+        if !is_data_compaction(&changes) {
+            return self.inner.commit(changes).await;
+        }
+        use std::sync::atomic::Ordering;
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let now = self.inflight_count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inflight.send(now).ok();
+        let mut gate = self.gate.clone();
+        while !*gate.borrow() {
+            if gate.changed().await.is_err() {
+                break;
+            }
+        }
+        let result = self.inner.commit(changes).await;
+        let now = self.inflight_count.fetch_sub(1, Ordering::SeqCst) - 1;
+        self.inflight.send(now).ok();
+        result
+    }
+
+    fn atomic_multi_table(&self) -> bool {
+        self.inner.atomic_multi_table()
+    }
+}
+
 /// Blocks index-compaction commits until `gate` is set. Other commits pass through.
 struct HoldCommitter {
     inner: CatalogSwapCommitter,
@@ -552,8 +667,9 @@ async fn index_files_per_bucket(env: &Env) -> Vec<usize> {
     sizes
 }
 
-/// A fat index the writer does not fold still schedules one compaction. A second commit
-/// while it runs does not start another, and a lookup in that window matches a scan.
+/// A fat index the writer does not fold still schedules one compaction. That job holds the
+/// table write lock, so a second write waits and does not start another. A lookup in that
+/// window matches a scan.
 #[tokio::test]
 async fn background_compaction_is_one_at_a_time() {
     use std::sync::atomic::Ordering;
@@ -611,10 +727,14 @@ async fn background_compaction_is_one_at_a_time() {
     assert_eq!(started.load(Ordering::SeqCst), 1);
     assert_eq!(*inflight.borrow(), 1);
 
-    let second = post(&app, json!({"records":[{"id":101,"email":"m@example.com","amount":101}]})).await;
-    assert_eq!(second["status"], "committed");
-    assert_eq!(started.load(Ordering::SeqCst), 1, "a second commit must not start another compaction");
+    let second = tokio::spawn({
+        let app = app.clone();
+        async move { post(&app, json!({"records":[{"id":101,"email":"m@example.com","amount":101}]})).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(started.load(Ordering::SeqCst), 1, "a waiting write must not start another compaction");
     assert_eq!(*inflight.borrow(), 1);
+    assert!(!second.is_finished(), "the second write must wait for the compaction lock");
 
     let (status, body) = call_on(
         &app,
@@ -628,10 +748,14 @@ async fn background_compaction_is_one_at_a_time() {
     assert_eq!(query_pairs(&body), scan_ids(&env, &[0, 100, 999]).await);
 
     gate_tx.send(true).unwrap();
+    let second = second.await.unwrap();
+    assert_eq!(second["status"], "committed");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let files = index_files_per_bucket(&env).await;
-        if files == [1] && *inflight.borrow() == 0 {
+        // The index lags the unrefreshed append, so these writes do not add index files.
+        // Compaction is what rewrites the fat bucket down to one file.
+        if files == [1] && *inflight.borrow() == 0 && started.load(Ordering::SeqCst) == 1 {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "compaction did not finish, files={files:?}");
@@ -647,6 +771,493 @@ async fn background_compaction_is_one_at_a_time() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(query_pairs(&body), scan_ids(&env, &[1, 101]).await);
+}
+
+fn is_data_compaction(changes: &[iceberg_index_ext::TableChange]) -> bool {
+    changes.iter().any(|change| {
+        change.updates.iter().any(|update| match update {
+            iceberg::TableUpdate::AddSnapshot { snapshot } => snapshot
+                .summary()
+                .additional_properties
+                .get("ext.data.compaction")
+                .is_some_and(|value| value == "true"),
+            _ => false,
+        })
+    })
+}
+
+async fn delete_file_count(env: &Env) -> usize {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut paths = std::collections::HashSet::new();
+    for t in &tasks {
+        for d in t.deletes() {
+            paths.insert(d.file_path.clone());
+        }
+    }
+    paths.len()
+}
+
+fn optimize_cfg() -> ServerConfig {
+    config_with(
+        "group_commit_linger_ms: 0\n  group_commit_max_batch_rows: 50000\n  optimize:\n    enabled: false\n    cooldown_ms: 0\n    interval_ms: 60000\n    min_files_with_deletes: 4\n    min_delete_files: 4\n    max_files_per_pass: 4\n    small_file_bytes: 0\n    layout_scan_rate: 0.0\n    backoff_conflicts: 99",
+        "write_mode: merge_on_read\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+    )
+}
+
+async fn optimizer_compacts_mor_deletes(version: FormatVersion) {
+    let env = setup_version(version).await;
+    for id in 0..20 {
+        append(&env, &[id]).await;
+    }
+    IndexManager::new(env.catalog.clone())
+        .create_index(
+            &env.ident,
+            "idx_id",
+            "id",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+        optimize_cfg(),
+    ));
+    let app = router(Arc::clone(&state));
+    for id in 0..12 {
+        let body = post(&app, json!({"records":[{"id":id,"email":format!("u{id}@example.com"),"amount":id * 10 + 1}]})).await;
+        assert_eq!(body["status"], "committed");
+    }
+    let before = delete_file_count(&env).await;
+    assert!(before >= 4, "delete files before optimize = {before}");
+    let action = optimize_once(&state, &env.ident).await.unwrap();
+    assert!(matches!(action, iceberg_index_ext::OptimizeAction::CompactData(_)), "{action:?}");
+    let after = delete_file_count(&env).await;
+    assert!(after < before, "delete files {before} -> {after}");
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":[0, 5, 11, 19],"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(query_pairs(&body), scan_ids(&env, &[0, 5, 11, 19]).await);
+}
+
+#[tokio::test]
+async fn optimizer_compacts_mor_deletes_v2() {
+    optimizer_compacts_mor_deletes(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn optimizer_compacts_mor_deletes_v3() {
+    optimizer_compacts_mor_deletes(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn optimizer_skipped_when_disabled() {
+    let env = setup().await;
+    append(&env, &[1, 2, 3]).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_id", "id", Default::default())
+        .await
+        .unwrap();
+    let cfg = config_with(
+        "optimize:\n    enabled: false\n    cooldown_ms: 0\n    min_files_with_deletes: 1\n    min_delete_files: 1\n    max_files_per_pass: 8\n    small_file_bytes: 0",
+        "write_mode: merge_on_read\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+    );
+    assert!(!cfg.server.optimize.enabled);
+    let app = shared_app(&env, cfg);
+    for id in 1..=6 {
+        post(&app, json!({"records":[{"id":id,"email":"a@example.com","amount":id}]})).await;
+    }
+    assert!(delete_file_count(&env).await > 0);
+}
+
+#[tokio::test]
+async fn optimizer_holds_write_mutex() {
+    use std::sync::atomic::Ordering;
+    let env = setup().await;
+    for id in 0..8 {
+        append(&env, &[id]).await;
+    }
+    IndexManager::new(env.catalog.clone())
+        .create_index(
+            &env.ident,
+            "idx_id",
+            "id",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let (inflight_tx, inflight_rx) = tokio::sync::watch::channel(0usize);
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let committer = HoldDataCommitter {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        gate: gate_rx,
+        inflight: inflight_tx,
+        inflight_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        started: Arc::clone(&started),
+    };
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(committer), optimize_cfg()));
+    let app = router(Arc::clone(&state));
+    for id in 0..6 {
+        post(&app, json!({"records":[{"id":id,"email":"n@example.com","amount":id}]})).await;
+    }
+    let mut inflight = inflight_rx;
+    let tick = tokio::spawn({
+        let state = Arc::clone(&state);
+        let ident = env.ident.clone();
+        async move { optimize_once(&state, &ident).await }
+    });
+    while *inflight.borrow() == 0 {
+        inflight.changed().await.expect("data compaction commit");
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    let snaps = snapshots(&env).await;
+    let write = tokio::spawn({
+        let app = app.clone();
+        async move { post(&app, json!({"records":[{"id":99,"email":"z@example.com","amount":99}]})).await }
+    });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!write.is_finished(), "write must wait on the optimize mutex");
+    assert_eq!(snapshots(&env).await, snaps, "write must not commit while optimize holds the lock");
+    gate_tx.send(true).unwrap();
+    tick.await.unwrap().unwrap();
+    let body = write.await.unwrap();
+    assert_eq!(body["status"], "committed");
+    assert_eq!(*inflight.borrow(), 0);
+}
+
+/// Blocks every catalog commit until `gate` is set.
+struct HoldAllCommitter {
+    inner: CatalogSwapCommitter,
+    gate: tokio::sync::watch::Receiver<bool>,
+    inflight: tokio::sync::watch::Sender<usize>,
+    inflight_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::fmt::Debug for HoldAllCommitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HoldAllCommitter").finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl iceberg_index_ext::TableCommitter for HoldAllCommitter {
+    async fn commit(&self, changes: Vec<iceberg_index_ext::TableChange>) -> iceberg::Result<()> {
+        use std::sync::atomic::Ordering;
+        let now = self.inflight_count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inflight.send(now).ok();
+        let mut gate = self.gate.clone();
+        while !*gate.borrow() {
+            if gate.changed().await.is_err() {
+                break;
+            }
+        }
+        let result = self.inner.commit(changes).await;
+        let now = self.inflight_count.fetch_sub(1, Ordering::SeqCst) - 1;
+        self.inflight.send(now).ok();
+        result
+    }
+
+    fn atomic_multi_table(&self) -> bool {
+        self.inner.atomic_multi_table()
+    }
+}
+
+#[tokio::test]
+async fn optimizer_skip_does_not_hold_write_mutex() {
+    let env = setup().await;
+    append(&env, &[1, 2, 3]).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_id", "id", Default::default())
+        .await
+        .unwrap();
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let (inflight_tx, inflight_rx) = tokio::sync::watch::channel(0usize);
+    let committer = HoldAllCommitter {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        gate: gate_rx,
+        inflight: inflight_tx,
+        inflight_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(committer), optimize_cfg()));
+    let app = router(Arc::clone(&state));
+    let write = tokio::spawn({
+        let app = app.clone();
+        async move { post(&app, json!({"records":[{"id":99,"email":"z@example.com","amount":99}]})).await }
+    });
+    let mut inflight = inflight_rx;
+    while *inflight.borrow() == 0 {
+        inflight.changed().await.expect("write commit");
+    }
+    let skip = tokio::time::timeout(std::time::Duration::from_secs(8), optimize_once(&state, &env.ident))
+        .await
+        .expect("Skip tick must not wait on the write lock");
+    assert!(matches!(skip.unwrap(), iceberg_index_ext::OptimizeAction::Skip));
+    assert!(!write.is_finished(), "write still holds the lock");
+    gate_tx.send(true).unwrap();
+    let body = write.await.unwrap();
+    assert_eq!(body["status"], "committed");
+}
+
+#[tokio::test]
+async fn expire_once_drops_old_snapshots() {
+    let env = setup().await;
+    for id in 0..6 {
+        append(&env, &[id]).await;
+    }
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_id", "id", Default::default())
+        .await
+        .unwrap();
+    let before = snapshots(&env).await;
+    assert!(before >= 6, "{before}");
+    let cfg = config_with(
+        "optimize:\n    enabled: false\n    expire_max_age_ms: 0\n    expire_retain_last: 1",
+        "write_mode: append\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+    );
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+        cfg,
+    ));
+    expire_once(&state, &env.ident).await.unwrap();
+    let after = snapshots(&env).await;
+    assert_eq!(after, 1, "before={before} after={after}");
+}
+
+#[tokio::test]
+async fn optimize_once_expires_when_snapshot_count_is_high() {
+    let env = setup().await;
+    for id in 0..6 {
+        append(&env, &[id]).await;
+    }
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_id", "id", Default::default())
+        .await
+        .unwrap();
+    let before = snapshots(&env).await;
+    assert!(before > 1, "{before}");
+    let cfg = config_with(
+        "optimize:\n    enabled: true\n    cooldown_ms: 0\n    interval_ms: 60000\n    min_files_with_deletes: 99\n    min_delete_files: 99\n    max_files_per_pass: 8\n    small_file_bytes: 0\n    layout_scan_rate: 0.0\n    expire_max_age_ms: 0\n    expire_retain_last: 1",
+        "write_mode: append\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+    );
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+        cfg,
+    ));
+    optimize_once(&state, &env.ident).await.unwrap();
+    let after = snapshots(&env).await;
+    assert_eq!(after, 1, "before={before} after={after}");
+}
+
+fn auto_index_cfg(extra: &str) -> ServerConfig {
+    config_with(
+        &format!(
+            "optimize:\n    enabled: false\n    cooldown_ms: 0\n    interval_ms: 60000\n    min_files_with_deletes: 99\n    min_delete_files: 99\n    max_files_per_pass: 8\n    small_file_bytes: 0\n    layout_scan_rate: 0.0\n    backoff_conflicts: 99\n    auto_index: true\n    min_query_samples: 8\n    shadow_samples: 4\n    disable_windows: 1\n    index_margin_bytes: 0\n    {extra}"
+        ),
+        "write_mode: append\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+    )
+}
+
+async fn query_email(app: &axum::Router, email: &str) -> Value {
+    let (status, body) = call_on(
+        app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"email","keys":[email],"select":["id","email"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn load_index(env: &Env, name: &str) -> iceberg_index_ext::IndexDefinition {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    iceberg_index_ext::registry::get_index(table.metadata(), name).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn auto_index_from_query_history() {
+    let env = setup().await;
+    append(&env, &(0..200).collect::<Vec<_>>()).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_id", "id", Default::default())
+        .await
+        .unwrap();
+    let cfg = auto_index_cfg("promote_factor: 0.0");
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+        cfg,
+    ));
+    let app = router(Arc::clone(&state));
+    for i in 0..8 {
+        let body = query_email(&app, &format!("user{i}@example.com")).await;
+        assert_eq!(body["stats"]["used_index"], false, "{body}");
+    }
+    optimize_once(&state, &env.ident).await.unwrap();
+    let shadow = load_index(&env, "auto_email").await;
+    assert_eq!(shadow.use_state, IndexUse::Shadow);
+    assert_eq!(shadow.origin, IndexOrigin::Auto);
+    let after_create = query_email(&app, "user7@example.com").await;
+    assert_eq!(after_create["stats"]["used_index"], false);
+    optimize_once(&state, &env.ident).await.unwrap();
+    let active = load_index(&env, "auto_email").await;
+    assert_eq!(active.use_state, IndexUse::Active);
+    let body = query_email(&app, "user7@example.com").await;
+    assert_eq!(body["stats"]["used_index"], true, "{body}");
+    assert_eq!(body["stats"]["matched_rows"], 1);
+}
+
+#[tokio::test]
+async fn disable_when_index_path_slower() {
+    let env = setup().await;
+    append(&env, &(0..80).collect::<Vec<_>>()).await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    mgr.create_index(&env.ident, "idx_id", "id", Default::default()).await.unwrap();
+    mgr.create_index(
+        &env.ident,
+        "auto_email",
+        "email",
+        CreateIndexOptions {
+            use_state: IndexUse::Active,
+            origin: IndexOrigin::Auto,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cfg = auto_index_cfg("promote_factor: 1000.0");
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+        cfg,
+    ));
+    let app = router(Arc::clone(&state));
+    for i in 0..8 {
+        query_email(&app, &format!("user{i}@example.com")).await;
+    }
+    optimize_once(&state, &env.ident).await.unwrap();
+    assert_eq!(load_index(&env, "auto_email").await.use_state, IndexUse::Disabled);
+    assert_eq!(load_index(&env, "idx_id").await.use_state, IndexUse::Active);
+    let body = query_email(&app, "user7@example.com").await;
+    assert_eq!(body["stats"]["used_index"], false, "{body}");
+    assert_eq!(body["stats"]["matched_rows"], 1);
+}
+
+#[tokio::test]
+async fn pk_index_never_auto_disabled() {
+    let env = setup().await;
+    append(&env, &(0..40).collect::<Vec<_>>()).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(
+            &env.ident,
+            "idx_id",
+            "id",
+            CreateIndexOptions {
+                origin: IndexOrigin::User,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cfg = auto_index_cfg("promote_factor: 1000.0");
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+        cfg,
+    ));
+    let app = router(Arc::clone(&state));
+    for i in 0..8 {
+        let (status, body) = call_on(
+            &app,
+            "POST",
+            "/v1/tables/ns/orders/query",
+            Some("read-token"),
+            Some(json!({"column":"id","keys":[i],"select":["id"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    optimize_once(&state, &env.ident).await.unwrap();
+    assert_eq!(load_index(&env, "idx_id").await.use_state, IndexUse::Active);
+}
+
+#[tokio::test]
+async fn http_metrics_prometheus_text() {
+    let env = setup().await;
+    append(&env, &[0, 1]).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(
+            &env.ident,
+            "idx_id",
+            "id",
+            CreateIndexOptions {
+                buckets: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let app = app(&env);
+
+    let (status, body) = call_on(&app, "GET", "/metrics", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "missing_bearer_token");
+
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/write",
+        Some("write-token"),
+        Some(json!({"records":[{"id":9,"email":"n@example.com","amount":1}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":[9],"select":["id"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["stats"]["plan_us"].is_number(), "{body}");
+    assert!(body["stats"]["index_us"].is_number(), "{body}");
+
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("admin-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(text.contains("# TYPE iceberg_index_write_stage_duration_seconds histogram"), "{text}");
+    assert!(text.contains("# TYPE iceberg_index_write_requests_total counter"), "{text}");
+    assert!(text.contains("iceberg_index_write_requests_total{table=\"ns.orders\"} 1"), "{text}");
+    assert!(text.contains("stage=\"lock_wait\""), "{text}");
+    assert!(text.contains("stage=\"mutate\""), "{text}");
+    assert!(text.contains("iceberg_index_query_requests_total{table=\"ns.orders\"} 1"), "{text}");
+    assert!(text.contains("# TYPE iceberg_index_query_stage_duration_seconds histogram"), "{text}");
+
+    let (status, body) = call_on(&app, "GET", "/v1/metrics", Some("read-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.as_str().unwrap().contains("iceberg_index_write_requests_total"), "{body}");
 }
 
 async fn call_on(app: &axum::Router, method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {

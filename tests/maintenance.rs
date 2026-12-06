@@ -1,6 +1,6 @@
 //! Phase 4: data/index compaction with pointer remap, snapshot expiry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
@@ -10,6 +10,7 @@ use iceberg::expr::Reference;
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::spec::{DataFileFormat, Datum, FormatVersion, NestedField, PrimitiveType, Schema, Type};
+use iceberg::spec::{Transform, UnboundPartitionSpec};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -21,9 +22,10 @@ use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent
 use iceberg_index_ext::commit::CatalogSwapCommitter;
 use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
 use iceberg_index_ext::{
-    CreateIndexOptions, DataCompactionOptions, ExpireOptions, IndexManager, IndexedQuery, Maintenance, RefreshOutcome, RowMutator, Selection,
+    CreateIndexOptions, DataCompactionOptions, ExpireOptions, IndexManager, IndexedQuery, Maintenance, ManifestRewrite, OptimizePolicy, RefreshOutcome,
+    RowMutator, Selection, WriteMode, decide, inspect_table,
 };
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
 struct Env {
     _dir: tempfile::TempDir,
@@ -214,12 +216,11 @@ async fn compaction_remaps_pointers(version: FormatVersion) {
 
     let mx = maint(&env);
     let c = mx.compact_data_files(&env.ident, DataCompactionOptions::default()).await.unwrap();
-    // v3: DVs are file-scoped, the 3-row file written by the UPDATE has none.
-    // v2: the partition-scoped delete file of the UPDATE commit also applies to that file.
-    let (files, rows) = if version == FormatVersion::V3 { (3, 2697) } else { (4, 2700) };
-    assert_eq!(c.files_removed, files, "{c:?}");
-    assert_eq!(c.rows, rows, "{c:?}");
-    assert_eq!(c.index_entries, rows, "{c:?}");
+    // Position deletes and DVs are file-scoped, so the 3-row file written by the
+    // UPDATE is not a delete target and is left in place.
+    assert_eq!(c.files_removed, 3, "{c:?}");
+    assert_eq!(c.rows, 2697, "{c:?}");
+    assert_eq!(c.index_entries, c.rows, "{c:?}");
     assert!(c.delete_files_removed > 0, "{c:?}");
     assert_eq!(scan_rows(&env, None).await, before);
     assert_eq!(delete_files(&env).await, 0);
@@ -308,6 +309,7 @@ async fn small_file_compaction() {
             DataCompactionOptions {
                 rewrite_files_with_deletes: true,
                 small_file_bytes: Some(1 << 30),
+                ..Default::default()
             },
         )
         .await
@@ -315,6 +317,192 @@ async fn small_file_compaction() {
     assert_eq!((c.files_removed, c.files_added), (4, 1), "{c:?}");
     assert_eq!(scan_rows(&env, None).await.len(), 400);
     check_all(&env).await;
+}
+
+/// Several data files, then a merge-on-read that deletes row 0 of a file and appends a
+/// replacement at position 0 of a new file. Small-file compaction must keep that row.
+async fn mor_replacement_survives_small_file_compaction(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..20, 5).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(
+            &env.ident,
+            "idx_id",
+            "id",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let batch = id_batch(
+        &env,
+        &[
+            (0, "replaced0@example.com", 1_000),
+            (5, "replaced5@example.com", 5_000),
+            (100, "new@example.com", 7),
+        ],
+    )
+    .await;
+    mutator(&env)
+        .write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch])
+        .await
+        .unwrap();
+
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let referenced: Vec<_> = tasks
+        .iter()
+        .flat_map(|t| t.deletes().iter())
+        .filter(|d| d.file_type == iceberg::spec::DataContentType::PositionDeletes)
+        .map(|d| d.referenced_data_file.clone())
+        .collect();
+    if version == FormatVersion::V2 {
+        assert!(!referenced.is_empty(), "expected position deletes");
+        assert!(
+            referenced.iter().all(|r| r.is_some()),
+            "position deletes must name one data file: {referenced:?}"
+        );
+    }
+
+    let before = scan_rows(&env, None).await;
+    assert!(before.contains(&(0, 1_000)), "{before:?}");
+    assert!(before.contains(&(5, 5_000)), "{before:?}");
+    assert!(before.contains(&(100, 7)), "{before:?}");
+    assert!(!before.contains(&(0, 0)), "deleted predecessor still visible: {before:?}");
+
+    let c = maint(&env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                rewrite_files_with_deletes: true,
+                small_file_bytes: Some(1 << 30),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(c.files_removed > 1, "compaction did not rewrite the replacement file: {c:?}");
+    assert_eq!(scan_rows(&env, None).await, before);
+}
+
+async fn id_batch(env: &Env, rows_in: &[(i64, &str, i64)]) -> RecordBatch {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema()).unwrap());
+    RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(rows_in.iter().map(|r| r.0).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(StringArray::from(rows_in.iter().map(|r| Some(r.1)).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(rows_in.iter().map(|r| r.2).collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap()
+}
+
+/// Ingest-shaped files (no page index, several rows per file) then many merge-on-read
+/// batches that rewrite several keys in one file, interleaved with partial compaction.
+/// Every replaced id must keep its latest amount; neighbors must keep theirs.
+async fn repeated_mor_keeps_neighbors(version: FormatVersion) {
+    let env = setup(version).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(
+            &env.ident,
+            "idx_id",
+            "id",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Same writer path as ingest: no page index, one row group per file, index entries
+    // assigned from a full read of each new file. Batch sizes vary the way the load test does.
+    let m = mutator(&env);
+    let mut expect: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    let mut next = 0i64;
+    for size in [1usize, 3, 17, 64, 200, 7, 40, 128, 5, 90] {
+        let rows_in: Vec<(i64, &str, i64)> = (0..size)
+            .map(|slot| {
+                let id = next + slot as i64;
+                (id, "user@example.com", id * 10)
+            })
+            .collect();
+        next += size as i64;
+        for (id, _, amount) in &rows_in {
+            expect.insert(*id, *amount);
+        }
+        let batch = id_batch(&env, &rows_in).await;
+        m.write_rows(&env.ident, WriteMode::Append, Some("id"), vec![batch]).await.unwrap();
+    }
+    let n = next;
+    for round in 0..8 {
+        let mut rows_in = Vec::new();
+        let base = (round * 30) % n;
+        for slot in 0..15 {
+            let id = (base + slot) % n;
+            let amount = 50_000 + round * 100 + slot;
+            rows_in.push((id, "replaced@example.com", amount));
+            expect.insert(id, amount);
+        }
+        // A brand-new key in the same commit, like a successor beside the deactivated rows.
+        let id = n + round;
+        let amount = 80_000 + round;
+        rows_in.push((id, "new@example.com", amount));
+        expect.insert(id, amount);
+        let batch = id_batch(&env, &rows_in).await;
+        m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap();
+        if round % 2 == 0 {
+            maint(&env)
+                .compact_data_files(
+                    &env.ident,
+                    DataCompactionOptions {
+                        rewrite_files_with_deletes: true,
+                        small_file_bytes: Some(1 << 30),
+                        max_files: Some(8),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            maint(&env)
+                .expire_snapshots(
+                    &env.ident,
+                    ExpireOptions {
+                        older_than_ms: Some(0),
+                        retain_last: Some(2),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let got = scan_rows(&env, None).await;
+        let mut exp: Vec<(i64, i64)> = expect.iter().map(|(id, amount)| (*id, *amount)).collect();
+        exp.sort();
+        assert_eq!(got, exp, "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_mor_keeps_neighbors_v2() {
+    repeated_mor_keeps_neighbors(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn repeated_mor_keeps_neighbors_v3() {
+    repeated_mor_keeps_neighbors(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn mor_replacement_survives_small_file_compaction_v2() {
+    mor_replacement_survives_small_file_compaction(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn mor_replacement_survives_small_file_compaction_v3() {
+    mor_replacement_survives_small_file_compaction(FormatVersion::V3).await;
 }
 
 #[tokio::test]
@@ -498,4 +686,284 @@ async fn live_bucket_over_file_limit_is_rewritten() {
     let again = maint(&env).compact_index(&env.ident, "idx_email").await.unwrap();
     assert!(!again.committed, "{again:?}");
     assert_eq!(index_files_per_bucket(&env).await, after);
+}
+
+async fn data_files(env: &Env) -> usize {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut paths = std::collections::HashSet::new();
+    for t in tasks {
+        paths.insert(t.data_file_path().to_string());
+    }
+    paths.len()
+}
+
+async fn compact_data_files_respects_max_files(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..3000, 1000).await;
+    create_idx(&env).await;
+    mutator(&env)
+        .delete(&env.ident, Selection::All, Some(id_filter(|id| id % 10 == 7)))
+        .await
+        .unwrap();
+    assert_eq!(data_files(&env).await, 3);
+    assert!(delete_files(&env).await > 0);
+    let before = scan_rows(&env, None).await;
+    let c = maint(&env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                max_files: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(c.files_removed, 1, "{c:?}");
+    assert_eq!(c.files_added, 1, "{c:?}");
+    assert_eq!(data_files(&env).await, 3);
+    assert!(delete_files(&env).await > 0, "shared or remaining deletes must stay");
+    assert_eq!(scan_rows(&env, None).await, before);
+    check_all(&env).await;
+}
+
+#[tokio::test]
+async fn compact_data_files_respects_max_files_v2() {
+    compact_data_files_respects_max_files(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn compact_data_files_respects_max_files_v3() {
+    compact_data_files_respects_max_files(FormatVersion::V3).await;
+}
+
+async fn compact_data_files_writes_offset_index(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..400, 100).await;
+    create_idx(&env).await;
+    let c = maint(&env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                rewrite_files_with_deletes: false,
+                small_file_bytes: Some(1 << 30),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!((c.files_removed, c.files_added), (4, 1), "{c:?}");
+    let (got, stats) = lookup_rows(&env, &["user8@example.com"]).await;
+    assert_eq!(got, scan_rows(&env, Some(&["user8@example.com"])).await);
+    assert!(!stats.layout_scan, "{stats:?}");
+    assert!(stats.used_index, "{stats:?}");
+    check_all(&env).await;
+}
+
+#[tokio::test]
+async fn compact_data_files_writes_offset_index_v2() {
+    compact_data_files_writes_offset_index(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn compact_data_files_writes_offset_index_v3() {
+    compact_data_files_writes_offset_index(FormatVersion::V3).await;
+}
+
+async fn append_no_page_index(env: &Env, ids: std::ops::Range<i64>) {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_offset_index_disabled(true)
+        .set_max_row_group_row_count(Some(ids.end.saturating_sub(ids.start).max(1) as usize))
+        .build();
+    let ids: Vec<i64> = ids.collect();
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        ParquetWriterBuilder::new(props, schema.clone()),
+        table.file_io().clone(),
+        DefaultLocationGenerator::new(table.metadata()).unwrap(),
+        DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
+    );
+    let mut w = DataFileWriterBuilder::new(rolling).build(None).await.unwrap();
+    let batch = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(ids.clone())) as ArrayRef,
+            Arc::new(StringArray::from(ids.iter().map(|i| email(*i)).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(ids.iter().map(|i| i * 10).collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap();
+    w.write(batch).await.unwrap();
+    let files = w.close().await.unwrap();
+    let tx = Transaction::new(&table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+}
+
+async fn layout_scan_rewrite_restores_point_read(version: FormatVersion) {
+    let env = setup(version).await;
+    append_no_page_index(&env, 0..2000).await;
+    create_idx(&env).await;
+    let (_, stats) = lookup_rows(&env, &["user8@example.com"]).await;
+    assert!(stats.layout_scan, "expected layout_scan on a single file with no offset index: {stats:?}");
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let health = inspect_table(&table, None).await.unwrap();
+    assert!(health.dominant_share_high(), "{health:?}");
+    assert!(!health.dominant_has_offset_index, "{health:?}");
+    let action = decide(&health, &OptimizePolicy::default(), &iceberg_index_ext::FlightWindow::default());
+    let iceberg_index_ext::OptimizeAction::CompactData(opts) = action else {
+        panic!("expected layout rewrite, got {action:?}");
+    };
+    assert_eq!(opts.max_files, Some(1));
+    maint(&env).compact_data_files(&env.ident, opts).await.unwrap();
+    let (got, stats) = lookup_rows(&env, &["user8@example.com"]).await;
+    assert_eq!(got, scan_rows(&env, Some(&["user8@example.com"])).await);
+    assert!(!stats.layout_scan, "{stats:?}");
+    assert!(stats.used_index, "{stats:?}");
+    check_all(&env).await;
+}
+
+#[tokio::test]
+async fn layout_scan_rewrite_restores_point_read_v2() {
+    layout_scan_rewrite_restores_point_read(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn layout_scan_rewrite_restores_point_read_v3() {
+    layout_scan_rewrite_restores_point_read(FormatVersion::V3).await;
+}
+
+async fn setup_partitioned(version: FormatVersion) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
+        .load(
+            "mem",
+            HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), dir.path().to_str().unwrap().to_string())]),
+        )
+        .await
+        .unwrap();
+    let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+    let ns = NamespaceIdent::new("ns".into());
+    catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+    let schema = Schema::builder()
+        .with_fields(vec![
+            Arc::new(NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))),
+            Arc::new(NestedField::optional(2, "email", Type::Primitive(PrimitiveType::String))),
+            Arc::new(NestedField::optional(3, "amount", Type::Primitive(PrimitiveType::Long))),
+        ])
+        .build()
+        .unwrap();
+    let spec = UnboundPartitionSpec::builder()
+        .with_spec_id(0)
+        .add_partition_field(2, "email", Transform::Identity)
+        .unwrap()
+        .build();
+    let creation = TableCreation::builder()
+        .name("orders".into())
+        .schema(schema)
+        .partition_spec(spec)
+        .format_version(version)
+        .build();
+    catalog.create_table(&ns, creation).await.unwrap();
+    Env {
+        _dir: dir,
+        catalog,
+        ident: TableIdent::new(ns, "orders".into()),
+    }
+}
+
+async fn append_row(env: &Env, id: i64, email: &str) {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema()).unwrap());
+    let batch = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(vec![id])),
+            Arc::new(StringArray::from(vec![email])),
+            Arc::new(Int64Array::from(vec![id])),
+        ],
+    )
+    .unwrap();
+    mutator(env).write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+}
+
+async fn partition_file_counts(env: &Env) -> HashMap<String, usize> {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut out = HashMap::new();
+    let mut seen = HashSet::new();
+    for t in tasks {
+        if !seen.insert(t.data_file_path().to_string()) {
+            continue;
+        }
+        let key = t.partition().map(|s| format!("{s:?}")).unwrap_or_default();
+        *out.entry(key).or_default() += 1;
+    }
+    out
+}
+
+async fn compact_data_files_one_partition(version: FormatVersion) {
+    let env = setup_partitioned(version).await;
+    for id in 0..3 {
+        append_row(&env, id, "a@example.com").await;
+    }
+    for id in 10..12 {
+        append_row(&env, id, "b@example.com").await;
+    }
+    create_idx(&env).await;
+    mutator(&env).delete(&env.ident, Selection::All, Some(id_filter(|_| true))).await.unwrap();
+    let before = partition_file_counts(&env).await;
+    assert_eq!(before.len(), 2, "{before:?}");
+    let a_before = *before.values().max().unwrap();
+    let b_before = *before.values().min().unwrap();
+    assert!(a_before > b_before, "{before:?}");
+    let c = maint(&env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                max_files: Some(8),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(c.files_removed, a_before, "{c:?} partitions={before:?}");
+    let after = partition_file_counts(&env).await;
+    assert_eq!(
+        after.values().cloned().filter(|n| *n == b_before).count(),
+        1,
+        "untouched partition kept: {after:?}"
+    );
+    check_all(&env).await;
+}
+
+#[tokio::test]
+async fn compact_data_files_one_partition_v2() {
+    compact_data_files_one_partition(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn compact_data_files_one_partition_v3() {
+    compact_data_files_one_partition(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn rewrite_manifests_packs_small_manifests() {
+    let env = setup(FormatVersion::V2).await;
+    for i in 0..32 {
+        append(&env, i..i + 1, 1).await;
+    }
+    create_idx(&env).await;
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let snap = table.metadata().current_snapshot().unwrap().clone();
+    let before = table.manifest_list_reader(&snap).load().await.unwrap().entries().len();
+    assert!(before > iceberg_index_ext::snapshot::MANIFEST_BINPACK_MIN_MANIFESTS, "manifests={before}");
+    let r: ManifestRewrite = maint(&env).rewrite_manifests(&env.ident).await.unwrap();
+    assert!(r.committed, "{r:?}");
+    assert!(r.manifests_after < r.manifests_before, "{r:?}");
+    check_all(&env).await;
 }
