@@ -1,10 +1,11 @@
 //! Phase 4: maintenance of base tables and their index tables.
 //!
-//! * [`Maintenance::compact_index`] — rewrites an index table keeping only *live* entries:
-//!   pointers into files still live at the index's synced snapshot and not deleted there.
-//!   A bucket with more than [`INDEX_BUCKET_FILE_LIMIT`] files is rewritten even when every
-//!   entry is live. Writer commits only append new index files. This pass drops dead entries
-//!   and rewrites buckets that grew past the file limit.
+//! * [`Maintenance::compact_index`] — file-count fold. Rewrites buckets with more than
+//!   [`INDEX_BUCKET_FILE_LIMIT`] files and drops dead pointers inside those buckets.
+//!   Thinner buckets are not opened. Writer commits only append new index files.
+//! * [`Maintenance::compact_index_dead`] — dead-pointer sweep. Reads `(file_path, pos, seq)`
+//!   from every bucket, then rewrites only buckets that contain a dead row. The post-write
+//!   hook does not call this.
 //!   Pointers are immutable, so an entry dead at the synced snapshot stays dead (a rollback
 //!   past it makes the index non-ancestral, which forces a rebuild anyway).
 //! * [`Maintenance::compact_data_files`] — rewrites base data files that carry deletes (and
@@ -33,9 +34,10 @@ use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch};
 use futures::{StreamExt, TryStreamExt};
 use iceberg::arrow::{ArrowReaderBuilder, schema_to_arrow_schema};
 use iceberg::scan::FileScanTask;
-use iceberg::spec::DataContentType;
+use iceberg::spec::{DataContentType, Datum, Literal, Struct, Transform};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
+use iceberg::transform::create_transform_function;
 use iceberg::{Catalog, Result, Runtime, TableIdent};
 use roaring::RoaringTreemap;
 
@@ -45,9 +47,8 @@ use crate::deletes::{DeleteResolver, DvCache};
 use crate::error::{ext, feature, invalid, unexpected};
 use crate::manager::{IndexEntryWriter, IndexManager, RefreshOutcome, synced_is_ancestor};
 use crate::mutate::{IndexSync, commit_with_indexes, write_data_files_with};
-use crate::query::max_files_in_one_bucket;
-use crate::registry::{self, IndexDefinition};
-use crate::schema::{COL_FILE, COL_KEY, COL_POS, COL_SEQ};
+use crate::registry::{self, IndexDefinition, PartitionStrategy};
+use crate::schema::{COL_FILE, COL_KEY, COL_POS, COL_SEQ, task_partition_key};
 use crate::snapshot::{DeleteFileKey, MANIFEST_BINPACK_MIN_MANIFESTS, SnapshotBuilder};
 
 /// Files whose delete sets are resolved concurrently.
@@ -65,9 +66,21 @@ pub struct IndexCompaction {
     pub entries_after: u64,
     pub files_before: usize,
     pub files_after: usize,
-    /// `false` when nothing was dead, no bucket exceeded [`INDEX_BUCKET_FILE_LIMIT`] files,
-    /// and no commit was made.
+    /// Buckets rewritten by this call. A bucket at or under the file limit, or with no dead
+    /// row on a sweep, is not counted.
+    pub buckets_rewritten: usize,
+    /// Index files left on their existing paths.
+    pub files_kept: usize,
+    /// Index files removed because their bucket was rewritten.
+    pub files_rewritten: usize,
+    /// `false` when this call made no commit.
     pub committed: bool,
+}
+
+/// `Some(limit)` skips files that are already at least `limit` bytes, unless the caller
+/// forced that path. `None` rewrites every file with deletes.
+fn under_rewrite_limit(file_size: u64, limit: Option<u64>) -> bool {
+    limit.is_none_or(|lim| file_size < lim)
 }
 
 /// How [`DataCompactionOptions::max_files`] picks among eligible files.
@@ -136,6 +149,13 @@ pub struct ExpireOptions {
     pub retain_last: Option<usize>,
 }
 
+/// Result of [`Maintenance::drop_partition`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartitionDrop {
+    pub base_files_removed: usize,
+    pub index_files_removed: usize,
+}
+
 /// Result of [`Maintenance::expire_snapshots`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExpireOutcome {
@@ -149,6 +169,7 @@ pub struct Maintenance {
     catalog: Arc<dyn Catalog>,
     committer: Arc<dyn TableCommitter>,
     max_attempts: u32,
+    index_ring_depth: usize,
 }
 
 impl std::fmt::Debug for Maintenance {
@@ -163,12 +184,183 @@ impl Maintenance {
             catalog,
             committer,
             max_attempts: 4,
+            index_ring_depth: crate::manager::DEFAULT_INDEX_RING_DEPTH,
         }
     }
 
     pub fn with_max_attempts(mut self, n: u32) -> Self {
         self.max_attempts = n.max(1);
         self
+    }
+
+    /// Index Parquet uploads in flight during compaction and the index rewrite inside data
+    /// compaction. Clamped to `1..=MAX_INDEX_RING_DEPTH`.
+    pub fn with_index_ring_depth(mut self, depth: usize) -> Self {
+        self.index_ring_depth = crate::manager::clamp_index_ring_depth(depth);
+        self
+    }
+
+    /// Remove one base partition and the aligned index files for that partition value.
+    ///
+    /// Matches files by partition tuple (not column min/max bounds), so every file in the
+    /// partition is removed even when timestamps within that day differ from `value`.
+    /// Requires `column` to be a partition source on the default spec with an exact-drop
+    /// transform (`identity`, `year`, `month`, `day`, or `hour`).
+    ///
+    /// Writes no Parquet. Global indexes are left in place; their dead pointers wait for
+    /// [`Self::compact_index_dead`]. Base is ordered before aligned indexes so a crash
+    /// mid-commit on a non-atomic committer leaves stale pointers (safely ignored at read
+    /// time) rather than missing pointers for live base files. `RestCommitter` sends all
+    /// table changes in one atomic request.
+    pub async fn drop_partition(&self, base: &TableIdent, column: &str, value: Datum) -> Result<PartitionDrop> {
+        self.retry(|| self.drop_partition_once(base, column, &value)).await
+    }
+
+    async fn drop_partition_once(&self, base: &TableIdent, column: &str, value: &Datum) -> Result<PartitionDrop> {
+        let table = self.catalog.load_table(base).await?;
+        let schema = table.metadata().current_schema();
+        let field = schema
+            .field_by_name(column)
+            .ok_or_else(|| invalid(format!("partition column {column} not found on {base}")))?;
+        let spec = table.metadata().default_partition_spec();
+        let mut targets: Vec<(i32, Transform, Option<Literal>)> = Vec::new();
+        for pf in spec.fields() {
+            if pf.source_id != field.id || pf.transform == Transform::Void {
+                continue;
+            }
+            match pf.transform {
+                Transform::Identity | Transform::Year | Transform::Month | Transform::Day | Transform::Hour => {}
+                other => {
+                    return Err(invalid(format!("drop_partition does not support transform {other} on column {column}")));
+                }
+            }
+            let transformed = create_transform_function(&pf.transform)?
+                .transform_literal(value)?
+                .map(|d| Literal::Primitive(d.literal().clone()));
+            targets.push((pf.source_id, pf.transform, transformed));
+        }
+        if targets.is_empty() {
+            return Err(invalid(format!("column {column} is not a partition source of {base}")));
+        }
+
+        let base_tasks: Vec<FileScanTask> = if let Some(current) = table.metadata().current_snapshot() {
+            table
+                .scan()
+                .snapshot_id(current.snapshot_id())
+                .select_empty()
+                .build()?
+                .plan_files()
+                .await?
+                .try_collect()
+                .await?
+        } else {
+            Vec::new()
+        };
+        let mut base_paths = Vec::new();
+        for task in &base_tasks {
+            let mut matched = true;
+            for (source_id, transform, expected) in &targets {
+                if !partition_field_matches(task, *source_id, *transform, expected.as_ref())? {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                base_paths.push(task.data_file_path().to_string());
+            }
+        }
+        base_paths.sort();
+        base_paths.dedup();
+        let mut changes = Vec::new();
+        let mut landed = Vec::new();
+        if !base_paths.is_empty() {
+            let mut snap = SnapshotBuilder::new(&table);
+            let id = snap.snapshot_id();
+            snap.remove_data_files(base_paths.iter().cloned());
+            changes.push(snap.build().await?);
+            landed.push((base.clone(), id));
+        }
+        let mut index_files_removed = 0usize;
+        for def in registry::list_indexes(table.metadata())?.into_values() {
+            if def.strategy != PartitionStrategy::Aligned || !def.is_maintained() {
+                continue;
+            }
+            let idx_targets: Vec<(i32, Transform, Option<Literal>)> = targets
+                .iter()
+                .filter_map(|(_, transform, expected)| {
+                    def.partition_sources
+                        .iter()
+                        .find(|s| s.field_id == field.id && s.transform == *transform)
+                        .map(|s| (s.index_field_id, s.transform, expected.clone()))
+                })
+                .collect();
+            if idx_targets.is_empty() {
+                continue;
+            }
+            let idx_ident = def.index_ident()?;
+            let idx = self.catalog.load_table(&idx_ident).await?;
+            let Some(idx_snap) = idx.metadata().current_snapshot() else {
+                continue;
+            };
+            let tasks: Vec<FileScanTask> = idx
+                .scan()
+                .snapshot_id(idx_snap.snapshot_id())
+                .select_empty()
+                .build()?
+                .plan_files()
+                .await?
+                .try_collect()
+                .await?;
+            let mut paths = Vec::new();
+            for task in &tasks {
+                let mut matched = true;
+                for (source_id, transform, expected) in &idx_targets {
+                    if !partition_field_matches(task, *source_id, *transform, expected.as_ref())? {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    paths.push(task.data_file_path().to_string());
+                }
+            }
+            paths.sort();
+            paths.dedup();
+            if paths.is_empty() {
+                continue;
+            }
+            index_files_removed += paths.len();
+            let mut snap = SnapshotBuilder::new(&idx);
+            let id = snap.snapshot_id();
+            snap.remove_data_files(paths);
+            changes.push(snap.build().await?);
+            landed.push((idx_ident, id));
+        }
+        if changes.is_empty() {
+            return Ok(PartitionDrop {
+                base_files_removed: 0,
+                index_files_removed: 0,
+            });
+        }
+        match self.committer.commit(changes).await {
+            Ok(()) => {}
+            Err(e) => {
+                let mut all_landed = true;
+                for (ident, id) in &landed {
+                    if !crate::mutate::snapshot_landed(self.catalog.as_ref(), ident, *id).await {
+                        all_landed = false;
+                        break;
+                    }
+                }
+                if !all_landed {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(PartitionDrop {
+            base_files_removed: base_paths.len(),
+            index_files_removed,
+        })
     }
 
     async fn retry<T, F, Fut>(&self, mut f: F) -> Result<T>
@@ -208,12 +400,21 @@ impl Maintenance {
         Ok(results.into_iter().collect())
     }
 
-    /// Rewrite index `name` of `base`, dropping entries that are dead at its synced snapshot.
+    /// Rewrite buckets of index `name` that already have more than [`INDEX_BUCKET_FILE_LIMIT`]
+    /// files. Dead pointers in those buckets are dropped. Other buckets keep their paths.
+    /// No commit when every bucket is at or under the limit.
     pub async fn compact_index(&self, base: &TableIdent, name: &str) -> Result<IndexCompaction> {
-        self.retry(|| self.compact_index_once(base, name)).await
+        self.retry(|| self.compact_index_once(base, name, IndexRewrite::FatBuckets)).await
     }
 
-    async fn compact_index_once(&self, base: &TableIdent, name: &str) -> Result<IndexCompaction> {
+    /// Rewrite buckets of index `name` that contain a pointer dead at the synced snapshot.
+    /// Pass 1 reads `(file_path, pos, seq)` and does not keep the batches. Pass 2 rewrites
+    /// only the dirty buckets. No commit when every pointer is live or newer than the sync point.
+    pub async fn compact_index_dead(&self, base: &TableIdent, name: &str) -> Result<IndexCompaction> {
+        self.retry(|| self.compact_index_once(base, name, IndexRewrite::DeadSweep)).await
+    }
+
+    async fn compact_index_once(&self, base: &TableIdent, name: &str, mode: IndexRewrite) -> Result<IndexCompaction> {
         let table = self.catalog.load_table(base).await?;
         let def = registry::get_index(table.metadata(), name)?.ok_or_else(|| invalid(format!("index {name} not found on {base}")))?;
         let index_table = crate::manager::ensure_index_v3(self.catalog.as_ref(), self.catalog.load_table(&def.index_ident()?).await?).await?;
@@ -221,95 +422,119 @@ impl Maintenance {
             return Ok(IndexCompaction::default());
         };
         let live = live_positions(&table, &def).await?;
+        let snapshot_id = index_snapshot.snapshot_id();
+        let mut wide_cols = vec![COL_KEY, COL_FILE, COL_POS, COL_SEQ];
+        wide_cols.extend(def.included.iter().map(|c| c.name.as_str()));
+        wide_cols.extend(crate::schema::extra_partition_sources(&def).into_iter().map(|s| s.name.as_str()));
 
-        let mut index_cols = vec![COL_KEY, COL_FILE, COL_POS, COL_SEQ];
-        index_cols.extend(def.included.iter().map(|c| c.name.as_str()));
-        let tasks: Vec<FileScanTask> = index_table
-            .scan()
-            .snapshot_id(index_snapshot.snapshot_id())
-            .select(index_cols)
-            .build()?
-            .plan_files()
-            .await?
-            .try_collect()
-            .await?;
-        let old_files: Vec<String> = tasks.iter().map(|t| t.data_file_path().to_string()).collect();
-        let mut stats = IndexCompaction {
-            files_before: old_files.len(),
-            ..Default::default()
+        let selected = match mode {
+            IndexRewrite::FatBuckets => {
+                let tasks = plan_index_files(&index_table, snapshot_id, &wide_cols).await?;
+                let groups = group_index_buckets(tasks);
+                let stats = index_file_stats(&groups);
+                let ids: HashSet<Option<Struct>> = groups
+                    .iter()
+                    .filter(|(_, g)| g.paths.len() > INDEX_BUCKET_FILE_LIMIT)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    return Ok(idle_compaction(stats));
+                }
+                (groups, ids, stats)
+            }
+            IndexRewrite::DeadSweep => {
+                let narrow = plan_index_files(&index_table, snapshot_id, &[COL_FILE, COL_POS, COL_SEQ]).await?;
+                let groups = group_index_buckets(narrow);
+                let stats = index_file_stats(&groups);
+                let mut dirty = HashSet::new();
+                for (id, group) in &groups {
+                    if bucket_has_dead_row(&index_table, &group.tasks, def.synced_sequence_number, &live, table.metadata().location()).await? {
+                        dirty.insert(id.clone());
+                    }
+                }
+                if dirty.is_empty() {
+                    return Ok(idle_compaction(stats));
+                }
+                let wide = plan_index_files(&index_table, snapshot_id, &wide_cols).await?;
+                (group_index_buckets(wide), dirty, stats)
+            }
         };
-        // Entries newer than the synced snapshot (written by a refresh / mutation whose base
-        // commit or definition update is still in flight) are never judged: always kept.
+        let (groups, ids, file_stats) = selected;
+        self.rewrite_index_buckets(&index_table, &def, &live, groups, ids, file_stats, table.metadata().location())
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rewrite_index_buckets(
+        &self,
+        index_table: &Table,
+        def: &IndexDefinition,
+        live: &LivePositions,
+        groups: HashMap<Option<Struct>, IndexBucket>,
+        selected: HashSet<Option<Struct>>,
+        file_stats: IndexFileStats,
+        base_location: &str,
+    ) -> Result<IndexCompaction> {
+        let mut tasks = Vec::new();
+        let mut removed = Vec::new();
+        for (id, group) in groups {
+            if selected.contains(&id) {
+                removed.extend(group.paths);
+                tasks.extend(group.tasks);
+            }
+        }
+        removed.sort();
+        removed.dedup();
         let synced_seq = def.synced_sequence_number;
-        let keep_mask = |b: &RecordBatch| -> Result<BooleanArray> {
-            let files = to_string_array(b.column_by_name(COL_FILE).ok_or_else(|| unexpected(COL_FILE))?)?;
-            let i64_col = |n: &str| {
-                b.column_by_name(n)
-                    .and_then(|c| c.as_any().downcast_ref::<Int64Array>().cloned())
-                    .ok_or_else(|| unexpected(n.to_string()))
-            };
-            let (pos, seq) = (i64_col(COL_POS)?, i64_col(COL_SEQ)?);
-            Ok((0..b.num_rows())
-                .map(|i| Some(files.is_valid(i) && (seq.value(i) > synced_seq || live.is_live(files.value(i), pos.value(i)))))
-                .collect())
-        };
-        let read = |cols: &[&str]| -> Result<_> {
-            index_table
-                .scan()
-                .snapshot_id(index_snapshot.snapshot_id())
-                .select(cols.iter().copied())
-                .with_row_selection_enabled(false)
-                .with_data_file_concurrency_limit(INDEX_BUCKET_FILE_LIMIT)
-                .build()
-        };
-
-        // Pass 1: count dead entries reading only (file, pos, seq). Skip the rewrite when
-        // nothing is dead and no bucket is over the file limit.
-        let mut stream = read(&[COL_FILE, COL_POS, COL_SEQ])?.to_arrow().await?;
-        let mut dead = 0u64;
-        while let Some(b) = stream.try_next().await? {
-            stats.entries_before += b.num_rows() as u64;
-            dead += keep_mask(&b)?.iter().filter(|k| *k != Some(true)).count() as u64;
-        }
-        if dead == 0 && max_files_in_one_bucket(&tasks) <= INDEX_BUCKET_FILE_LIMIT {
-            stats.entries_after = stats.entries_before;
-            stats.files_after = stats.files_before;
-            return Ok(stats);
-        }
-
-        // Pass 2: rewrite the live entries. Reads the same snapshot, so counts match pass 1.
-        let mut writer = IndexEntryWriter::new(&index_table)?;
+        let mut writer = IndexEntryWriter::new(index_table)?
+            .with_ring_depth(self.index_ring_depth)
+            .with_base_location(base_location);
         let mut stream = ArrowReaderBuilder::new(index_table.file_io().clone(), Runtime::current())
             .with_data_file_concurrency_limit(INDEX_BUCKET_FILE_LIMIT)
             .build()
             .read(futures::stream::iter(tasks.into_iter().map(Ok)).boxed())?
             .stream();
+        let mut entries_before = 0u64;
+        let mut dead = 0u64;
         while let Some(b) = stream.try_next().await? {
-            let keep = keep_mask(&b)?;
+            entries_before += b.num_rows() as u64;
+            let keep = keep_index_rows(&b, synced_seq, live, base_location)?;
+            dead += keep.iter().filter(|k| *k != Some(true)).count() as u64;
             let b = arrow_select::filter::filter_record_batch(&b, &keep).map_err(ext("filter index entries"))?;
             if b.num_rows() == 0 {
                 continue;
             }
             let col = |n: &str| b.column_by_name(n).cloned().ok_or_else(|| unexpected(n.to_string()));
             let files = Arc::new(to_string_array(&col(COL_FILE)?)?);
-            let includes: Vec<ArrayRef> = def
+            let mut includes: Vec<ArrayRef> = def
                 .included
                 .iter()
                 .map(|c| b.column_by_name(&c.name).cloned().ok_or_else(|| unexpected(c.name.clone())))
                 .collect::<Result<_>>()?;
+            for src in crate::schema::extra_partition_sources(def) {
+                includes.push(b.column_by_name(&src.name).cloned().ok_or_else(|| unexpected(src.name.clone()))?);
+            }
             writer.write_with(&col(COL_KEY)?, files, col(COL_POS)?, col(COL_SEQ)?, &includes).await?;
         }
         let (new_files, entries_after) = writer.close().await?;
-        stats.entries_after = entries_after;
-        stats.files_after = new_files.len();
-        if entries_after + dead != stats.entries_before {
+        if entries_after + dead != entries_before {
             return Err(unexpected(format!(
-                "index compaction of {name}: {} entries read, {dead} dead, {entries_after} written",
-                stats.entries_before
+                "index compaction of {}: {entries_before} entries read, {dead} dead, {entries_after} written",
+                def.name
             )));
         }
-        let mut snap = SnapshotBuilder::new(&index_table);
-        snap.remove_data_files(old_files)
+        let mut stats = IndexCompaction {
+            entries_before,
+            entries_after,
+            files_before: file_stats.files,
+            files_after: file_stats.files - removed.len() + new_files.len(),
+            buckets_rewritten: selected.len(),
+            files_kept: file_stats.files - removed.len(),
+            files_rewritten: removed.len(),
+            committed: false,
+        };
+        let mut snap = SnapshotBuilder::new(index_table);
+        snap.remove_data_files(removed)
             .add_data_files(index_table.metadata().default_partition_spec_id(), new_files)
             .set_summary_property("ext.index.compaction", "true");
         let id = snap.snapshot_id();
@@ -403,7 +628,12 @@ impl Maintenance {
         let mut chosen: Vec<FileScanTask> = Vec::new();
         let mut small: Vec<FileScanTask> = Vec::new();
         for t in tasks {
-            if force.contains(t.data_file_path()) || (opts.rewrite_files_with_deletes && !t.deletes().is_empty()) {
+            if force.contains(t.data_file_path()) {
+                chosen.push(t);
+            } else if opts.rewrite_files_with_deletes && !t.deletes().is_empty() && under_rewrite_limit(t.file_size_in_bytes(), opts.small_file_bytes) {
+                // A background pass that also bin-packs small files leaves the already
+                // compacted large file alone, deletes on it included. Rewriting it every
+                // tick is what made each pass grow with the table.
                 chosen.push(t);
             } else if opts.small_file_bytes.is_some_and(|lim| t.file_size_in_bytes() < lim) {
                 small.push(t);
@@ -504,6 +734,7 @@ impl Maintenance {
             snap,
             &new_files,
             None,
+            self.index_ring_depth,
         )
         .await?;
         Ok(DataCompaction {
@@ -794,6 +1025,122 @@ async fn expire(catalog: &dyn Catalog, ident: &TableIdent, opts: &ExpireOptions)
     Ok(before.saturating_sub(table.metadata().snapshots().count()))
 }
 
+/// Which index buckets [`Maintenance::compact_index`] and [`Maintenance::compact_index_dead`] rewrite.
+#[derive(Clone, Copy)]
+enum IndexRewrite {
+    FatBuckets,
+    DeadSweep,
+}
+
+struct IndexBucket {
+    tasks: Vec<FileScanTask>,
+    paths: BTreeSet<String>,
+}
+
+struct IndexFileStats {
+    files: usize,
+}
+
+fn idle_compaction(stats: IndexFileStats) -> IndexCompaction {
+    IndexCompaction {
+        files_before: stats.files,
+        files_after: stats.files,
+        files_kept: stats.files,
+        ..Default::default()
+    }
+}
+
+fn partition_field_matches(task: &FileScanTask, source_id: i32, transform: Transform, expected: Option<&Literal>) -> Result<bool> {
+    let Some(spec) = task.partition_spec() else {
+        return Err(invalid("data file has no partition spec; cannot drop partition"));
+    };
+    let Some(idx) = spec.fields().iter().position(|f| f.source_id == source_id && f.transform == transform) else {
+        return Err(invalid(format!(
+            "data file {} uses partition spec {} without matching transform {transform}",
+            task.data_file_path(),
+            spec.spec_id()
+        )));
+    };
+    let actual = task.partition().and_then(|p| p.fields().get(idx)).and_then(|v| v.as_ref());
+    Ok(actual == expected)
+}
+
+fn index_file_stats(groups: &HashMap<Option<Struct>, IndexBucket>) -> IndexFileStats {
+    IndexFileStats {
+        files: groups.values().map(|g| g.paths.len()).sum(),
+    }
+}
+
+/// One group per partition-bucket tuple. Tasks with no `index_key_bucket` field share one
+/// unscoped group, and that group is eligible for both the file-count fold and the dead sweep.
+fn group_index_buckets(tasks: Vec<FileScanTask>) -> HashMap<Option<Struct>, IndexBucket> {
+    let mut groups: HashMap<Option<Struct>, IndexBucket> = HashMap::new();
+    for task in tasks {
+        let group = groups.entry(task_partition_key(&task)).or_insert_with(|| IndexBucket {
+            tasks: Vec::new(),
+            paths: BTreeSet::new(),
+        });
+        group.paths.insert(task.data_file_path().to_string());
+        group.tasks.push(task);
+    }
+    groups
+}
+
+async fn plan_index_files(index_table: &Table, snapshot_id: i64, cols: &[&str]) -> Result<Vec<FileScanTask>> {
+    index_table
+        .scan()
+        .snapshot_id(snapshot_id)
+        .select(cols.iter().copied())
+        .build()?
+        .plan_files()
+        .await?
+        .try_collect()
+        .await
+}
+
+/// True when any row in `tasks` is dead at the synced snapshot. Batches are dropped.
+async fn bucket_has_dead_row(index_table: &Table, tasks: &[FileScanTask], synced_seq: i64, live: &LivePositions, base_location: &str) -> Result<bool> {
+    if tasks.is_empty() {
+        return Ok(false);
+    }
+    let owned = tasks.to_vec();
+    let mut stream = ArrowReaderBuilder::new(index_table.file_io().clone(), Runtime::current())
+        .with_data_file_concurrency_limit(INDEX_BUCKET_FILE_LIMIT)
+        .build()
+        .read(futures::stream::iter(owned.into_iter().map(Ok)).boxed())?
+        .stream();
+    while let Some(batch) = stream.try_next().await? {
+        let keep = keep_index_rows(&batch, synced_seq, live, base_location)?;
+        if keep.iter().any(|k| k != Some(true)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Rows newer than the synced sequence are kept. Equality-delete files keep every pointer
+/// (`LivePositions::is_live`). A missing file or a position delete drops the row.
+fn keep_index_rows(batch: &RecordBatch, synced_seq: i64, live: &LivePositions, base_location: &str) -> Result<BooleanArray> {
+    let files = to_string_array(batch.column_by_name(COL_FILE).ok_or_else(|| unexpected(COL_FILE))?)?;
+    let i64_col = |n: &str| {
+        batch
+            .column_by_name(n)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>().cloned())
+            .ok_or_else(|| unexpected(n.to_string()))
+    };
+    let (pos, seq) = (i64_col(COL_POS)?, i64_col(COL_SEQ)?);
+    Ok((0..batch.num_rows())
+        .map(|i| {
+            let path = if files.is_valid(i) {
+                crate::pointer_path::resolve_pointer_path(base_location, files.value(i))
+            } else {
+                String::new()
+            };
+            Some(files.is_valid(i) && (seq.value(i) > synced_seq || live.is_live(&path, pos.value(i))))
+        })
+        .collect())
+}
+
 /// Live rows of `tasks` using path-scoped position deletes. `None` when a task has equality
 /// deletes (not countable by position) or a position delete that does not resolve.
 async fn path_scoped_live_rows(table: &Table, tasks: &[FileScanTask]) -> Result<Option<u64>> {
@@ -871,4 +1218,17 @@ async fn live_positions(table: &Table, def: &IndexDefinition) -> Result<LivePosi
         map.insert(path, del);
     }
     Ok(LivePositions { files: map })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::under_rewrite_limit;
+
+    #[test]
+    fn large_compacted_file_is_left_for_the_next_pass() {
+        assert!(under_rewrite_limit(100, None));
+        assert!(under_rewrite_limit(31, Some(32)));
+        assert!(!under_rewrite_limit(32, Some(32)));
+        assert!(!under_rewrite_limit(340_000_000, Some(32 << 20)));
+    }
 }

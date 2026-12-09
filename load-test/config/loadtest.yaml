@@ -17,24 +17,34 @@ table:
     - { name: status, type: string, required: true }
     - { name: active, type: boolean, required: true }
     - { name: received_at, type: timestamp, required: true }
+  # Day partition keeps MoR delete/compact plans scoped. source is a schema column name.
+  partition:
+    - { name: interval_start_day, source: interval_start, transform: day }
+  properties:
+    write.target-file-size-bytes: "134217728"
+    write.parquet.compression-codec: "zstd"
+    commit.retry.num-retries: "10"
 
 # skip_if_dynamic: omitted when DYNAMIC_INDEXES=1 so the writer can build auto_<column>.
 # Merge-on-read still needs a PK index; never mark idx_surrogate_key skip_if_dynamic.
+# strategy: aligned requires table.partition above.
 indexes:
   - name: idx_surrogate_key
     column: surrogate_key
-    buckets: 64
+    buckets: 6
+    strategy: aligned
   - name: idx_interval_id
     column: interval_id
-    buckets: 64
+    buckets: 32
+    strategy: aligned
     included: [surrogate_key, value, status, active]
     skip_if_dynamic: true
 
 soak:
   duration: 3h
   customers: 1000000
-  concurrency: 8
-  min_batch_size: 1
-  max_batch_size: 5000
+  concurrency: 16
+  min_batch_size: 250
+  max_batch_size: 4000
   duplicate_rate: 0.05
   revision_rate: 0.03

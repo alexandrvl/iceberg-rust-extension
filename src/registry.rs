@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use iceberg::spec::TableMetadata;
+use iceberg::spec::{TableMetadata, Transform};
 use iceberg::{NamespaceIdent, Result, TableIdent};
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,35 @@ pub enum IndexOrigin {
     #[default]
     User,
     Auto,
+}
+
+/// How an index is partitioned relative to the base table. Missing JSON field → [`PartitionStrategy::Global`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartitionStrategy {
+    /// `bucket(N, index_key)` only. The default.
+    #[default]
+    Global,
+    /// Base partition transforms, then `bucket(N, index_key)` as the last field.
+    Aligned,
+}
+
+/// One base partition source stored on an aligned index.
+///
+/// `index_field_id` is a field of the index schema, never a copied base field id.
+/// It is `1` when the source is the indexed column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionSource {
+    /// Base column name. Also the index column name when this source is stored as its own field.
+    pub name: String,
+    /// Field id of the column in the base table.
+    pub field_id: i32,
+    /// Field id of the column in the index schema that the partition spec reads.
+    pub index_field_id: i32,
+    /// Partition field name on the index spec.
+    pub partition_name: String,
+    /// Transform copied from the base partition spec.
+    pub transform: Transform,
 }
 
 /// A top-level base column copied into the index next to the key.
@@ -81,6 +110,16 @@ pub struct IndexDefinition {
     /// Missing field loads as [`IndexOrigin::User`] (never auto-disabled).
     #[serde(default)]
     pub origin: IndexOrigin,
+    /// Missing field loads as [`PartitionStrategy::Global`].
+    #[serde(default)]
+    pub strategy: PartitionStrategy,
+    /// Base partition sources for [`PartitionStrategy::Aligned`]. Empty for a global index.
+    #[serde(default)]
+    pub partition_sources: Vec<PartitionSource>,
+    /// Base partition spec ids that existed when an aligned index was created.
+    /// A spec id outside this list fails refresh and asks for a rebuild.
+    #[serde(default)]
+    pub partition_spec_ids: Vec<i32>,
 }
 
 impl IndexDefinition {
@@ -199,6 +238,9 @@ mod tests {
             included: vec![],
             use_state: IndexUse::Active,
             origin: IndexOrigin::User,
+            strategy: PartitionStrategy::Global,
+            partition_sources: vec![],
+            partition_spec_ids: vec![],
         };
         let v = d.to_property_value().unwrap();
         assert_eq!(IndexDefinition::from_property_value(&v).unwrap(), d);
@@ -213,6 +255,8 @@ mod tests {
         assert!(def.included.is_empty());
         assert_eq!(def.use_state, IndexUse::Active);
         assert_eq!(def.origin, IndexOrigin::User);
+        assert_eq!(def.strategy, PartitionStrategy::Global);
+        assert!(def.partition_sources.is_empty());
         let v1_with_include = r#"{"version":1,"name":"idx_email","column":"email","column_field_id":2,"index_namespace":["ns"],"index_table":"orders__idx_email","buckets":16,"generation":0,"synced_snapshot_id":null,"synced_sequence_number":0,"included":[{"name":"amount","field_id":3}]}"#;
         assert!(IndexDefinition::from_property_value(v1_with_include).is_err());
     }

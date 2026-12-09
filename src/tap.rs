@@ -149,7 +149,10 @@ pub(crate) fn index_slices(closed: &ClosedTap, seq: i64, def: &IndexDefinition) 
             for batch in piece {
                 let n = batch.num_rows();
                 let (path, positions, seqs) = repeated_pointer_columns(file.file_path(), pos, n, seq)?;
-                let includes = def.included.iter().map(|col| column_by_id(&batch, col.field_id)).collect::<Result<Vec<_>>>()?;
+                let mut includes = def.included.iter().map(|col| column_by_id(&batch, col.field_id)).collect::<Result<Vec<_>>>()?;
+                for src in crate::schema::extra_partition_sources(def) {
+                    includes.push(column_by_id(&batch, src.field_id)?);
+                }
                 out.push(IndexSlice {
                     key: column_by_id(&batch, def.column_field_id)?,
                     path,

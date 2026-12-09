@@ -664,8 +664,9 @@ async fn equality_deletes_on_index_path_v3() {
     equality_deletes_on_index_path(FormatVersion::V3).await;
 }
 
-/// The per-snapshot plan cache: hits on one snapshot across keys and projections, misses on
-/// a new snapshot (append, delete), and file-bounds pruning only skips files that cannot match.
+/// The per-snapshot plan cache: the base plan hits across keys on one snapshot, the index
+/// plan hits when the keys hash to the same buckets, a new snapshot misses, and file-bounds
+/// pruning only skips files that cannot match.
 async fn plan_cache_matches_scan(version: FormatVersion) {
     let env = setup(version).await;
     // ids 0..3000 in files of 1000 rows; emails are user{id % 1000}, so every file spans
@@ -698,8 +699,10 @@ async fn plan_cache_matches_scan(version: FormatVersion) {
     // One hit per file, not the whole bucket: the index predicate and bucket prune both applied.
     assert_eq!(r.stats.index_hits, 3, "{:?}", r.stats);
     assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user7@example.com"])).await);
+    let again = get(vec!["user7@example.com"], Some(&["id"])).await;
+    assert!(again.stats.plan_cached && again.stats.index_plan_cached, "same buckets: {:?}", again.stats);
     let r = get(vec!["user8@example.com", "user9@example.com"], None).await;
-    assert!(r.stats.plan_cached && r.stats.index_plan_cached, "same snapshot: {:?}", r.stats);
+    assert!(r.stats.plan_cached, "same snapshot: {:?}", r.stats);
     assert_eq!(r.schema.fields().len(), 3);
     assert_eq!(rows(&r.batches), scan_rows(&env, Some(&["user8@example.com", "user9@example.com"])).await);
 
@@ -1617,6 +1620,68 @@ async fn disabled_index_skipped_by_writers() {
     // One row, only the PK index is maintained. A second writer would have produced 2 entries.
     assert_eq!(o.index_entries, 1, "{o:?}");
     assert_eq!(named_index_data_files(&env, "auto_email").await, before_email);
+}
+
+/// Committer that injects `remaining` concurrent base appends whenever the base table commits,
+/// forcing repeated rebase conflicts on the same `CommitSeed`.
+#[derive(Debug)]
+struct MultiRacing {
+    inner: CatalogSwapCommitter,
+    remaining: std::sync::atomic::AtomicI64,
+    next_id: std::sync::atomic::AtomicI64,
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+}
+
+#[async_trait::async_trait]
+impl TableCommitter for MultiRacing {
+    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+        let touches_base = changes.iter().any(|c| c.ident == self.ident);
+        if touches_base && self.remaining.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            let base_id = self.next_id.fetch_add(10, std::sync::atomic::Ordering::SeqCst);
+            let env_like = Env {
+                _dir: tempfile::tempdir().unwrap(),
+                catalog: self.catalog.clone(),
+                ident: self.ident.clone(),
+            };
+            append(&env_like, base_id..(base_id + 5), 5).await;
+        }
+        self.inner.commit(changes).await
+    }
+
+    fn atomic_multi_table(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn rebase_retries_on_repeated_conflict_reusing_seed() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..10, 10).await;
+    index_id_with(&env, 4).await;
+    let idx_files_before = index_data_files(&env).await.len();
+
+    let racing = MultiRacing {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        remaining: std::sync::atomic::AtomicI64::new(2),
+        next_id: std::sync::atomic::AtomicI64::new(5000),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let batch = id_batch(&env, &[(20, "n@example.com", 200)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+    // Initial attempt conflicted -> rebase 1 conflicted -> rebase 2 committed with the same seed.
+    assert_eq!(o.attempts, 3, "{o:?}");
+    // Non-atomic index commit from attempt 1 landed once and was NOT duplicated across rebases.
+    assert_eq!(index_data_files(&env).await.len(), idx_files_before + 1);
+    let all = scan_ids(&env, None).await;
+    assert_eq!(all.iter().filter(|r| r.0 == 20).count(), 1);
+    assert_eq!(all.len(), 21);
+
+    let q = IndexedQuery::new(env.catalog.clone());
+    let got = q.get_by_keys(&env.ident, "id", &[Datum::long(20)], None).await.unwrap();
+    assert_eq!(rows(&got.batches), scan_ids(&env, Some(&[20])).await);
 }
 
 async fn named_index_data_files(env: &Env, name: &str) -> usize {

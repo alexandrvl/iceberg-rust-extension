@@ -46,6 +46,9 @@ async def create_index(
     included = spec.get("included") or []
     if included:
         payload["included"] = list(included)
+    strategy = spec.get("strategy")
+    if strategy:
+        payload["strategy"] = str(strategy).strip().lower()
     url = _index_url(rest_url, namespace, table)
     timeout = aiohttp.ClientTimeout(total=120)
     async with session.post(url, json=payload, headers=_headers(token), timeout=timeout) as resp:

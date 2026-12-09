@@ -32,6 +32,13 @@ storage, `warehouse_path`, and `CatalogSwapCommitter`.
 `tables` keys are `namespace.table` with one dot. `primary_key` is one column. It is required
 for `merge_on_read` and `merge_on_write`, and also when `allow_mode_override` is true.
 
+`server.log_level` is `error`, `warn`, `info` (the default), `debug`, or `trace`.
+`ICEBERG_LOG_LEVEL` overrides the file. `RUST_LOG` is ignored. The level applies to this
+process and to HTTP access lines. Every other crate stays at `warn`, so Iceberg, OpenDAL,
+hyper, and reqwest stay quiet. The access line is method, path, status, and latency at
+`info`. Request start and end-of-stream are `trace`. Failures are `error`. `warn` and
+`error` drop the access line.
+
 ## Tokens
 
 Compare is constant time. Health (`GET /health`, `GET /v1/health`) skips auth. Other unknown
@@ -58,13 +65,15 @@ memory.
 | `POST /v1/tables/{ns}/{table}/indexes/refresh` | write |
 | `GET /metrics` and `GET /v1/metrics` | any known token |
 
-Query body: `column`, `keys`, optional `select`, optional `limit`. The response `rows` array is
+Query body: `column`, `keys`, optional `select`, optional `limit`, and optional `partition`
+(`{ column: literal }`, equality on an aligned index's partition sources). Create-index body
+accepts optional `strategy`: `global` (default) or `aligned`. The response `rows` array is
 capped at `min(limit, max_rows)`. `stats.matched_rows` is the lookup row count,
 `files_scanned` is point-read plus fallback plus scan-routed plus catch-up files, and
 `duration_ms` is those stages' microseconds converted to milliseconds. `used_index` is false
 when the lookup fell back to a scan. Additive `stats` fields split that duration:
 `plan_us`, `index_us`, `point_read_us`, `data_scan_us`, plus `plan_cached`, `catchup_files`,
-`layout_scan`, `footer_hits`, and `footer_misses`.
+`layout_scan`, `footer_hits`, `footer_misses`, `index_files_planned`, and `index_files_opened`.
 
 `GET /metrics` is Prometheus text format (`text/plain; version=0.0.4`). Histograms use seconds
 and a `table` label (`ns.table`). Write stages are `prepare`, `lock_wait`, `mutate`, and `total`
@@ -96,16 +105,21 @@ The catalog commit still sends `RestCommitter`'s `Idempotency-Key` on its own re
 Appends and merge-on-read writes to the same table can share one commit.
 `group_commit_linger_ms` defaults to 0, which commits the request on its own unless another
 request of the same mode is already queued. Set it to 20 to wait that long for more of that
-mode. `group_commit_max_batch_rows` defaults to 50000. Each response keeps its own
+mode. `group_commit_max_batch_rows` defaults to 50000. `index_ring_depth` defaults to 4 and
+must be from 1 to 32. That many index bucket files upload at once; the slot is closed before
+it is reused. Each response keeps its own
 `rows_affected` and the shared `snapshot_id`. One bad batch fails the whole group.
 `merge_on_write` is never grouped. Different tables, and append vs merge-on-read, are not
-grouped together. A per-table lock still serializes commits so concurrent groups do not
-overlap. Auth and `allow_mode_override` are still decided per request.
+grouped together. A merge-on-read group stays open while waiting for the per-table lock,
+then holds it from primary-key lookup through commit. This avoids redoing delete files
+when concurrent local requests revise different keys in the same file. Append and
+merge-on-write can prepare in parallel; their catalog commits still take the lock.
+Auth and `allow_mode_override` are decided per request.
 
 Background data compaction (`server.optimize`) is off unless `enabled: true`. It inspects
-file and delete counts (and recent `/query` `layout_scan` rate) **without** the write lock,
-then rewrites at most `max_files_per_pass` data files of **one partition** per commit,
-remapping indexes, under the same per-table lock. Skip ticks do not block ingest.
+file and delete counts (and recent `/query` `layout_scan` rate) **without** the write lock.
+When a compact or refresh is due, it takes the per-table lock for plan + rewrite + commit
+(at most `max_files_per_pass` data files of **one partition**). Skip ticks do not block ingest.
 `rewrite_manifests_plan_us` packs a long manifest list when cold `plan_us` is high.
 `expire_interval_ms` (default 0) refreshes indexes, expires old snapshots, and on local
 storage deletes orphans. Query replicas that share the writer YAML must set

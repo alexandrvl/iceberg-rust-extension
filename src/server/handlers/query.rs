@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -22,6 +23,9 @@ struct QueryBody {
     select: Option<Vec<String>>,
     #[serde(default)]
     limit: Option<usize>,
+    /// Equality predicates on aligned partition sources. A missing object reads every partition.
+    #[serde(default)]
+    partition: Option<HashMap<String, Value>>,
 }
 
 pub async fn query(
@@ -56,9 +60,28 @@ pub async fn query(
     let cap = body.limit.unwrap_or(state.config.server.max_rows).min(state.config.server.max_rows);
     let projection: Option<Vec<&str>> = body.select.as_ref().map(|cols| cols.iter().map(String::as_str).collect());
     let def = registry::find_index_for_column(loaded.metadata(), &body.column)?;
+    let mut partition = Vec::new();
+    if let Some(spec) = &body.partition {
+        let schema = loaded.metadata().current_schema();
+        for (name, value) in spec {
+            let field = schema
+                .field_by_name(name)
+                .ok_or_else(|| invalid(format!("partition column {name} not found")))?;
+            let Type::Primitive(ty) = field.field_type.as_ref() else {
+                return Err(invalid(format!("partition column {name} is not a primitive")).into());
+            };
+            partition.push((name.clone(), json_to_datum(value, ty)?));
+        }
+    }
+    let probe = crate::query::IndexProbe {
+        column: body.column.clone(),
+        keys: keys.clone(),
+        def,
+        partition,
+    };
     let result = state
         .query
-        .get_by_keys_on_with_limit(&loaded, def.as_ref(), &body.column, &keys, projection.as_deref(), Some(cap))
+        .get_probes(&loaded, &[probe], crate::query::IndexCombine::And, projection.as_deref(), Some(cap))
         .await?;
     state.metrics.record_query(&format!("{ns}.{table}"), &body.column, &keys, &result.stats);
     let files_scanned = result.stats.point_read_files + result.stats.fallback_files + result.stats.scan_routed_files + result.stats.catchup_files;
@@ -77,6 +100,8 @@ pub async fn query(
             "data_scan_us": result.stats.data_scan_us,
             "plan_cached": result.stats.plan_cached,
             "catchup_files": result.stats.catchup_files,
+            "index_files_planned": result.stats.index_files_planned,
+            "index_files_opened": result.stats.index_files_opened,
             "layout_scan": result.stats.layout_scan,
             "footer_hits": result.stats.footer_hits,
             "footer_misses": result.stats.footer_misses,

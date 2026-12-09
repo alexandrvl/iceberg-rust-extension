@@ -14,7 +14,7 @@
 //!    change: their pointers are filtered by the delete files at lookup time and purged by
 //!    index compaction. Indexes that lag behind are left alone; lookups serve the new files
 //!    through catch-up. Several indexes on the shared-scan path share a 64 MiB Arrow buffer
-//!    budget and at most two overlapping PUTs; the in-memory tap path stays one writer at a
+//!    budget and one ring of open Parquet writers. The in-memory tap path stays one writer at a
 //!    time and drops the tapped rows after the last index.
 //!
 //! Commit order with a non-atomic committer: index tables first, base table last. If the
@@ -46,10 +46,10 @@ use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
 
 use crate::arrow_util::{conform, field_id, to_string_array};
-use crate::commit::{TableChange, TableCommitter, is_conflict};
+use crate::commit::{CommitPhase, TableChange, TableCommitter, is_conflict};
 use crate::delete_writer::{FileDeletes, write_deletes_cached};
 use crate::error::{ext, feature, invalid, unexpected};
-use crate::manager::{INDEX_WRITE_CONCURRENCY, IndexEntryWriter, WrittenIndex, index_write_budget};
+use crate::manager::{IndexEntryWriter, WrittenIndex, clamp_index_ring_depth, index_write_budget};
 use crate::query::{CoveredCache, IndexCombine, IndexProbe, OUT_FILE, OUT_POS, lookup_impl, normalize_file_col, pk_index_has_no_hits};
 use crate::rebase::{AttemptErr, CommitSeed, IndexSeed};
 use crate::registry::{self, IndexDefinition};
@@ -80,9 +80,9 @@ pub struct WriteOutcome {
     pub index_entries: u64,
     /// Commit attempts used. Zero when no commit ran. Greater than one after a conflict retry.
     pub attempts: u32,
-    /// Microseconds waiting for the per-table write lock. Zero outside the HTTP server.
+    /// Microseconds waiting on the per-table write lock. Zero outside the HTTP server.
     pub lock_wait_us: u64,
-    /// Microseconds in `write_rows` while that lock was held. Zero outside the HTTP server.
+    /// Microseconds spent producing files and committing, excluding [`Self::lock_wait_us`].
     pub mutate_us: u64,
 }
 
@@ -124,6 +124,7 @@ pub struct RowMutator {
     cache: CoveredCache,
     max_attempts: u32,
     target_file_size: Option<usize>,
+    index_ring_depth: usize,
 }
 
 impl std::fmt::Debug for RowMutator {
@@ -143,7 +144,15 @@ impl RowMutator {
             cache: CoveredCache::default(),
             max_attempts: 4,
             target_file_size: None,
+            index_ring_depth: crate::manager::DEFAULT_INDEX_RING_DEPTH,
         }
+    }
+
+    /// Index Parquet uploads in flight during a write. Clamped to `1..=MAX_INDEX_RING_DEPTH`.
+    /// Writers of one commit share this many slots.
+    pub fn with_index_ring_depth(mut self, depth: usize) -> Self {
+        self.index_ring_depth = clamp_index_ring_depth(depth);
+        self
     }
 
     /// Override the data-file roll size. `None` keeps Iceberg's 512 MiB default.
@@ -153,44 +162,68 @@ impl RowMutator {
         self
     }
 
-    async fn try_rebase(&self, ident: &TableIdent, attempt: u32, rows: u64, seed: Option<Box<CommitSeed>>) -> Result<Option<WriteOutcome>> {
+    async fn try_rebase(&self, ident: &TableIdent, attempt: &mut u32, rows: u64, seed: Option<Box<CommitSeed>>) -> Result<Option<WriteOutcome>> {
         let Some(mut seed) = seed else {
             return Ok(None);
         };
         seed.rows = rows;
-        if !crate::rebase::can_rebase(self.catalog.as_ref(), ident, &seed).await? {
-            return Ok(None);
+        while *attempt < self.max_attempts {
+            let _guard = self.committer.acquire_commit_guard(CommitPhase::Rebase).await;
+            if !crate::rebase::can_rebase(self.catalog.as_ref(), ident, &seed).await? {
+                return Ok(None);
+            }
+            *attempt += 1;
+            match crate::rebase::rebase(self.catalog.as_ref(), self.committer.as_ref(), ident, &mut seed).await {
+                Ok((snapshot_id, index_entries)) => {
+                    return Ok(Some(WriteOutcome {
+                        rows,
+                        snapshot_id: Some(snapshot_id),
+                        index_entries,
+                        attempts: *attempt,
+                        ..Default::default()
+                    }));
+                }
+                Err(e) if is_conflict(&e) => {
+                    if *attempt >= self.max_attempts {
+                        return Err(e);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        match crate::rebase::rebase(self.catalog.as_ref(), self.committer.as_ref(), ident, &seed).await {
-            Ok((snapshot_id, index_entries)) => Ok(Some(WriteOutcome {
-                rows,
-                snapshot_id: Some(snapshot_id),
-                index_entries,
-                attempts: attempt + 1,
-                ..Default::default()
-            })),
-            Err(e) if is_conflict(&e) => Ok(None),
-            Err(e) => Err(e),
-        }
+        Ok(None)
     }
 
-    async fn try_rebase_mutation(&self, ident: &TableIdent, attempt: u32, seed: Option<Box<CommitSeed>>) -> Result<Option<MutationOutcome>> {
-        let Some(seed) = seed else {
+    async fn try_rebase_mutation(&self, ident: &TableIdent, attempt: &mut u32, seed: Option<Box<CommitSeed>>) -> Result<Option<MutationOutcome>> {
+        let Some(mut seed) = seed else {
             return Ok(None);
         };
-        if !crate::rebase::can_rebase(self.catalog.as_ref(), ident, &seed).await? {
-            return Ok(None);
+        while *attempt < self.max_attempts {
+            let _guard = self.committer.acquire_commit_guard(CommitPhase::Rebase).await;
+            if !crate::rebase::can_rebase(self.catalog.as_ref(), ident, &seed).await? {
+                return Ok(None);
+            }
+            *attempt += 1;
+            match crate::rebase::rebase(self.catalog.as_ref(), self.committer.as_ref(), ident, &mut seed).await {
+                Ok((snapshot_id, index_entries)) => {
+                    return Ok(Some(MutationOutcome {
+                        rows: seed.rows,
+                        snapshot_id: Some(snapshot_id),
+                        index_entries,
+                        attempts: *attempt,
+                    }));
+                }
+                Err(e) if is_conflict(&e) => {
+                    if *attempt >= self.max_attempts {
+                        return Err(e);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        match crate::rebase::rebase(self.catalog.as_ref(), self.committer.as_ref(), ident, &seed).await {
-            Ok((snapshot_id, index_entries)) => Ok(Some(MutationOutcome {
-                rows: seed.rows,
-                snapshot_id: Some(snapshot_id),
-                index_entries,
-                attempts: attempt + 1,
-            })),
-            Err(e) if is_conflict(&e) => Ok(None),
-            Err(e) => Err(e),
-        }
+        Ok(None)
     }
 
     pub fn with_max_attempts(mut self, n: u32) -> Self {
@@ -256,8 +289,11 @@ impl RowMutator {
                     return Ok(o);
                 }
                 Err(err) if is_conflict(&err.error) && attempt < self.max_attempts => {
-                    if let Some(out) = self.try_rebase(ident, attempt, rows, err.seed).await? {
+                    if let Some(out) = self.try_rebase(ident, &mut attempt, rows, err.seed).await? {
                         return Ok(out);
+                    }
+                    if attempt >= self.max_attempts {
+                        return Err(err.error);
                     }
                     continue;
                 }
@@ -359,6 +395,7 @@ impl RowMutator {
                     snap,
                     &new_files,
                     None,
+                    self.index_ring_depth,
                 )
                 .await?;
                 Ok(WriteOutcome {
@@ -466,6 +503,7 @@ impl RowMutator {
             snap,
             &new_files,
             None,
+            self.index_ring_depth,
         )
         .await?;
         Ok(WriteOutcome {
@@ -509,6 +547,7 @@ impl RowMutator {
             snap,
             &files,
             Some(&mut closed),
+            self.index_ring_depth,
         )
         .await?;
         Ok(WriteOutcome {
@@ -537,8 +576,11 @@ impl RowMutator {
                 }
                 // Only definite conflicts are re-planned; an unknown commit state is surfaced.
                 Err(err) if is_conflict(&err.error) && attempt < self.max_attempts => {
-                    if let Some(out) = self.try_rebase_mutation(ident, attempt, err.seed).await? {
+                    if let Some(out) = self.try_rebase_mutation(ident, &mut attempt, err.seed).await? {
                         return Ok(out);
+                    }
+                    if attempt >= self.max_attempts {
+                        return Err(err.error.into());
                     }
                     continue;
                 }
@@ -658,6 +700,7 @@ impl RowMutator {
             snap,
             &files,
             closed.as_mut(),
+            self.index_ring_depth,
         )
         .await
         .map_err(|mut err| {
@@ -710,6 +753,7 @@ impl RowMutator {
                     column: column.clone(),
                     keys: keys.clone(),
                     def: def.cloned(),
+                    partition: Vec::new(),
                 };
                 // The lookup already materialized its batches. Hand them out one at a time so the
                 // transform does not keep a second copy of every matched row.
@@ -778,6 +822,7 @@ impl RowMutator {
                     column: column.clone(),
                     keys: keys.clone(),
                     def: def.cloned(),
+                    partition: Vec::new(),
                 };
                 let r = lookup_impl(
                     self.catalog.as_ref(),
@@ -851,8 +896,9 @@ pub(crate) async fn commit_with_indexes(
     snap: SnapshotBuilder<'_>,
     new_files: &[DataFile],
     tapped: Option<&mut ClosedTap>,
+    ring_depth: usize,
 ) -> Result<u64> {
-    commit_seeded(catalog, committer, table, sync, indexes, snap, new_files, tapped)
+    commit_seeded(catalog, committer, table, sync, indexes, snap, new_files, tapped, ring_depth)
         .await
         .map_err(|e| e.error)
 }
@@ -867,6 +913,7 @@ async fn commit_seeded(
     mut snap: SnapshotBuilder<'_>,
     new_files: &[DataFile],
     mut tapped: Option<&mut ClosedTap>,
+    ring_depth: usize,
 ) -> std::result::Result<u64, AttemptErr> {
     let new_seq = snap.sequence_number();
     let new_id = snap.snapshot_id();
@@ -892,8 +939,8 @@ async fn commit_seeded(
         }))
         .await?;
         let written = match tapped.as_mut() {
-            Some(closed) => index_from_tap(&advancing, &tables, closed, new_seq).await?,
-            None => index_new_files_all(table, &advancing, &tables, new_files, new_seq).await?,
+            Some(closed) => index_from_tap(table.metadata().location(), &advancing, &tables, closed, new_seq, ring_depth).await?,
+            None => index_new_files_all(table, &advancing, &tables, new_files, new_seq, ring_depth).await?,
         };
         tables.into_iter().zip(written).collect::<Vec<_>>()
     };
@@ -974,6 +1021,7 @@ pub(crate) async fn snapshot_landed(catalog: &dyn Catalog, ident: &TableIdent, i
 }
 
 async fn commit_changes(committer: &dyn TableCommitter, index_changes: Vec<TableChange>, base: TableChange) -> Result<()> {
+    let _guard = committer.acquire_commit_guard(CommitPhase::Initial).await;
     if committer.atomic_multi_table() {
         let mut all = index_changes;
         all.push(base);
@@ -1024,12 +1072,22 @@ pub(crate) async fn write_data_files_with(table: &Table, batches: Vec<RecordBatc
     }
 }
 
-async fn index_from_tap(defs: &[IndexDefinition], index_tables: &[Table], closed: &mut ClosedTap, seq: i64) -> Result<Vec<WrittenIndex>> {
+async fn index_from_tap(
+    base_location: &str,
+    defs: &[IndexDefinition],
+    index_tables: &[Table],
+    closed: &mut ClosedTap,
+    seq: i64,
+    ring_depth: usize,
+) -> Result<Vec<WrittenIndex>> {
     // Sequential on purpose: the tap already holds every new row. Overlapping writers would
     // stack N bucket buffers on that heap. One writer at a time, full 64 MiB budget.
+    // That writer still fills its own ring, so several buckets upload together.
     let mut out = Vec::with_capacity(defs.len());
     for (def, index_table) in defs.iter().zip(index_tables) {
-        let mut writer = IndexEntryWriter::new(index_table)?;
+        let mut writer = IndexEntryWriter::new(index_table)?
+            .with_ring_depth(ring_depth)
+            .with_base_location(base_location);
         for slice in index_slices(closed, seq, def)? {
             writer.write_with(&slice.key, slice.path, slice.positions, slice.seqs, &slice.includes).await?;
         }
@@ -1058,20 +1116,26 @@ fn column_of(batch: &RecordBatch, id: i32) -> Result<ArrayRef> {
 /// Index entries for freshly written data files. Each file is opened once and every indexed
 /// key column is projected from that read. The row ordinal in the file is the position.
 ///
-/// Writers share [`crate::manager::INDEX_WRITE_BUFFER_BYTES`]. Up to
-/// [`INDEX_WRITE_CONCURRENCY`] `write_with` calls (and their PUTs) run at once. `close` is
-/// one writer at a time so sort copies do not stack.
-async fn index_new_files_all(base: &Table, defs: &[IndexDefinition], index_tables: &[Table], files: &[DataFile], seq: i64) -> Result<Vec<WrittenIndex>> {
+/// Writers share [`crate::manager::INDEX_WRITE_BUFFER_BYTES`] and one ring of `ring_depth`
+/// Parquet slots. `close` is one writer at a time so sort copies do not stack.
+async fn index_new_files_all(
+    base: &Table,
+    defs: &[IndexDefinition],
+    index_tables: &[Table],
+    files: &[DataFile],
+    seq: i64,
+    ring_depth: usize,
+) -> Result<Vec<WrittenIndex>> {
     let budget = index_write_budget(defs.len());
-    let flush_gate = Arc::new(tokio::sync::Semaphore::new(INDEX_WRITE_CONCURRENCY));
+    let depth = clamp_index_ring_depth(ring_depth);
+    let flush_gate = Arc::new(tokio::sync::Semaphore::new(depth));
     let mut writers = Vec::with_capacity(defs.len());
     for index_table in index_tables {
-        writers.push(IndexEntryWriter::with_limits(
-            index_table,
-            &crate::manager::CreateIndexOptions::default(),
-            budget,
-            Some(flush_gate.clone()),
-        )?);
+        writers.push(
+            IndexEntryWriter::with_limits(index_table, &crate::manager::CreateIndexOptions::default(), budget, Some(flush_gate.clone()))?
+                .with_ring_depth(depth)
+                .with_base_location(base.metadata().location()),
+        );
     }
     for f in files {
         let input = base.file_io().new_input(f.file_path())?;
@@ -1081,6 +1145,7 @@ async fn index_new_files_all(base: &Table, defs: &[IndexDefinition], index_table
         for def in defs {
             let mut ids = vec![def.column_field_id];
             ids.extend(def.included.iter().map(|c| c.field_id));
+            ids.extend(crate::schema::extra_partition_sources(def).into_iter().map(|s| s.field_id));
             for id in ids {
                 let root = builder
                     .schema()
@@ -1130,7 +1195,10 @@ async fn feed_index_writers(
         .iter()
         .map(|def| {
             let key = column_of(batch, def.column_field_id)?;
-            let includes = def.included.iter().map(|c| column_of(batch, c.field_id)).collect::<Result<Vec<_>>>()?;
+            let mut includes = def.included.iter().map(|c| column_of(batch, c.field_id)).collect::<Result<Vec<_>>>()?;
+            for src in crate::schema::extra_partition_sources(def) {
+                includes.push(column_of(batch, src.field_id)?);
+            }
             Ok((key, includes))
         })
         .collect::<Result<Vec<_>>>()?;

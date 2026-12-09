@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::error::invalid;
 use crate::mutate::WriteMode;
 
+use super::super::group::{WriteTiming, with_commit_table};
 use super::super::json::records_to_batches;
 use super::super::metrics::WriteSample;
 use super::super::state::AppState;
@@ -55,7 +56,7 @@ pub async fn write(
     };
     let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
     let pk = primary_key.map(str::to_string);
-    let outcome = match mode {
+    let (outcome, timing) = match mode {
         WriteMode::Append | WriteMode::MergeOnRead => {
             let commit_state = Arc::clone(&state);
             let ident = ident.clone();
@@ -71,44 +72,25 @@ pub async fn write(
                 .await
         }
         WriteMode::MergeOnWrite => {
-            let (_gate, lock_wait_us) = state.write_locks.acquire_timed(&key).await;
             let mutate_started = Instant::now();
-            let mut result = state.mutator.write_rows(&ident, mode, pk.as_deref(), batches).await;
-            if let Ok(ref mut ok) = result {
-                ok.lock_wait_us = lock_wait_us;
-                ok.mutate_us = mutate_started.elapsed().as_micros() as u64;
-            }
-            result
+            let (result, lock_wait_us) = with_commit_table(key.clone(), state.mutator.write_rows(&ident, mode, pk.as_deref(), batches)).await;
+            (result, WriteTiming::since(mutate_started, lock_wait_us))
         }
     };
     let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let sample = match &outcome {
-        Ok(ok) => {
-            let lock_wait_ms = ok.lock_wait_us as f64 / 1000.0;
-            let mutate_ms = ok.mutate_us as f64 / 1000.0;
-            WriteSample {
-                conflict: false,
-                error: false,
-                duration_ms,
-                prepare_ms: (duration_ms - lock_wait_ms - mutate_ms).max(0.0),
-                lock_wait_ms,
-                mutate_ms,
-                index_entries: ok.index_entries,
-                attempts: ok.attempts,
-                rows: ok.rows,
-            }
-        }
-        Err(e) => WriteSample {
-            conflict: crate::commit::is_conflict(e),
-            error: !crate::commit::is_conflict(e),
-            duration_ms,
-            prepare_ms: duration_ms,
-            lock_wait_ms: 0.0,
-            mutate_ms: 0.0,
-            index_entries: 0,
-            attempts: 0,
-            rows: 0,
-        },
+    let lock_wait_ms = timing.lock_wait_us as f64 / 1000.0;
+    let mutate_ms = timing.mutate_us as f64 / 1000.0;
+    let conflict = outcome.as_ref().is_err_and(crate::commit::is_conflict);
+    let sample = WriteSample {
+        conflict,
+        error: outcome.is_err() && !conflict,
+        duration_ms,
+        prepare_ms: (duration_ms - lock_wait_ms - mutate_ms).max(0.0),
+        lock_wait_ms,
+        mutate_ms,
+        index_entries: outcome.as_ref().map_or(0, |ok| ok.index_entries),
+        attempts: outcome.as_ref().map_or(0, |ok| ok.attempts),
+        rows: outcome.as_ref().map_or(0, |ok| ok.rows),
     };
     state.metrics.record_write(&key, sample);
     let outcome = outcome?;

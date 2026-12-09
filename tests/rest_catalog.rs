@@ -235,7 +235,7 @@ async fn end_to_end(version: FormatVersion) {
     ));
     let maint = Maintenance::new(env.catalog.clone(), env.committer.clone());
     maint.compact_data_files(&env.ident, Default::default()).await.unwrap();
-    maint.compact_index(&env.ident, "idx_email").await.unwrap();
+    maint.compact_index_dead(&env.ident, "idx_email").await.unwrap();
     let (got, stats) = lookup_rows(&env, &k).await;
     assert_eq!(got, scan_rows(&env, Some(&k)).await);
     assert_eq!(stats.stale_pointers, 0, "{stats:?}");

@@ -20,6 +20,8 @@ services:
       AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-admin}
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-secret}
       S3_BUCKET: ${S3_BUCKET:-warehouse}
+      # The image forces -logtostderr. This keeps stderr at ERROR and above.
+      WEED_STDERRTHRESHOLD: ERROR
     volumes:
       - seaweedfs-data:/data
     healthcheck:
@@ -44,6 +46,7 @@ services:
       POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,${ROOT_CLIENT_ID:-root},${ROOT_CLIENT_SECRET:-s3cr3t}
       polaris.realm-context.realms: POLARIS
       quarkus.otel.sdk.disabled: "true"
+      quarkus.log.level: ERROR
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8182/q/health"]
       interval: 2s
@@ -88,6 +91,7 @@ services:
       S3_REGION: ${S3_REGION:-us-east-1}
     volumes:
       - ./trino/catalog/iceberg.properties:/etc/trino/catalog/iceberg.properties:ro
+      - ./trino/log.properties:/etc/trino/log.properties:ro
     healthcheck:
       test: ["CMD", "trino", "--execute", "SELECT 1"]
       interval: 5s

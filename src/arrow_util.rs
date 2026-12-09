@@ -38,6 +38,10 @@ pub fn to_string_array(col: &ArrayRef) -> Result<StringArray> {
                 other => Err(unexpected(format!("unsupported run end type {other}"))),
             }
         }
+        DataType::Dictionary(_, _) => {
+            let utf8 = arrow_cast::cast(col, &DataType::Utf8).map_err(ext("cast dictionary string"))?;
+            to_string_array(&utf8)
+        }
         other => Err(unexpected(format!("expected string column, got {other}"))),
     }
 }

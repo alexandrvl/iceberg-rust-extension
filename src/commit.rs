@@ -32,6 +32,28 @@ pub struct TableChange {
     pub updates: Vec<TableUpdate>,
 }
 
+/// Opaque RAII guard returned by [`TableCommitter::acquire_commit_guard`].
+pub struct CommitGuard {
+    _inner: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl CommitGuard {
+    pub fn new<T: Send + Sync + 'static>(inner: T) -> Self {
+        Self { _inner: Box::new(inner) }
+    }
+}
+
+/// Phase of a guarded commit critical section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitPhase {
+    /// Initial commit attempt after planning outside the lock; its expected snapshot may
+    /// already have been superseded by a concurrent local commit.
+    Initial,
+    /// Rebase check, manifest rebuild, and commit executed after acquiring the guard;
+    /// metadata is loaded fresh inside the critical section.
+    Rebase,
+}
+
 /// Commits [`TableChange`]s to a catalog.
 #[async_trait]
 pub trait TableCommitter: Send + Sync + Debug {
@@ -41,6 +63,16 @@ pub trait TableCommitter: Send + Sync + Debug {
 
     /// Whether a multi-table `commit` is all-or-nothing.
     fn atomic_multi_table(&self) -> bool;
+
+    /// Optional serialization guard covering a multi-step commit or rebase.
+    ///
+    /// Default committers use lock-free OCC and return `None`. Committers that serialize
+    /// local commits (e.g. `LockingCommitter`) return a guard that stays held across
+    /// non-atomic index+base commits and across `can_rebase` + `rebase` + `commit`, and
+    /// must not re-acquire the same lock while a guard from this task is active.
+    async fn acquire_commit_guard(&self, _phase: CommitPhase) -> Option<CommitGuard> {
+        None
+    }
 }
 
 /// True for errors after which re-planning the change against fresh metadata may succeed.

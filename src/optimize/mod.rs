@@ -101,6 +101,10 @@ impl Default for OptimizePolicy {
 #[derive(Debug, Clone, Default)]
 pub struct FlightWindow {
     pub queries: u32,
+    /// Queries in the window whose lookup dropped at least one stale pointer.
+    pub queries_with_stale: u32,
+    /// Queries whose index lagged the base snapshot (`catchup_files > 0`).
+    pub queries_with_catchup: u32,
     pub layout_scans: u32,
     pub conflicts: u32,
     pub writes: u32,
@@ -111,6 +115,15 @@ pub struct FlightWindow {
 }
 
 impl FlightWindow {
+    /// Share of queries that saw a stale pointer. Zero when the window has no queries.
+    pub fn stale_query_rate(&self) -> f64 {
+        if self.queries == 0 {
+            0.0
+        } else {
+            f64::from(self.queries_with_stale) / f64::from(self.queries)
+        }
+    }
+
     pub fn layout_scan_rate(&self) -> f64 {
         if self.queries == 0 {
             0.0
@@ -160,8 +173,8 @@ pub async fn inspect_table(table: &Table, small_file_bytes: Option<u64>) -> Resu
     let mut live_rows = 0u64;
     for t in &tasks {
         let path = t.data_file_path().to_string();
+        let size = t.file_size_in_bytes();
         if data.insert(path.clone()) {
-            let size = t.file_size_in_bytes();
             total_bytes += size;
             live_rows += t.record_count().unwrap_or(0);
             if size >= dominant_bytes {
@@ -172,11 +185,16 @@ pub async fn inspect_table(table: &Table, small_file_bytes: Option<u64>) -> Resu
                 small_files += 1;
             }
         }
-        if !t.deletes().is_empty() {
-            with_deletes.insert(path);
-        }
-        for d in t.deletes() {
-            deletes.insert(d.file_path.clone());
+        // Match `compact_data_once`: when `small_file_bytes` is set, already-compacted files at
+        // or above that limit are left alone on background delete passes, so counting their
+        // deletes here would make `decide` emit no-op CompactData passes and starve Skip work.
+        if small_file_bytes.is_none_or(|lim| size < lim) {
+            if !t.deletes().is_empty() {
+                with_deletes.insert(path);
+            }
+            for d in t.deletes() {
+                deletes.insert(d.file_path.clone());
+            }
         }
     }
     let files_with_deletes = with_deletes.len();

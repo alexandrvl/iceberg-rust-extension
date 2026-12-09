@@ -388,7 +388,7 @@ index_bytes    = estimated_index_table_bytes / buckets
 layout_scan    = dominant file ≥ 90% bytes and no offset index  →  DO NOT CREATE
 selectivity    = estimated_hits / live_rows
 write_tax      = 1 extra IndexEntryWriter on every later commit
-                 (shared 64 MiB budget, INDEX_WRITE_CONCURRENCY=2)
+                 (shared 64 MiB budget, index_ring_depth default 4)
 ```
 
 Create only if **all** hold:

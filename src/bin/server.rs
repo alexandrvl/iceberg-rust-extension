@@ -15,16 +15,17 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let config = match ServerConfig::from_path(&path) {
+    let mut config = match ServerConfig::from_path(&path) {
         Ok(config) => config,
         Err(err) => {
             eprintln!("config {}: {err}", path.display());
             std::process::exit(2);
         }
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
-        .init();
+    if let Err(err) = config.init_tracing() {
+        eprintln!("logging: {err}");
+        std::process::exit(2);
+    }
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
     if let Some(workers) = config.server.workers {

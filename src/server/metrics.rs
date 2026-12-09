@@ -28,6 +28,7 @@ enum Sample {
         column: String,
         keys: Vec<Datum>,
         catchup_files: usize,
+        stale_pointers: usize,
         scan_routed_files: usize,
         point_read_files: usize,
         plan_cached: bool,
@@ -100,6 +101,8 @@ struct Prom {
     index_compact_duration: HistogramVec,
     index_compact_runs: IntCounterVec,
     index_compact_failures: IntCounterVec,
+    index_compact_files_rewritten: IntCounterVec,
+    index_compact_files_kept: IntCounterVec,
 }
 
 impl Prom {
@@ -234,6 +237,18 @@ impl Prom {
                 &["table"],
                 &registry,
             ),
+            index_compact_files_rewritten: counter(
+                "iceberg_index_index_compact_files_rewritten_total",
+                "Index files removed because their bucket was rewritten.",
+                &["table"],
+                &registry,
+            ),
+            index_compact_files_kept: counter(
+                "iceberg_index_index_compact_files_kept_total",
+                "Index files left on their existing paths by a bucket rewrite.",
+                &["table"],
+                &registry,
+            ),
             registry,
         }
     }
@@ -287,6 +302,7 @@ impl FlightRing {
                 column: column.to_string(),
                 keys: stored,
                 catchup_files: stats.catchup_files,
+                stale_pointers: stats.stale_pointers,
                 scan_routed_files: stats.scan_routed_files,
                 point_read_files: stats.point_read_files,
                 plan_cached: stats.plan_cached,
@@ -370,6 +386,17 @@ impl FlightRing {
         p.index_compact_duration.with_label_values(t).observe(ms_to_s(duration_ms as f64));
     }
 
+    pub(crate) fn record_index_compact_files(&self, table: &str, rewritten: u64, kept: u64) {
+        let t = &[table];
+        let p = &self.prom;
+        if rewritten > 0 {
+            p.index_compact_files_rewritten.with_label_values(t).inc_by(rewritten);
+        }
+        if kept > 0 {
+            p.index_compact_files_kept.with_label_values(t).inc_by(kept);
+        }
+    }
+
     fn push(&self, table: &str, sample: Sample) {
         let mut map = self.inner.lock().unwrap();
         let ring = map.entry(table.to_string()).or_default();
@@ -393,9 +420,17 @@ impl FlightRing {
                     layout_scan,
                     plan_cached,
                     plan_us: pus,
+                    stale_pointers,
+                    catchup_files,
                     ..
                 } => {
                     out.queries += 1;
+                    if *stale_pointers > 0 {
+                        out.queries_with_stale += 1;
+                    }
+                    if *catchup_files > 0 {
+                        out.queries_with_catchup += 1;
+                    }
                     if *layout_scan {
                         out.layout_scans += 1;
                     }

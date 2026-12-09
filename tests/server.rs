@@ -26,7 +26,7 @@ use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent
 use iceberg_index_ext::commit::CatalogSwapCommitter;
 use iceberg_index_ext::server::{AppState, ServerConfig, expire_once, optimize_once, router};
 use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexOrigin, IndexUse};
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -1258,6 +1258,245 @@ async fn http_metrics_prometheus_text() {
     let (status, body) = call_on(&app, "GET", "/v1/metrics", Some("read-token"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.as_str().unwrap().contains("iceberg_index_write_requests_total"), "{body}");
+}
+
+fn refresh_cfg(enabled: bool, max_files: usize) -> ServerConfig {
+    config_with(
+        &format!(
+            "group_commit_linger_ms: 0\n  optimize:\n    enabled: {enabled}\n    cooldown_ms: 0\n    interval_ms: 60000\n    min_files_with_deletes: 99\n    min_delete_files: 99\n    max_files_per_pass: 4\n    small_file_bytes: 0\n    layout_scan_rate: 0.0\n    backoff_conflicts: 99\n    rewrite_manifests_plan_us: 0\n    max_refresh_files: {max_files}"
+        ),
+        "write_mode: append\n    allow_mode_override: false\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+    )
+}
+
+/// One data file with a page index, so the optimizer does not rewrite it for layout.
+async fn append_foreign(env: &Env, ids: &[i64]) {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let props = WriterProperties::builder().set_statistics_enabled(EnabledStatistics::Page).build();
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        ParquetWriterBuilder::new(props, schema),
+        table.file_io().clone(),
+        DefaultLocationGenerator::new(table.metadata()).unwrap(),
+        DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
+    );
+    let mut w = DataFileWriterBuilder::new(rolling).build(None).await.unwrap();
+    let batch = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
+            Arc::new(StringArray::from(ids.iter().map(|i| format!("user{i}@example.com")).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(ids.iter().map(|i| i * 10).collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap();
+    w.write(batch).await.unwrap();
+    let files = w.close().await.unwrap();
+    let tx = Transaction::new(&table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+}
+
+async fn query_catchup(app: &axum::Router, key: i64) -> u64 {
+    let (status, body) = call_on(
+        app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":[key],"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["stats"]["catchup_files"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn optimizer_refreshes_on_catchup_without_compaction() {
+    let env = setup().await;
+    append_foreign(&env, &[1, 2, 3]).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_id", "id", Default::default())
+        .await
+        .unwrap();
+    append_foreign(&env, &[9]).await;
+
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+        refresh_cfg(true, 32),
+    ));
+    let app = router(Arc::clone(&state));
+    assert!(query_catchup(&app, 9).await > 0);
+    let action = optimize_once(&state, &env.ident).await.unwrap();
+    assert!(matches!(action, iceberg_index_ext::OptimizeAction::Skip), "{action:?}");
+    assert_eq!(query_catchup(&app, 9).await, 0);
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":[9],"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(query_pairs(&body), scan_ids(&env, &[9]).await);
+
+    let lagged = setup().await;
+    append_foreign(&lagged, &[1]).await;
+    IndexManager::new(lagged.catalog.clone())
+        .create_index(&lagged.ident, "idx_id", "id", Default::default())
+        .await
+        .unwrap();
+    for id in 10..13 {
+        append_foreign(&lagged, &[id]).await;
+    }
+    let state = Arc::new(AppState::new(
+        lagged.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(lagged.catalog.clone())),
+        refresh_cfg(true, 2),
+    ));
+    let app = router(Arc::clone(&state));
+    assert!(query_catchup(&app, 12).await > 0);
+    let action = optimize_once(&state, &lagged.ident).await.unwrap();
+    assert!(matches!(action, iceberg_index_ext::OptimizeAction::Skip), "{action:?}");
+    assert!(query_catchup(&app, 12).await > 0);
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":[12],"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(query_pairs(&body), scan_ids(&lagged, &[12]).await);
+
+    let idle = setup().await;
+    append_foreign(&idle, &[1]).await;
+    IndexManager::new(idle.catalog.clone())
+        .create_index(&idle.ident, "idx_id", "id", Default::default())
+        .await
+        .unwrap();
+    append_foreign(&idle, &[4]).await;
+    let mut cfg = refresh_cfg(true, 32);
+    cfg.apply_optimize_env();
+    cfg.server.optimize.enabled = false;
+    let state = Arc::new(AppState::new(
+        idle.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(idle.catalog.clone())),
+        cfg,
+    ));
+    let app = router(Arc::clone(&state));
+    assert!(query_catchup(&app, 4).await > 0);
+    optimize_once(&state, &idle.ident).await.unwrap();
+    assert!(query_catchup(&app, 4).await > 0);
+}
+
+#[tokio::test]
+async fn six_concurrent_mor_flights_do_not_retry_each_other() {
+    for version in [FormatVersion::V2, FormatVersion::V3] {
+        let env = setup_version(version).await;
+        let ids = (1..=6).collect::<Vec<i64>>();
+        append(&env, &ids).await; // All six revisions touch the same base file.
+        IndexManager::new(env.catalog.clone())
+            .create_index(
+                &env.ident,
+                "idx_id",
+                "id",
+                CreateIndexOptions {
+                    buckets: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let app = shared_app(
+            &env,
+            config_with(
+                "group_commit_linger_ms: 0\n  group_commit_max_batch_rows: 1",
+                "write_mode: merge_on_read\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+            ),
+        );
+        let writes = ids.iter().map(|id| post(&app, json!({"records":[{"id":id,"amount":id * 11}]})));
+        let responses = futures::future::join_all(writes).await;
+        assert!(responses.iter().all(|body| body["rows_affected"] == 1));
+        let (_, metrics) = call_on(&app, "GET", "/metrics", Some("admin-token"), None).await;
+        let attempts = metrics
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("iceberg_index_write_attempts_sum{"));
+        assert_eq!(attempts, Some("iceberg_index_write_attempts_sum{table=\"ns.orders\"} 6"));
+        let (status, body) = call_on(
+            &app,
+            "POST",
+            "/v1/tables/ns/orders/query",
+            Some("read-token"),
+            Some(json!({"column":"id","keys":ids,"select":["id","amount"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let scanned = scan_ids(&env, &ids).await;
+        assert_eq!(scanned, ids.iter().map(|id| (*id, id * 11)).collect::<Vec<_>>());
+        assert_eq!(query_pairs(&body), scanned);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_mow_writes_serialize_rebase_under_locking_committer() {
+    let cfg = config_with(
+        "group_commit_linger_ms: 0\n  group_commit_max_batch_rows: 50000",
+        "write_mode: merge_on_write\n    allow_mode_override: true\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+    );
+    let env = setup().await;
+    let initial: Vec<i64> = (0..10).collect();
+    append(&env, &initial).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(&env.ident, "idx_id", "id", Default::default())
+        .await
+        .unwrap();
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+        cfg,
+    ));
+    let app = router(state);
+
+    // Four concurrent MergeOnWrite requests bypass WriteGroups, plan in parallel against the
+    // same snapshot, and serialize their commit/rebase through LockingCommitter + CommitGuard.
+    let futs = (100..104).map(|id| {
+        let app = app.clone();
+        async move {
+            call_on(
+                &app,
+                "POST",
+                "/v1/tables/ns/orders/write",
+                Some("write-token"),
+                Some(json!({"records":[{"id":id,"email":format!("u{id}@example.com"),"amount":id * 10}]})),
+            )
+            .await
+        }
+    });
+    let results = futures::future::join_all(futs).await;
+    for (status, body) in results {
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let keys: Vec<i64> = (100..104).collect();
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":keys,"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut got = query_pairs(&body);
+    got.sort();
+    assert_eq!(got, scan_ids(&env, &keys).await);
+    assert_eq!(got.len(), 4);
 }
 
 async fn call_on(app: &axum::Router, method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {

@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
-use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+use tower_http::trace::{DefaultMakeSpan, DefaultOnEos, DefaultOnRequest, DefaultOnResponse, TraceLayer};
 
 use crate::error::ext;
 
@@ -50,9 +50,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(RequestBodyLimitLayer::new(limit))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout))
         .layer(
+            // tower-http defaults the span, request start, and end-of-stream to DEBUG.
+            // Access (method, path, status) stays INFO. Start and end-of-stream stay TRACE
+            // so they are not written at info or debug. The filter drops the access line
+            // when `log_level` is warn or error. Failures stay at ERROR.
             TraceLayer::new_for_http()
                 .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
-                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
+                .on_request(DefaultOnRequest::new().level(tracing::Level::TRACE))
+                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO))
+                .on_eos(DefaultOnEos::new().level(tracing::Level::TRACE)),
         )
         .with_state(state)
 }

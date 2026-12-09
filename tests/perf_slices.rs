@@ -6,7 +6,7 @@ use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
 use arrow_cast::cast;
 use arrow_schema::DataType;
 use futures::TryStreamExt;
@@ -26,7 +26,7 @@ use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent
 use iceberg_index_ext::commit::{CatalogSwapCommitter, TableCommitter};
 use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
 use iceberg_index_ext::snapshot::SnapshotBuilder;
-use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexedQuery, RowMutator, Selection, WriteMode};
+use iceberg_index_ext::{CreateIndexOptions, IndexCombine, IndexManager, IndexProbe, IndexedQuery, RowMutator, Selection, WriteMode};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
@@ -569,4 +569,242 @@ async fn equality_deletes_disable_covering() {
         .unwrap();
     assert!(got.stats.point_read_files > 0, "{:?}", got.stats);
     assert_eq!(got.num_rows(), scan_ids(&env, "user7@example.com").await.len());
+}
+
+async fn write_rows(env: &Env, ids: &[i64], emails: &[&str], amounts: &[Option<i64>]) {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        ParquetWriterBuilder::new(parquet::file::properties::WriterProperties::builder().build(), schema),
+        table.file_io().clone(),
+        DefaultLocationGenerator::new(table.metadata()).unwrap(),
+        DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
+    );
+    let mut w = DataFileWriterBuilder::new(rolling).build(None).await.unwrap();
+    let batch = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
+            Arc::new(StringArray::from(emails.to_vec())),
+            Arc::new(Int64Array::from(amounts.to_vec())),
+        ],
+    )
+    .unwrap();
+    w.write(batch).await.unwrap();
+    let files = w.close().await.unwrap();
+    let tx = Transaction::new(&table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+}
+
+fn amounts_of(batches: &[RecordBatch]) -> Vec<Option<i64>> {
+    let mut v: Vec<Option<i64>> = batches
+        .iter()
+        .flat_map(|b| {
+            let c = b.column_by_name("amount").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().clone();
+            (0..c.len()).map(move |i| if c.is_null(i) { None } else { Some(c.value(i)) })
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+async fn covering_read_scans_the_index_once(version: FormatVersion) {
+    let env = setup(version).await;
+    write_rows(
+        &env,
+        &[1, 2, 3, 4],
+        &["dup@example.com", "dup@example.com", "dup@example.com", "null@example.com"],
+        &[Some(10), Some(20), Some(30), None],
+    )
+    .await;
+    append(&env, 10..40, 10).await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    let def = mgr
+        .create_index(
+            &env.ident,
+            "idx_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                ..Default::default()
+            }
+            .with_included(["amount"]),
+        )
+        .await
+        .unwrap();
+
+    // Re-append every pointer so the covering read has to dedupe `(file, pos)`.
+    let mut behind = def.clone();
+    behind.synced_snapshot_id = None;
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tx = Transaction::new(&table);
+    let tx = tx
+        .update_table_properties()
+        .set(def.property_key(), behind.to_property_value().unwrap())
+        .apply(tx)
+        .unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+    let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
+    let tx = Transaction::new(&idx);
+    let tx = tx
+        .update_table_properties()
+        .remove(iceberg_index_ext::manager::COVERED_SNAPSHOT_PROP.to_string())
+        .apply(tx)
+        .unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+    mgr.refresh_index(&env.ident, "idx_email").await.unwrap();
+
+    let dup = [Datum::string("dup@example.com")];
+    let null_key = [Datum::string("null@example.com")];
+    let pointer = IndexedQuery::new(env.catalog.clone())
+        .get_by_keys(&env.ident, "email", &null_key, None)
+        .await
+        .unwrap();
+    let covered = IndexedQuery::new(env.catalog.clone())
+        .get_by_keys(&env.ident, "email", &null_key, Some(&["email", "amount"]))
+        .await
+        .unwrap();
+    assert!(covered.stats.used_index, "{:?}", covered.stats);
+    assert_eq!(covered.stats.point_read_files, 0, "{:?}", covered.stats);
+    assert_eq!(
+        covered.stats.index_files_opened, pointer.stats.index_files_opened,
+        "{:?} vs {:?}",
+        covered.stats, pointer.stats
+    );
+    assert!(covered.stats.index_files_opened > 0, "{:?}", covered.stats);
+    assert_eq!(covered.num_rows(), 1);
+    assert_eq!(amounts_of(&covered.batches), vec![None]);
+
+    let dups = IndexedQuery::new(env.catalog.clone())
+        .get_by_keys(&env.ident, "email", &dup, Some(&["email", "amount"]))
+        .await
+        .unwrap();
+    assert_eq!(dups.num_rows(), 3, "duplicate pointers collapse to one row each");
+    assert_eq!(amounts_of(&dups.batches), vec![Some(10), Some(20), Some(30)]);
+
+    mutator(&env)
+        .delete(
+            &env.ident,
+            Selection::All,
+            Some(Arc::new(|b: &RecordBatch| {
+                let id = b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().clone();
+                Ok((0..b.num_rows()).map(|i| Some(id.value(i) == 3)).collect::<BooleanArray>())
+            })),
+        )
+        .await
+        .unwrap();
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let fresh = iceberg_index_ext::registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
+    let limited = IndexedQuery::new(env.catalog.clone())
+        .get_by_keys_on_with_limit(&table, Some(&fresh), "email", &dup, Some(&["email", "amount"]), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(limited.num_rows(), 1, "{:?}", limited.stats);
+    let amount = amounts_of(&limited.batches);
+    assert!(amount == vec![Some(10)] || amount == vec![Some(20)], "{amount:?}");
+    let survivors = IndexedQuery::new(env.catalog.clone())
+        .get_by_keys(&env.ident, "email", &dup, Some(&["email", "amount"]))
+        .await
+        .unwrap();
+    assert_eq!(survivors.stats.point_read_files, 0, "{:?}", survivors.stats);
+    assert_eq!(amounts_of(&survivors.batches), vec![Some(10), Some(20)]);
+
+    let with_id = IndexedQuery::new(env.catalog.clone())
+        .get_by_keys(&env.ident, "email", &null_key, Some(&["email", "id"]))
+        .await
+        .unwrap();
+    assert!(with_id.stats.point_read_files > 0, "{:?}", with_id.stats);
+
+    mgr.create_index(
+        &env.ident,
+        "idx_id",
+        "id",
+        CreateIndexOptions {
+            buckets: 4,
+            ..Default::default()
+        }
+        .with_included(["amount"]),
+    )
+    .await
+    .unwrap();
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let email_def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
+    let id_def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_id").unwrap().unwrap();
+    let both = IndexedQuery::new(env.catalog.clone())
+        .get_probes(
+            &table,
+            &[
+                IndexProbe {
+                    column: "email".into(),
+                    keys: dup.to_vec(),
+                    def: Some(email_def),
+                    partition: Vec::new(),
+                },
+                IndexProbe {
+                    column: "id".into(),
+                    keys: vec![Datum::long(1)],
+                    def: Some(id_def),
+                    partition: Vec::new(),
+                },
+            ],
+            IndexCombine::And,
+            Some(&["email", "amount"]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(both.stats.indexes_probed >= 1, "{:?}", both.stats);
+    assert!(both.stats.point_read_files > 0, "{:?}", both.stats);
+    assert_eq!(both.num_rows(), 1);
+
+    // Equality delete forces the point-read path. The hidden row stays hidden.
+    use iceberg::arrow::arrow_schema_to_schema;
+    use iceberg::writer::base_writer::equality_delete_writer::{EqualityDeleteFileWriterBuilder, EqualityDeleteWriterConfig};
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap();
+    let del_schema = Arc::new(arrow_schema_to_schema(config.projected_arrow_schema_ref()).unwrap());
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        ParquetWriterBuilder::new(parquet::file::properties::WriterProperties::builder().build(), del_schema),
+        table.file_io().clone(),
+        DefaultLocationGenerator::new(table.metadata()).unwrap(),
+        DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), Some("eq".into()), DataFileFormat::Parquet),
+    );
+    let mut w = EqualityDeleteFileWriterBuilder::new(rolling, config).build(None).await.unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let batch = RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(Int64Array::from(vec![11])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["user11@example.com"])),
+            Arc::new(Int64Array::from(vec![110])),
+        ],
+    )
+    .unwrap();
+    w.write(batch).await.unwrap();
+    let files = w.close().await.unwrap();
+    let spec = table.metadata().default_partition_spec_id();
+    let mut snap = SnapshotBuilder::new(&table);
+    snap.add_delete_files(files.into_iter().map(|f| (f, spec)));
+    let change = snap.build().await.unwrap();
+    CatalogSwapCommitter::new(env.catalog.clone()).commit(vec![change]).await.unwrap();
+    let hidden = IndexedQuery::new(env.catalog.clone())
+        .get_by_keys(&env.ident, "email", &[Datum::string("user11@example.com")], Some(&["email", "amount"]))
+        .await
+        .unwrap();
+    assert!(hidden.stats.point_read_files > 0, "{:?}", hidden.stats);
+    assert_eq!(hidden.num_rows(), 0);
+    assert!(scan_ids(&env, "user11@example.com").await.is_empty());
+}
+
+#[tokio::test]
+async fn covering_read_scans_the_index_once_v2() {
+    covering_read_scans_the_index_once(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn covering_read_scans_the_index_once_v3() {
+    covering_read_scans_the_index_once(FormatVersion::V3).await;
 }

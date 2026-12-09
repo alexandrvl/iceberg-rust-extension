@@ -9,7 +9,7 @@ use iceberg::spec::{DataContentType, DataFile, ManifestContentType, ManifestStat
 use iceberg::table::Table;
 use iceberg::{Catalog, Result, TableIdent, TableUpdate};
 
-use crate::commit::{TableChange, TableCommitter};
+use crate::commit::{CommitPhase, TableChange, TableCommitter};
 use crate::manager::covered_files;
 use crate::registry::{self, IndexDefinition};
 use crate::snapshot::{DeleteFileKey, SnapshotBuilder};
@@ -108,7 +108,7 @@ pub(crate) async fn can_rebase(catalog: &dyn Catalog, ident: &TableIdent, seed: 
 
 /// Restage `seed`. Index files that already committed are not appended again.
 /// `synced_snapshot_id` moves forward only when that index covers the new parent.
-pub(crate) async fn rebase(catalog: &dyn Catalog, committer: &dyn TableCommitter, ident: &TableIdent, seed: &CommitSeed) -> Result<(i64, u64)> {
+pub(crate) async fn rebase(catalog: &dyn Catalog, committer: &dyn TableCommitter, ident: &TableIdent, seed: &mut CommitSeed) -> Result<(i64, u64)> {
     let table = catalog.load_table(ident).await?;
     let fresh_indexes = registry::list_indexes(table.metadata())?;
     let mut snap = SnapshotBuilder::new(&table);
@@ -126,7 +126,7 @@ pub(crate) async fn rebase(catalog: &dyn Catalog, committer: &dyn TableCommitter
 
     let mut index_entries = 0u64;
     let mut index_changes = Vec::new();
-    for index in &seed.indexes {
+    for index in &mut seed.indexes {
         let Some(mut def) = fresh_indexes.get(&index.def.name).cloned() else {
             continue;
         };
@@ -140,6 +140,7 @@ pub(crate) async fn rebase(catalog: &dyn Catalog, committer: &dyn TableCommitter
         if !landed && (!index.files.is_empty() || !index.removed.is_empty()) {
             let index_table = crate::manager::ensure_index_v3(catalog, catalog.load_table(&index.ident).await?).await?;
             let mut isnap = SnapshotBuilder::new(&index_table);
+            let new_idx_id = isnap.snapshot_id();
             if !index.files.is_empty() {
                 isnap.add_data_files(index.spec_id, index.files.clone());
             }
@@ -147,6 +148,9 @@ pub(crate) async fn rebase(catalog: &dyn Catalog, committer: &dyn TableCommitter
                 isnap.remove_data_files(index.removed.iter().cloned());
             }
             index_changes.push(isnap.build().await?);
+            // Track the new index snapshot id so if a non-atomic rebase lands the index
+            // change before conflicting on `base`, the next rebase attempt won't re-append it.
+            index.snapshot_id = new_idx_id;
             index_entries += index.entries;
         } else if landed {
             index_entries += index.entries;
@@ -157,6 +161,7 @@ pub(crate) async fn rebase(catalog: &dyn Catalog, committer: &dyn TableCommitter
             updates: HashMap::from([(def.property_key(), def.to_property_value()?)]),
         });
     }
+    seed.base_snapshot_id = new_id;
     let base = snap.build().await?;
     match commit_rebased(committer, index_changes, base).await {
         Ok(()) => Ok((new_id, index_entries)),
@@ -178,6 +183,7 @@ fn grouped(files: &[(DataFile, i32)]) -> Vec<(i32, Vec<DataFile>)> {
 }
 
 async fn commit_rebased(committer: &dyn TableCommitter, index_changes: Vec<TableChange>, base: TableChange) -> Result<()> {
+    let _guard = committer.acquire_commit_guard(CommitPhase::Rebase).await;
     if committer.atomic_multi_table() {
         let mut all = index_changes;
         all.push(base);
@@ -190,12 +196,17 @@ async fn commit_rebased(committer: &dyn TableCommitter, index_changes: Vec<Table
 }
 
 async fn index_covers_parent(base: &Table, def: &IndexDefinition) -> Result<bool> {
-    let Some(_) = def.synced_snapshot_id else {
+    let Some(synced) = def.synced_snapshot_id else {
         return Ok(false);
     };
     let Some(current) = base.metadata().current_snapshot_id() else {
         return Ok(true);
     };
+    // Both plans below would enumerate exactly the same snapshot. Don't read its
+    // manifests twice per synced index while a rebasing writer holds the commit lock.
+    if synced == current {
+        return Ok(true);
+    }
     let live: Vec<String> = base
         .scan()
         .snapshot_id(current)

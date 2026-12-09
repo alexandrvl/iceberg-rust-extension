@@ -14,11 +14,56 @@ use serde::Deserialize;
 
 use crate::commit::{CatalogSwapCommitter, TableCommitter};
 use crate::error::{ext, invalid};
+use crate::manager::{DEFAULT_INDEX_RING_DEPTH, MAX_INDEX_RING_DEPTH};
 use crate::mutate::WriteMode;
 use crate::rest_commit::RestCommitter;
 
 fn default_true() -> bool {
     true
+}
+
+/// Process log level. Other crates stay at `warn`, so their debug logs are not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+
+    /// `ICEBERG_LOG_LEVEL` and tests. YAML uses serde's lowercase names.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "error" => Ok(Self::Error),
+            "warn" => Ok(Self::Warn),
+            "info" => Ok(Self::Info),
+            "debug" => Ok(Self::Debug),
+            "trace" => Ok(Self::Trace),
+            _ => Err(invalid(format!("log level {value:?} must be one of error, warn, info, debug, trace"))),
+        }
+    }
+
+    /// Default `warn` for every crate, then this process and HTTP access at `self`.
+    /// `RUST_LOG` is not part of this string. A shell `RUST_LOG=debug` must not
+    /// turn on Iceberg, OpenDAL, or hyper debug logs.
+    pub(crate) fn filter_directives(self) -> String {
+        let level = self.as_str();
+        format!("warn,iceberg_index_ext={level},iceberg_rest_server={level},tower_http={level}")
+    }
 }
 
 fn default_timeout() -> u64 {
@@ -35,6 +80,10 @@ fn default_rows() -> usize {
 
 fn default_group_rows() -> u64 {
     50_000
+}
+
+fn default_ring_depth() -> usize {
+    DEFAULT_INDEX_RING_DEPTH
 }
 
 fn default_opt_interval() -> u64 {
@@ -101,6 +150,10 @@ fn default_rewrite_plan_us() -> u64 {
     10_000
 }
 
+fn default_max_refresh_files() -> usize {
+    32
+}
+
 fn default_small_file_bytes() -> Option<u64> {
     Some(32 << 20)
 }
@@ -154,6 +207,10 @@ pub struct OptimizeSection {
     /// Cold-plan p50 `plan_us` (µs) that triggers a manifest rewrite. `0` disables.
     #[serde(default = "default_rewrite_plan_us")]
     pub rewrite_manifests_plan_us: u64,
+    /// Automatic refresh on the optimizer skip path covers at most this many new data files.
+    /// A larger lag stays on the query catch-up path. `POST /indexes/refresh` is unbounded.
+    #[serde(default = "default_max_refresh_files")]
+    pub max_refresh_files: usize,
     /// Snapshot expiry + optional orphan cleanup. `0` disables the timer.
     #[serde(default)]
     pub expire_interval_ms: u64,
@@ -191,6 +248,7 @@ impl Default for OptimizeSection {
             auto_index_cooldown_ms: default_auto_index_cooldown(),
             index_margin_bytes: default_index_margin_bytes(),
             rewrite_manifests_plan_us: default_rewrite_plan_us(),
+            max_refresh_files: default_max_refresh_files(),
             expire_interval_ms: 0,
             expire_max_age_ms: None,
             expire_retain_last: None,
@@ -218,6 +276,10 @@ impl OptimizeSection {
 #[serde(deny_unknown_fields)]
 pub struct ServerSection {
     pub listen: String,
+    /// `error`, `warn`, `info`, `debug`, or `trace`. Default `info`.
+    /// `ICEBERG_LOG_LEVEL` overrides this. Other crates stay at `warn`.
+    #[serde(default)]
+    pub log_level: LogLevel,
     #[serde(default)]
     pub workers: Option<usize>,
     #[serde(default = "default_timeout")]
@@ -234,6 +296,10 @@ pub struct ServerSection {
     /// Incoming rows that may share one append or merge-on-read commit.
     #[serde(default = "default_group_rows")]
     pub group_commit_max_batch_rows: u64,
+    /// Index Parquet uploads in flight for one commit. Slots are reused, so this is not one
+    /// writer per bucket. `1` is serial. The maximum is [`MAX_INDEX_RING_DEPTH`].
+    #[serde(default = "default_ring_depth")]
+    pub index_ring_depth: usize,
     /// Writer-only background compaction. Default off. Query replicas must keep this off.
     #[serde(default)]
     pub optimize: OptimizeSection,
@@ -375,6 +441,9 @@ impl ServerConfig {
         if self.server.max_json_bytes == 0 || self.server.max_rows == 0 {
             return Err(invalid("server.max_json_bytes and server.max_rows must be >= 1"));
         }
+        if self.server.index_ring_depth == 0 || self.server.index_ring_depth > MAX_INDEX_RING_DEPTH {
+            return Err(invalid(format!("server.index_ring_depth must be between 1 and {MAX_INDEX_RING_DEPTH}")));
+        }
         if self.server.optimize.max_files_per_pass == 0 {
             return Err(invalid("server.optimize.max_files_per_pass must be >= 1"));
         }
@@ -433,6 +502,29 @@ impl ServerConfig {
                 Some(_) => return Err(invalid(format!("{key} primary_key must contain exactly one column"))),
                 None => return Err(invalid(format!("{key} primary_key is required for this write mode"))),
             }
+        }
+        Ok(())
+    }
+
+    /// Install the process logger from [`ServerSection::log_level`].
+    /// Call once, before [`crate::server::serve`]. `RUST_LOG` is not read.
+    pub fn init_tracing(&mut self) -> Result<()> {
+        self.apply_log_level_env()?;
+        let directives = self.server.log_level.filter_directives();
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(directives))
+            .try_init()
+            .map_err(|e| crate::error::unexpected(format!("init tracing: {e}")))?;
+        tracing::info!(log_level = self.server.log_level.as_str(), "logging configured");
+        Ok(())
+    }
+
+    /// `ICEBERG_LOG_LEVEL` overrides `server.log_level`. Unset or empty leaves the file value.
+    pub fn apply_log_level_env(&mut self) -> Result<()> {
+        if let Ok(value) = std::env::var("ICEBERG_LOG_LEVEL")
+            && !value.trim().is_empty()
+        {
+            self.server.log_level = LogLevel::parse(&value)?;
         }
         Ok(())
     }
@@ -685,6 +777,7 @@ tables:
         ))
         .unwrap();
         assert!(!cfg.server.optimize.enabled);
+        assert_eq!(cfg.server.log_level, LogLevel::Info);
         assert_eq!(cfg.server.optimize.max_files_per_pass, 8);
         assert_eq!(cfg.server.optimize.min_delete_files, 8);
         assert!(!cfg.server.optimize.auto_index);
@@ -692,6 +785,63 @@ tables:
         assert_eq!(cfg.server.optimize.min_query_samples, 32);
         assert_eq!(cfg.server.optimize.rewrite_manifests_plan_us, 10_000);
         assert_eq!(cfg.server.optimize.expire_interval_ms, 0);
+        assert_eq!(cfg.server.index_ring_depth, DEFAULT_INDEX_RING_DEPTH);
+    }
+
+    #[test]
+    fn index_ring_depth_is_bounded() {
+        let ok = r#"
+server:
+  listen: "127.0.0.1:8080"
+  index_ring_depth: 8
+catalog:
+  type: rest
+  uri: "http://localhost:8181"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+tables:
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+"#;
+        let cfg = ServerConfig::from_yaml(ok).unwrap();
+        assert_eq!(cfg.server.index_ring_depth, 8);
+        for bad in [0, MAX_INDEX_RING_DEPTH + 1] {
+            let text = ok.replace("index_ring_depth: 8", &format!("index_ring_depth: {bad}"));
+            assert!(ServerConfig::from_yaml(&text).is_err(), "depth {bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn log_level_is_this_process_only() {
+        assert_eq!(
+            LogLevel::Info.filter_directives(),
+            "warn,iceberg_index_ext=info,iceberg_rest_server=info,tower_http=info"
+        );
+        assert_eq!(
+            LogLevel::Debug.filter_directives(),
+            "warn,iceberg_index_ext=debug,iceberg_rest_server=debug,tower_http=debug"
+        );
+        assert_eq!(LogLevel::parse("WARN").unwrap(), LogLevel::Warn);
+        assert!(LogLevel::parse("verbose").is_err());
+        for level in [LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug, LogLevel::Trace] {
+            tracing_subscriber::EnvFilter::try_new(level.filter_directives()).expect("directives");
+        }
+
+        let text = rest_shell(
+            r#"
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+"#,
+        )
+        .replacen("listen: \"127.0.0.1:8080\"", "listen: \"127.0.0.1:8080\"\n  log_level: warn", 1);
+        let cfg = ServerConfig::from_yaml(&text).unwrap();
+        assert_eq!(cfg.server.log_level, LogLevel::Warn);
+        let bad = text.replace("log_level: warn", "log_level: verbose");
+        assert!(ServerConfig::from_yaml(&bad).is_err());
     }
 
     #[test]

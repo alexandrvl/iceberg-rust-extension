@@ -25,6 +25,18 @@ ICEBERG_PRIMITIVES = {
     "binary",
 }
 
+# Transforms accepted in table.partition (Iceberg REST partition-spec field transforms).
+PARTITION_TRANSFORMS = {
+    "identity",
+    "year",
+    "month",
+    "day",
+    "hour",
+    "void",
+}
+
+INDEX_STRATEGIES = {"global", "aligned"}
+
 
 def env_flag(name: str, default: str = "0") -> bool:
     return os.environ.get(name, default).strip().lower() in ("1", "true", "yes")
@@ -91,6 +103,22 @@ def _validate(spec: dict[str, Any], path: Path) -> None:
         if name in names:
             raise ValueError(f"{path}: duplicate column {name}")
         names.add(name)
+    for i, part in enumerate(table.get("partition") or []):
+        pname = part.get("name")
+        source = part.get("source")
+        transform = str(part.get("transform") or "").strip().lower()
+        if not pname or not source or not transform:
+            raise ValueError(f"{path}: table.partition[{i}] needs name, source, and transform")
+        if source not in names:
+            raise ValueError(f"{path}: table.partition[{i}] source {source!r} is not in the schema")
+        # bucket[N] / truncate[N] are allowed; named transforms must be in the set.
+        if transform not in PARTITION_TRANSFORMS and not (
+            transform.startswith("bucket[") or transform.startswith("truncate[")
+        ):
+            raise ValueError(f"{path}: table.partition[{i}] unknown transform {transform!r}")
+    props = table.get("properties")
+    if props is not None and not isinstance(props, dict):
+        raise ValueError(f"{path}: table.properties must be a mapping")
     for i, idx in enumerate(spec.get("indexes") or []):
         if not idx.get("name") or not idx.get("column"):
             raise ValueError(f"{path}: indexes[{i}] needs name and column")
@@ -99,6 +127,11 @@ def _validate(spec: dict[str, Any], path: Path) -> None:
         for inc in idx.get("included") or []:
             if inc not in names:
                 raise ValueError(f"{path}: index {idx['name']} INCLUDE {inc} is not in the schema")
+        strategy = idx.get("strategy")
+        if strategy is not None and str(strategy).strip().lower() not in INDEX_STRATEGIES:
+            raise ValueError(f"{path}: indexes[{i}] strategy must be global or aligned")
+        if str(strategy or "").strip().lower() == "aligned" and not (table.get("partition") or []):
+            raise ValueError(f"{path}: indexes[{i}] strategy=aligned requires table.partition")
 
 
 def soak_settings(spec: dict[str, Any]) -> dict[str, Any]:
@@ -120,9 +153,9 @@ def soak_settings(spec: dict[str, Any]) -> dict[str, Any]:
         "duration_str": duration_str,
         "duration_sec": parse_duration(duration_str),
         "simulated_customers": int(env_or("SIMULATED_CUSTOMERS", str(soak.get("customers", 1_000_000)))),
-        "concurrency": int(env_or("CONCURRENCY", str(soak.get("concurrency", 8)))),
-        "min_batch_size": int(env_or("MIN_BATCH_SIZE", str(soak.get("min_batch_size", 1)))),
-        "max_batch_size": int(env_or("MAX_BATCH_SIZE", str(soak.get("max_batch_size", 5000)))),
+        "concurrency": int(env_or("CONCURRENCY", str(soak.get("concurrency", 6)))),
+        "min_batch_size": int(env_or("MIN_BATCH_SIZE", str(soak.get("min_batch_size", 250)))),
+        "max_batch_size": int(env_or("MAX_BATCH_SIZE", str(soak.get("max_batch_size", 4000)))),
         "duplicate_rate": float(env_or("DUPLICATE_RATE", str(soak.get("duplicate_rate", 0.05)))),
         "revision_rate": float(env_or("REVISION_RATE", str(soak.get("revision_rate", 0.03)))),
         "reports_dir": env_or("REPORTS_DIR", "/reports"),
@@ -142,4 +175,6 @@ def catalog_settings(spec: dict[str, Any]) -> dict[str, Any]:
         "table_name": str(table["name"]),
         "format_version": int(table.get("format_version", 2)),
         "schema": table["schema"],
+        "partition": list(table.get("partition") or []),
+        "properties": dict(table.get("properties") or {}),
     }

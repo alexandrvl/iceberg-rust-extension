@@ -31,7 +31,7 @@ use iceberg::metadata_columns::{
 };
 use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileFormat, Datum, Literal, Manifest, ManifestContentType, ManifestEntry, ManifestFile, ManifestStatus, NameMapping,
+    DataContentType, DataFile, DataFileFormat, Datum, Manifest, ManifestContentType, ManifestEntry, ManifestFile, ManifestStatus, NameMapping,
     PrimitiveLiteral, Schema, SchemaRef, SnapshotRef, Struct, Transform, Type,
 };
 use iceberg::table::Table;
@@ -44,7 +44,9 @@ use crate::error::{ext, invalid, unexpected};
 use crate::manager::{INDEX_BUCKET_FILE_LIMIT, covered_files, synced_is_ancestor};
 use crate::point_reader::{MetadataCache, PointRead, PointReadOptions, ScanRouting, file_has_offset_index, read_positions_with, should_scan};
 use crate::registry::{self, IndexDefinition};
-use crate::schema::{COL_FILE, COL_KEY, COL_POS, FIELD_FILE, FIELD_KEY, FIELD_POS};
+#[cfg(feature = "server")]
+use crate::schema::task_partition_key;
+use crate::schema::{COL_FILE, COL_KEY, COL_POS, FIELD_FILE, FIELD_KEY, FIELD_POS, task_bucket_id};
 
 /// Statistics of one indexed lookup (for tests / EXPLAIN ANALYZE).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -87,6 +89,10 @@ pub struct LookupStats {
     /// Index tables actually read. An `AND` stops after the first probe when that probe
     /// already returned at most [`INTERSECT_MAX_POINTERS`] pointers.
     pub indexes_probed: usize,
+    /// Index data files `plan_files` returned for this lookup. Not a Rust-filtered length.
+    pub index_files_planned: usize,
+    /// Index data files this lookup actually opened.
+    pub index_files_opened: usize,
 }
 
 /// Result of a lookup.
@@ -153,9 +159,39 @@ impl IndexedQuery {
     /// `SELECT <projection> FROM base WHERE column IN (keys)`, using an index on `column`
     /// if one exists (otherwise a plain filtered scan). `projection = None` selects all.
     pub async fn get_by_keys(&self, base: &TableIdent, column: &str, keys: &[Datum], projection: Option<&[&str]>) -> Result<LookupResult> {
+        self.get_by_keys_in_partition(base, column, keys, projection, &[]).await
+    }
+
+    /// [`Self::get_by_keys`] plus equality predicates on aligned partition sources.
+    /// A column that is not a partition source is an error. An empty `partition` reads every partition.
+    pub async fn get_by_keys_in_partition(
+        &self,
+        base: &TableIdent,
+        column: &str,
+        keys: &[Datum],
+        projection: Option<&[&str]>,
+        partition: &[(&str, Datum)],
+    ) -> Result<LookupResult> {
         let table = self.catalog.load_table(base).await?;
         let def = registry::find_index_for_column(table.metadata(), column)?;
-        lookup(self.catalog.as_ref(), &self.cache, &table, def.as_ref(), column, keys, projection).await
+        let probe = IndexProbe {
+            column: column.to_string(),
+            keys: keys.to_vec(),
+            def,
+            partition: partition.iter().map(|(n, d)| ((*n).to_string(), d.clone())).collect(),
+        };
+        lookup_impl(
+            self.catalog.as_ref(),
+            &self.cache,
+            &table,
+            &[probe],
+            IndexCombine::And,
+            projection,
+            false,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Like [`Self::get_by_keys`] on an already loaded table with an explicit index.
@@ -232,6 +268,9 @@ pub struct IndexProbe {
     pub column: String,
     pub keys: Vec<Datum>,
     pub def: Option<IndexDefinition>,
+    /// Equality predicates on aligned partition sources, in base column names.
+    /// Empty reads every partition's copy of the key's bucket.
+    pub partition: Vec<(String, Datum)>,
 }
 
 /// How several [`IndexProbe`]s combine.
@@ -266,6 +305,7 @@ pub async fn lookup(
         column: column.to_string(),
         keys: keys.to_vec(),
         def: def.cloned(),
+        partition: Vec::new(),
     };
     lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, None, None).await
 }
@@ -287,6 +327,7 @@ pub async fn lookup_with_limit(
         column: column.to_string(),
         keys: keys.to_vec(),
         def: def.cloned(),
+        partition: Vec::new(),
     };
     lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, limit, None).await
 }
@@ -298,6 +339,7 @@ struct ReadyProbe {
     key_type: Type,
     field_id: i32,
     def: Option<IndexDefinition>,
+    partition: Vec<(String, Type, Datum)>,
 }
 
 /// Name of the row-position output columns of [`lookup_impl`] with `with_positions`.
@@ -320,7 +362,9 @@ pub(crate) async fn pk_index_has_no_hits(
     if keys.is_empty() {
         return Ok(true);
     }
-    let (pointers, _, overflow) = index_pointers(catalog, cache, table, def, keys, None).await?;
+    // This probe only proves absence. Stop on the first pointer; the normal merge lookup
+    // handles liveness and deletes if there was a hit.
+    let (pointers, _, overflow, _, _, _) = index_pointers(catalog, cache, table, def, keys, &[], Some(0), false).await?;
     Ok(!overflow && pointers.is_empty())
 }
 
@@ -353,19 +397,30 @@ pub(crate) async fn lookup_impl(
         };
         let key_type = field.field_type.as_ref().clone();
         let def = probe.def.clone().filter(|d| d.column == probe.column && d.column_field_id == field.id);
+        let mut partition = Vec::with_capacity(probe.partition.len());
+        for (pcol, pval) in &probe.partition {
+            let pfield = schema
+                .field_by_name(pcol)
+                .ok_or_else(|| invalid(format!("partition column {pcol} not found")))?;
+            let Type::Primitive(_) = pfield.field_type.as_ref() else {
+                return Err(invalid(format!("partition column {pcol} is not a primitive")));
+            };
+            partition.push((pcol.clone(), pfield.field_type.as_ref().clone(), pval.clone()));
+        }
         ready.push(ReadyProbe {
             column: probe.column.clone(),
             keys: probe.keys.clone(),
             key_type,
             field_id: field.id,
             def,
+            partition,
         });
     }
     if combine == IndexCombine::Or {
         ready.retain(|p| !p.keys.is_empty());
     }
 
-    // Output columns; every probe column is read for the re-check, then projected away.
+    // Output columns; every probe column and partition equality column is read for the re-check, then projected away.
     let out_cols: Vec<String> = match projection {
         Some(p) => p.iter().map(|s| s.to_string()).collect(),
         None => schema.as_struct().fields().iter().map(|f| f.name.clone()).collect(),
@@ -374,6 +429,11 @@ pub(crate) async fn lookup_impl(
     for probe in &ready {
         if !read_cols.iter().any(|c| c == &probe.column) {
             read_cols.push(probe.column.clone());
+        }
+        for (pcol, _, _) in &probe.partition {
+            if !read_cols.iter().any(|c| c == pcol) {
+                read_cols.push(pcol.clone());
+            }
         }
     }
     let read_schema = arrow_schema_for(table, &read_cols)?;
@@ -470,7 +530,19 @@ pub(crate) async fn lookup_impl(
     let cap = if combine == IndexCombine::Or { Some(UNION_MAX_POINTERS) } else { None };
     let mut loaded: Vec<Option<LoadedProbe>> = (0..ready.len()).map(|_| None).collect();
     let first = usable[0];
-    let first_probe = load_probe(catalog, cache, table, ready[first].def.as_ref().unwrap(), &ready[first].keys, cap).await?;
+    let capture = ready.len() == 1 && usable.len() == 1 && covering_projection(ready[first].def.as_ref(), &out_cols, with_positions);
+    let first_part: Vec<(String, Datum)> = ready[first].partition.iter().map(|(n, _, d)| (n.clone(), d.clone())).collect();
+    let first_probe = load_probe(
+        catalog,
+        cache,
+        table,
+        ready[first].def.as_ref().unwrap(),
+        &ready[first].keys,
+        &first_part,
+        cap,
+        capture,
+    )
+    .await?;
     let mut overflow = first_probe.overflow;
     loaded[first] = Some(first_probe);
     stats.indexes_probed = 1;
@@ -480,9 +552,14 @@ pub(crate) async fn lookup_impl(
     };
     if probe_rest && usable.len() > 1 {
         let rest: Vec<usize> = usable.iter().copied().skip(1).collect();
+        let rest_parts: Vec<Vec<(String, Datum)>> = rest
+            .iter()
+            .map(|&i| ready[i].partition.iter().map(|(n, _, d)| (n.clone(), d.clone())).collect())
+            .collect();
         let more = try_join_all(
             rest.iter()
-                .map(|&i| load_probe(catalog, cache, table, ready[i].def.as_ref().unwrap(), &ready[i].keys, cap)),
+                .zip(&rest_parts)
+                .map(|(&i, part)| load_probe(catalog, cache, table, ready[i].def.as_ref().unwrap(), &ready[i].keys, part, cap, false)),
         )
         .await?;
         for (i, probe) in rest.into_iter().zip(more) {
@@ -521,6 +598,9 @@ pub(crate) async fn lookup_impl(
     let active: Vec<LoadedProbe> = loaded.into_iter().flatten().collect();
     stats.used_index = true;
     stats.index_plan_cached = active.iter().all(|p| p.plan_cached);
+    stats.index_files_planned = active.iter().map(|p| p.files_planned).sum();
+    stats.index_files_opened = active.iter().map(|p| p.files_opened).sum();
+    let captured = active.first().and_then(|p| p.captured.clone());
     let (mut pointers, covered) = take_pointers(active, combine);
     pointers.retain(|path, _| shard_owns(path, shard));
     stats.index_hits = pointers.values().map(|s| s.len()).sum();
@@ -575,7 +655,20 @@ pub(crate) async fn lookup_impl(
     let opts = PointReadOptions { cache: Some(&cache.metadata) };
     let mut routed: Vec<FileScanTask> = Vec::new();
     let point_started = Instant::now();
-    let precovered = covering_rows(catalog, cache, table, &ready, &out_cols, with_positions, &point, &resolver, &read_schema_x).await?;
+    let precovered = covering_rows(
+        catalog,
+        cache,
+        table,
+        &ready,
+        &out_cols,
+        with_positions,
+        &point,
+        &resolver,
+        &read_schema_x,
+        captured.as_deref(),
+        limit,
+    )
+    .await?;
     if precovered.is_some() {
         point.clear();
     }
@@ -757,13 +850,25 @@ fn shard_owns(path: &str, shard: Option<(usize, usize)>) -> bool {
 /// (index table, synced snapshot), so entries never go stale; a new sync gets a new key.
 /// Parquet footers are cached by path (data files are immutable).
 pub struct CoveredCache {
-    inner: std::sync::Mutex<HashMap<CoveredKey, Arc<HashSet<String>>>>,
-    tables: std::sync::Mutex<HashMap<CoveredKey, Table>>,
+    /// Latest covered-file set per index. A new synced snapshot replaces the previous set.
+    inner: std::sync::Mutex<HashMap<String, CoveredSlot>>,
+    /// Latest index handle per index. Replaced when `synced_snapshot_id` advances so the
+    /// previous handle, and the manifests its object cache parsed, are dropped.
+    /// Iceberg 0.11 weighs that cache with `size_of_val` of the manifest header, so a
+    /// handle kept per snapshot does not stay inside the advertised 32 MiB.
+    tables: std::sync::Mutex<HashMap<String, IndexHandleSlot>>,
     /// Unfiltered file plan of the latest planned snapshot, by base table uuid.
     plans: std::sync::Mutex<HashMap<String, PlanSlot>>,
-    /// Unfiltered file plan of an index snapshot, keyed like the index table handle.
-    /// The snapshot id distinguishes a reload of the same sync point.
-    index_plans: std::sync::Mutex<HashMap<CoveredKey, IndexPlanSlot>>,
+    /// Bucket-indexed file plan of an index snapshot, keyed by `(index, snapshot, partition)`.
+    /// Independent of the lookup key set: bucket selection and `FIELD_KEY` bounds pruning run
+    /// in memory against this cached plan so high-cardinality point lookups do not re-read
+    /// index manifests on every distinct key.
+    index_plans: std::sync::Mutex<HashMap<IndexPlanKey, IndexPlanSlot>>,
+    /// Files in the fullest bucket of an index snapshot, from one unfiltered plan.
+    /// A point lookup's pruned plan can hide a fat bucket, and background compaction
+    /// reads this instead of planning again.
+    #[cfg(feature = "server")]
+    index_census: std::sync::Mutex<HashMap<(String, Option<i64>), usize>>,
     pub(crate) metadata: MetadataCache,
     pub(crate) dv: Arc<crate::deletes::DvCache>,
     /// Route indexed files whose point read is estimated to cost more than a scan by more
@@ -778,6 +883,8 @@ impl Default for CoveredCache {
             tables: Default::default(),
             plans: Default::default(),
             index_plans: Default::default(),
+            #[cfg(feature = "server")]
+            index_census: Default::default(),
             metadata: MetadataCache::default(),
             dv: Arc::new(crate::deletes::DvCache::default()),
             route_margin_bytes: Some(DEFAULT_ROUTE_MARGIN_BYTES),
@@ -788,11 +895,211 @@ impl Default for CoveredCache {
 /// (base table uuid + index table name, synced snapshot id).
 type CoveredKey = (String, i64);
 
+/// One cached covered-file set: the synced snapshot it belongs to, and the paths.
+type CoveredSlot = (i64, Arc<HashSet<String>>);
+
+/// One cached index-table handle, tagged with the synced snapshot it was loaded for.
+type IndexHandleSlot = (i64, Table);
+
 /// (snapshot id, single-flight plan cell).
 type PlanSlot = (i64, Arc<tokio::sync::OnceCell<Arc<SnapshotPlan>>>);
 
-/// (index snapshot id, unfiltered index file tasks). `None` is an empty index.
-type IndexPlanSlot = (Option<i64>, Arc<Vec<FileScanTask>>);
+/// Single-flight cached index snapshot plan.
+type IndexPlanSlot = Arc<tokio::sync::OnceCell<Arc<IndexSnapshotPlan>>>;
+
+/// Cache key for a bucket-indexed plan of an index snapshot: the index identity, its
+/// snapshot id (`None` = empty index), and any sorted partition equalities.
+/// Key-specific bucket selection and manifest-bounds pruning run in memory via
+/// [`IndexSnapshotPlan::select`], so distinct keys share one cached plan per snapshot.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct IndexPlanKey {
+    index: String,
+    snapshot: Option<i64>,
+    /// Partition equalities, as `(index column, datum debug)`.
+    partition: Vec<(String, String)>,
+}
+
+/// Cached bucket-indexed file plan of one index snapshot (optionally partition-filtered),
+/// paired with `FIELD_KEY` manifest bounds for file-level key pruning in memory.
+struct IndexSnapshotPlan {
+    /// Tasks grouped by [`task_bucket_id`] (`None` holds legacy/unbucketed tasks).
+    by_bucket: HashMap<Option<i32>, Vec<FileScanTask>>,
+    /// Every task in this plan (used when keys cannot be bucketed).
+    all_tasks: Vec<FileScanTask>,
+    /// Manifest `FIELD_KEY` lower/upper bounds per data file path.
+    key_bounds: ColumnBounds,
+    /// Fullest `(partition_key, bucket)` file count across this plan.
+    #[cfg(feature = "server")]
+    max_bucket_files: usize,
+}
+
+impl IndexSnapshotPlan {
+    async fn load(index_table: &Table, partition: &[(String, Datum)]) -> Result<Self> {
+        let Some(snapshot) = index_table.metadata().current_snapshot() else {
+            return Ok(Self {
+                by_bucket: HashMap::new(),
+                all_tasks: Vec::new(),
+                key_bounds: ColumnBounds::new(),
+                #[cfg(feature = "server")]
+                max_bucket_files: 0,
+            });
+        };
+        let mut scan = index_table.scan().snapshot_id(snapshot.snapshot_id()).select([COL_FILE, COL_POS]);
+        let mut pred: Option<Predicate> = None;
+        for (name, datum) in partition {
+            let eq = Reference::new(name).equal_to(datum.clone());
+            pred = Some(match pred {
+                Some(existing) => existing.and(eq),
+                None => eq,
+            });
+        }
+        if let Some(pred) = pred {
+            scan = scan.with_filter(pred);
+        }
+        let all_tasks: Vec<FileScanTask> = scan.build()?.plan_files().await?.try_collect().await?;
+        #[cfg(feature = "server")]
+        let max_bucket_files = max_files_in_one_bucket(&all_tasks);
+        let mut by_bucket: HashMap<Option<i32>, Vec<FileScanTask>> = HashMap::new();
+        let mut task_paths: HashSet<String> = HashSet::with_capacity(all_tasks.len());
+        for task in &all_tasks {
+            task_paths.insert(task.data_file_path().to_string());
+            by_bucket.entry(task_bucket_id(task)).or_default().push(task.clone());
+        }
+        let key_bounds = if task_paths.is_empty() {
+            ColumnBounds::new()
+        } else {
+            load_index_key_bounds(index_table, snapshot, partition, &task_paths).await?
+        };
+        Ok(Self {
+            by_bucket,
+            all_tasks,
+            key_bounds,
+            #[cfg(feature = "server")]
+            max_bucket_files,
+        })
+    }
+
+    /// Select tasks whose bucket and `FIELD_KEY` manifest bounds admit at least one of `keys`.
+    /// When `keys` cannot be bucketed (`buckets == 0` or unsupported type), returns every task
+    /// in the plan so callers fall back to scanning the whole snapshot.
+    fn select(&self, buckets: u32, keys: &[Datum]) -> Result<Vec<FileScanTask>> {
+        if keys.is_empty() || self.all_tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        match split_keys_by_bucket(buckets, keys)? {
+            Some(by_bucket) => {
+                let mut bucket_ids: Vec<i32> = by_bucket.keys().copied().collect();
+                bucket_ids.sort_unstable();
+                let mut out = Vec::new();
+                for id in bucket_ids {
+                    if let Some(tasks) = self.by_bucket.get(&Some(id)) {
+                        let bkeys = &by_bucket[&id];
+                        for task in tasks {
+                            if may_contain(&self.key_bounds, task.data_file_path(), bkeys) {
+                                out.push(task.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(unscoped) = self.by_bucket.get(&None) {
+                    for task in unscoped {
+                        if may_contain(&self.key_bounds, task.data_file_path(), keys) {
+                            out.push(task.clone());
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            None => Ok(self.all_tasks.clone()),
+        }
+    }
+}
+
+async fn load_index_key_bounds(
+    index_table: &Table,
+    snapshot: &SnapshotRef,
+    partition: &[(String, Datum)],
+    task_paths: &HashSet<String>,
+) -> Result<ColumnBounds> {
+    let list = index_table.manifest_list_reader(snapshot).load().await?;
+    let data: Vec<ManifestFile> = list
+        .consume_entries()
+        .into_iter()
+        .filter(|m: &ManifestFile| {
+            m.content == ManifestContentType::Data && (m.has_added_files() || m.has_existing_files()) && manifest_matches_partition(index_table, m, partition)
+        })
+        .collect();
+    let mut out = ColumnBounds::with_capacity(task_paths.len());
+    let mut manifests = futures::stream::iter(data)
+        .map(|mf| {
+            let reader = index_table.manifest_reader();
+            async move { reader.read(&mf).await }
+        })
+        .buffer_unordered(16);
+    while let Some(m) = manifests.try_next().await? {
+        for e in m.entries().iter().filter(|e| e.is_alive()) {
+            let f = e.data_file();
+            if task_paths.contains(f.file_path()) {
+                out.insert(
+                    f.file_path().to_string(),
+                    (f.lower_bounds().get(&FIELD_KEY).cloned(), f.upper_bounds().get(&FIELD_KEY).cloned()),
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Conservative partition-summary check on a data manifest. Returns `false` only when a
+/// partition field summary strictly excludes a required equality in `partition`.
+fn manifest_matches_partition(index_table: &Table, mf: &ManifestFile, partition: &[(String, Datum)]) -> bool {
+    if partition.is_empty() {
+        return true;
+    }
+    let Some(summaries) = mf.partitions.as_ref() else {
+        return true;
+    };
+    let meta = index_table.metadata();
+    let Some(spec) = meta.partition_spec_by_id(mf.partition_spec_id) else {
+        return true;
+    };
+    let schema = meta.current_schema();
+    for (col_name, datum) in partition {
+        let Some(field) = schema.field_by_name(col_name) else {
+            continue;
+        };
+        for (idx, pf) in spec.fields().iter().enumerate() {
+            if pf.source_id != field.id {
+                continue;
+            }
+            let Some(summary) = summaries.get(idx) else {
+                continue;
+            };
+            let Ok(func) = create_transform_function(&pf.transform) else {
+                continue;
+            };
+            let Ok(Some(transformed)) = func.transform_literal(datum) else {
+                continue;
+            };
+            let Ok(Type::Primitive(res_ty)) = pf.transform.result_type(&field.field_type) else {
+                continue;
+            };
+            if let Some(lo_bytes) = summary.lower_bound.as_ref()
+                && let Ok(lo) = Datum::try_from_bytes(lo_bytes, res_ty.clone())
+                && matches!(transformed.partial_cmp(&lo), Some(std::cmp::Ordering::Less))
+            {
+                return false;
+            }
+            if let Some(hi_bytes) = summary.upper_bound.as_ref()
+                && let Ok(hi) = Datum::try_from_bytes(hi_bytes, res_ty)
+                && matches!(transformed.partial_cmp(&hi), Some(std::cmp::Ordering::Greater))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 impl CoveredCache {
     const MAX_ENTRIES: usize = 64;
@@ -801,16 +1108,23 @@ impl CoveredCache {
         let Some(synced) = def.synced_snapshot_id else {
             return Ok(Arc::default());
         };
-        let key = (format!("{}/{}", table.metadata().uuid(), def.index_table), synced);
-        if let Some(v) = self.inner.lock().unwrap().get(&key) {
-            return Ok(v.clone());
+        let id = index_identity(table, def);
+        if let Some((have, v)) = self.inner.lock().unwrap().get(&id)
+            && *have == synced
+        {
+            return Ok(Arc::clone(v));
         }
         let v = Arc::new(covered_files(table, def).await?);
         let mut map = self.inner.lock().unwrap();
-        if map.len() >= Self::MAX_ENTRIES {
+        if let Some((have, existing)) = map.get(&id)
+            && *have == synced
+        {
+            return Ok(Arc::clone(existing));
+        }
+        if map.len() >= Self::MAX_ENTRIES && !map.contains_key(&id) {
             map.clear();
         }
-        map.insert(key, v.clone());
+        map.insert(id, (synced, Arc::clone(&v)));
         Ok(v)
     }
 
@@ -818,22 +1132,31 @@ impl CoveredCache {
     /// sync relies on lands before the base commit that advances `synced_snapshot_id`, so a
     /// handle loaded after observing that id already contains all covered entries; newer
     /// index snapshots only add entries for uncovered files, which lookups ignore.
+    /// One handle is kept per index. A newer synced snapshot replaces it.
     /// Returns the handle and whether it came from the cache.
     async fn index_table(&self, catalog: &dyn Catalog, table: &Table, def: &IndexDefinition) -> Result<(Table, bool)> {
         let ident = def.index_ident()?;
         let Some(synced) = def.synced_snapshot_id else {
             return Ok((catalog.load_table(&ident).await?, false));
         };
-        let key = (format!("{}/{}", table.metadata().uuid(), def.index_table), synced);
-        if let Some(t) = self.tables.lock().unwrap().get(&key) {
+        let id = index_identity(table, def);
+        if let Some((have, t)) = self.tables.lock().unwrap().get(&id)
+            && *have == synced
+        {
             return Ok((t.clone(), true));
         }
         let t = catalog.load_table(&ident).await?;
         let mut map = self.tables.lock().unwrap();
-        if map.len() >= Self::MAX_ENTRIES {
-            map.clear();
+        if let Some((have, existing)) = map.get(&id)
+            && *have == synced
+        {
+            return Ok((existing.clone(), true));
         }
-        map.insert(key, t.clone());
+        let replaced = map.insert(id.clone(), (synced, t.clone()));
+        drop(map);
+        if replaced.is_some_and(|(old, _)| old != synced) {
+            self.drop_index_plans(&id);
+        }
         Ok((t, false))
     }
 
@@ -885,42 +1208,91 @@ impl CoveredCache {
     }
 
     fn forget_index_table(&self, table: &Table, def: &IndexDefinition) {
-        if let Some(key) = index_cache_key(table, def) {
-            self.tables.lock().unwrap().remove(&key);
-            self.index_plans.lock().unwrap().remove(&key);
-        }
+        let id = index_identity(table, def);
+        self.tables.lock().unwrap().remove(&id);
+        self.inner.lock().unwrap().remove(&id);
+        self.drop_index_plans(&id);
     }
 
-    /// Live index files for the cached handle's snapshot. The first lookup reads the index
-    /// manifests; later lookups on that snapshot only open the bucket files the keys hash to.
-    async fn index_tasks(&self, index_table: &Table, key: &CoveredKey) -> Result<(Arc<Vec<FileScanTask>>, bool)> {
+    /// Drop file plans and the bucket census for `index`. Called when the cached handle is
+    /// no longer the synced snapshot, so those plans cannot pin the previous manifests.
+    fn drop_index_plans(&self, index: &str) {
+        self.index_plans.lock().unwrap().retain(|plan, _| plan.index != index);
+        #[cfg(feature = "server")]
+        self.index_census.lock().unwrap().retain(|(id, _), _| id != index);
+    }
+
+    /// Live index files for the cached handle's snapshot. The first lookup on a
+    /// `(snapshot, partition)` reads the index manifests once into a bucket-indexed
+    /// [`IndexSnapshotPlan`]; subsequent lookups for any key select only matching buckets and
+    /// files whose `FIELD_KEY` bounds admit those keys without reading manifests again.
+    async fn index_tasks(
+        &self,
+        index_table: &Table,
+        key: &CoveredKey,
+        keys: &[Datum],
+        buckets: u32,
+        partition: &[(String, Datum)],
+    ) -> Result<(Arc<Vec<FileScanTask>>, bool)> {
         let snap = index_table.metadata().current_snapshot().map(|s| s.snapshot_id());
-        if let Some((id, tasks)) = self.index_plans.lock().unwrap().get(key)
-            && *id == snap
-        {
-            return Ok((tasks.clone(), true));
-        }
-        let tasks = match snap {
-            None => Vec::new(),
-            Some(id) => {
-                index_table
-                    .scan()
-                    .snapshot_id(id)
-                    .select([COL_FILE, COL_POS])
-                    .build()?
-                    .plan_files()
-                    .await?
-                    .try_collect()
-                    .await?
+        let mut part_names: Vec<(String, String)> = partition.iter().map(|(n, d)| (n.clone(), format!("{d:?}"))).collect();
+        part_names.sort();
+        part_names.dedup();
+        let plan_key = IndexPlanKey {
+            index: key.0.clone(),
+            snapshot: snap,
+            partition: part_names,
+        };
+        let cell = {
+            let mut map = self.index_plans.lock().unwrap();
+            if let Some(cell) = map.get(&plan_key) {
+                Arc::clone(cell)
+            } else {
+                if map.len() >= Self::MAX_ENTRIES
+                    && let Some(evict) = map.keys().next().cloned()
+                {
+                    map.remove(&evict);
+                }
+                let cell = Arc::new(tokio::sync::OnceCell::new());
+                map.insert(plan_key, Arc::clone(&cell));
+                cell
             }
         };
-        let tasks = Arc::new(tasks);
-        let mut map = self.index_plans.lock().unwrap();
-        if map.len() >= Self::MAX_ENTRIES && !map.contains_key(key) {
+        if let Some(plan) = cell.get() {
+            return Ok((Arc::new(plan.select(buckets, keys)?), true));
+        }
+        let mut loaded_here = false;
+        let plan = cell
+            .get_or_try_init(|| async {
+                loaded_here = true;
+                IndexSnapshotPlan::load(index_table, partition).await.map(Arc::new)
+            })
+            .await?
+            .clone();
+        // An unfiltered plan already covers every bucket of this snapshot; only a
+        // partition-filtered plan can hide a fat bucket in another partition.
+        #[cfg(feature = "server")]
+        if !partition.is_empty() && plan.max_bucket_files <= INDEX_BUCKET_FILE_LIMIT {
+            self.note_bucket_census(index_table, &key.0, snap).await?;
+        }
+        Ok((Arc::new(plan.select(buckets, keys)?), !loaded_here))
+    }
+
+    /// One unfiltered plan per index snapshot. The fullest bucket's file count is what
+    /// background compaction compares with [`INDEX_BUCKET_FILE_LIMIT`].
+    #[cfg(feature = "server")]
+    async fn note_bucket_census(&self, index_table: &Table, index: &str, snap: Option<i64>) -> Result<()> {
+        let census_key = (index.to_string(), snap);
+        if self.index_census.lock().unwrap().contains_key(&census_key) {
+            return Ok(());
+        }
+        let n = bucket_file_census(index_table).await?;
+        let mut map = self.index_census.lock().unwrap();
+        if map.len() >= Self::MAX_ENTRIES && !map.contains_key(&census_key) {
             map.clear();
         }
-        map.insert(key.clone(), (snap, tasks.clone()));
-        Ok((tasks, false))
+        map.insert(census_key, n);
+        Ok(())
     }
 
     /// Whether a cached index plan for this base table has a bucket with more than `limit`
@@ -928,16 +1300,28 @@ impl CoveredCache {
     #[cfg(feature = "server")]
     pub(crate) fn cached_index_bucket_over(&self, base_uuid: &str, limit: usize) -> bool {
         let prefix = format!("{base_uuid}/");
+        if self
+            .index_census
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|((index, _), n)| index.starts_with(&prefix) && *n > limit)
+        {
+            return true;
+        }
         let plans = self.index_plans.lock().unwrap();
         plans
             .iter()
-            .any(|(key, (_, tasks))| key.0.starts_with(&prefix) && max_files_in_one_bucket(tasks) > limit)
+            .any(|(key, cell)| key.index.starts_with(&prefix) && cell.get().is_some_and(|p| p.max_bucket_files > limit))
     }
 }
 
+fn index_identity(table: &Table, def: &IndexDefinition) -> String {
+    format!("{}/{}", table.metadata().uuid(), def.index_table)
+}
+
 fn index_cache_key(table: &Table, def: &IndexDefinition) -> Option<CoveredKey> {
-    def.synced_snapshot_id
-        .map(|synced| (format!("{}/{}", table.metadata().uuid(), def.index_table), synced))
+    def.synced_snapshot_id.map(|synced| (index_identity(table, def), synced))
 }
 
 /// Unfiltered file plan of one snapshot: every live data file's task (full schema, no
@@ -1585,29 +1969,41 @@ fn retarget_task(t: &FileScanTask, field_ids: &[i32], pred: &BoundPredicate) -> 
     )
 }
 
-/// Re-check every probe. `And` keeps the intersection; `Or` keeps a row that matches any probe.
+/// Re-check every probe (key and any partition equalities). `And` keeps the intersection;
+/// `Or` keeps a row that matches any probe.
 fn recheck_probes(batch: &RecordBatch, read_schema: &ArrowSchemaRef, probes: &[ReadyProbe], combine: IndexCombine) -> Result<RecordBatch> {
     let batch = conform(batch, read_schema)?;
     if probes.len() == 1 {
         let p = &probes[0];
-        return filter_by_keys(&batch, &p.column, &p.key_type, &p.keys);
+        let mut out = filter_by_keys(&batch, &p.column, &p.key_type, &p.keys)?;
+        for (pcol, pty, pval) in &p.partition {
+            out = filter_by_keys(&out, pcol, pty, std::slice::from_ref(pval))?;
+        }
+        return Ok(out);
     }
     match combine {
         IndexCombine::And => {
             let mut batch = batch;
             for p in probes {
                 batch = filter_by_keys(&batch, &p.column, &p.key_type, &p.keys)?;
+                for (pcol, pty, pval) in &p.partition {
+                    batch = filter_by_keys(&batch, pcol, pty, std::slice::from_ref(pval))?;
+                }
             }
             Ok(batch)
         }
         IndexCombine::Or => {
             let mut keep = vec![false; batch.num_rows()];
             for p in probes {
-                let mask = key_mask(&batch, &p.column, &p.key_type, &p.keys)?;
-                for (i, v) in mask.iter().enumerate() {
-                    if v == Some(true) {
-                        keep[i] = true;
+                let mut probe_keep: Vec<bool> = key_mask(&batch, &p.column, &p.key_type, &p.keys)?.iter().map(|v| v == Some(true)).collect();
+                for (pcol, pty, pval) in &p.partition {
+                    let pmask = key_mask(&batch, pcol, pty, std::slice::from_ref(pval))?;
+                    for (slot, v) in probe_keep.iter_mut().zip(pmask.iter()) {
+                        *slot &= v == Some(true);
                     }
+                }
+                for (slot, v) in keep.iter_mut().zip(probe_keep) {
+                    *slot |= v;
                 }
             }
             let mask: BooleanArray = keep.into_iter().map(Some).collect();
@@ -1617,7 +2013,13 @@ fn recheck_probes(batch: &RecordBatch, read_schema: &ArrowSchemaRef, probes: &[R
 }
 
 fn combine_predicate(probes: &[ReadyProbe], combine: IndexCombine) -> Predicate {
-    let mut preds = probes.iter().map(|p| Reference::new(&p.column).is_in(p.keys.iter().cloned()));
+    let mut preds = probes.iter().map(|p| {
+        let mut pred = Reference::new(&p.column).is_in(p.keys.iter().cloned());
+        for (pcol, _, pval) in &p.partition {
+            pred = pred.and(Reference::new(pcol).equal_to(pval.clone()));
+        }
+        pred
+    });
     let first = preds.next().expect("lookup has no probes");
     match combine {
         IndexCombine::And => preds.fold(first, Predicate::and),
@@ -1679,6 +2081,11 @@ struct LoadedProbe {
     covered: Arc<HashSet<String>>,
     plan_cached: bool,
     overflow: bool,
+    files_planned: usize,
+    files_opened: usize,
+    /// Batches from the pointer scan when that scan already projected covered columns.
+    /// `None` when the scan was pointer-only. Empty means the index had no matching rows.
+    captured: Option<Vec<RecordBatch>>,
 }
 
 impl LoadedProbe {
@@ -1687,21 +2094,28 @@ impl LoadedProbe {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_probe(
     catalog: &dyn Catalog,
     cache: &CoveredCache,
     table: &Table,
     def: &IndexDefinition,
     keys: &[Datum],
+    partition: &[(String, Datum)],
     max_pointers: Option<usize>,
+    capture: bool,
 ) -> Result<LoadedProbe> {
-    let (pointers, plan_cached, overflow) = index_pointers(catalog, cache, table, def, keys, max_pointers).await?;
+    let (pointers, plan_cached, overflow, files_planned, files_opened, captured) =
+        index_pointers(catalog, cache, table, def, keys, partition, max_pointers, capture).await?;
     let covered = cache.covered(table, def).await?;
     Ok(LoadedProbe {
         pointers,
         covered,
         plan_cached,
         overflow,
+        files_planned,
+        files_opened,
+        captured,
     })
 }
 
@@ -1808,6 +2222,8 @@ async fn covering_rows(
     point: &[(FileScanTask, BTreeSet<i64>)],
     resolver: &DeleteResolver,
     read_schema: &ArrowSchemaRef,
+    captured: Option<&[RecordBatch]>,
+    limit: Option<usize>,
 ) -> Result<Option<(Vec<RecordBatch>, usize)>> {
     if with_positions || ready.len() != 1 {
         return Ok(None);
@@ -1836,21 +2252,25 @@ async fn covering_rows(
         let keep: BTreeSet<i64> = positions.difference(&deleted).copied().collect();
         live.insert(task.data_file_path().to_string(), keep);
     }
-    let (index_table, _) = cache.index_table(catalog, table, def).await?;
-    if index_table.metadata().current_snapshot().is_none() {
-        return Ok(Some((vec![], deleted_rows)));
-    }
-    let mut ids = vec![FIELD_KEY, FIELD_FILE, FIELD_POS];
-    ids.extend((0..def.included.len()).map(crate::schema::included_field_id));
-    // The cached plan selects file and pos. iceberg 0.11 puts the snapshot schema on the
-    // task (`with_schema(self.snapshot_schema)`); retarget replaces `project_field_ids`,
-    // so included columns still project. No second `plan_files`.
-    let (tasks, _) = match index_cache_key(table, def) {
-        Some(key) => cache.index_tasks(&index_table, &key).await?,
-        None => (Arc::new(plan_index_tasks(&index_table).await?), false),
+    let Some(captured) = captured else {
+        return Ok(None);
     };
+    let _ = (catalog, cache);
     let mut batches = Vec::new();
-    scan_index_files(&index_table, def.buckets, &tasks, &ready[0].keys, &ids, |batch| {
+    let mut seen_ptr: HashSet<(String, i64)> = HashSet::new();
+    let mut emitted = 0usize;
+    for batch in captured {
+        let mut batch = batch.clone();
+        for (pcol, pty, pval) in &ready[0].partition {
+            let idx_col = if pcol == &def.column { COL_KEY } else { pcol.as_str() };
+            batch = filter_by_keys(&batch, idx_col, pty, std::slice::from_ref(pval))?;
+            if batch.num_rows() == 0 {
+                break;
+            }
+        }
+        if batch.num_rows() == 0 {
+            continue;
+        }
         let files = to_string_array(batch.column_by_name(COL_FILE).ok_or_else(|| unexpected("file_path"))?)?;
         let pos = batch
             .column_by_name(COL_POS)
@@ -1858,15 +2278,26 @@ async fn covering_rows(
             .ok_or_else(|| unexpected("pos column"))?;
         let keep: BooleanArray = (0..batch.num_rows())
             .map(|i| {
-                let path = files.value(i);
+                if !files.is_valid(i) {
+                    return Some(false);
+                }
+                let path = crate::pointer_path::resolve_pointer_path(table.metadata().location(), files.value(i));
                 let position = pos.value(i);
-                Some(live.get(path).is_some_and(|set| set.contains(&position)))
+                let key = (path.clone(), position);
+                let live_row = live.get(path.as_str()).is_some_and(|set| set.contains(&position));
+                let fresh = live_row && !seen_ptr.contains(&key);
+                if fresh && limit.is_none_or(|n| seen_ptr.len() < n) {
+                    seen_ptr.insert(key);
+                    return Some(true);
+                }
+                Some(false)
             })
             .collect();
         let batch = arrow_select::filter::filter_record_batch(&batch, &keep).map_err(ext("filter covered rows"))?;
         if batch.num_rows() == 0 {
-            return Ok(false);
+            continue;
         }
+        emitted += batch.num_rows();
         let cols = read_schema
             .fields()
             .iter()
@@ -1881,9 +2312,10 @@ async fn covering_rows(
             })
             .collect::<Result<Vec<_>>>()?;
         batches.push(RecordBatch::try_new(read_schema.clone(), cols).map_err(ext("covered batch"))?);
-        Ok(false)
-    })
-    .await?;
+        if limit.is_some_and(|n| emitted >= n) {
+            break;
+        }
+    }
     Ok(Some((batches, deleted_rows)))
 }
 
@@ -1891,50 +2323,94 @@ async fn covering_rows(
 /// Uses the cached index table handle; a cached handle may point at index files that index
 /// compaction replaced and expiry deleted since, so a failed read is retried once on a fresh load.
 /// `max_pointers` stops the read once more than that many index rows were seen (`overflow`).
+#[allow(clippy::too_many_arguments)]
 async fn index_pointers(
     catalog: &dyn Catalog,
     cache: &CoveredCache,
     table: &Table,
     def: &IndexDefinition,
     keys: &[Datum],
+    partition: &[(String, Datum)],
     max_pointers: Option<usize>,
-) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool, bool)> {
+    capture: bool,
+) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool, bool, usize, usize, Option<Vec<RecordBatch>>)> {
     let (index_table, cached) = cache.index_table(catalog, table, def).await?;
     let key = index_cache_key(table, def);
-    match read_index_pointers(cache, &index_table, def, key.as_ref(), keys, max_pointers).await {
+    let location = table.metadata().location();
+    let partition = translate_partition(def, partition)?;
+    match read_index_pointers(cache, &index_table, def, key.as_ref(), keys, &partition, max_pointers, location, capture).await {
         Err(_) if cached => {
             cache.forget_index_table(table, def);
             let (fresh, _) = cache.index_table(catalog, table, def).await?;
             let key = index_cache_key(table, def);
-            read_index_pointers(cache, &fresh, def, key.as_ref(), keys, max_pointers).await
+            read_index_pointers(cache, &fresh, def, key.as_ref(), keys, &partition, max_pointers, location, capture).await
         }
         other => other,
     }
 }
 
+fn translate_partition(def: &IndexDefinition, partition: &[(String, Datum)]) -> Result<Vec<(String, Datum)>> {
+    partition
+        .iter()
+        .map(|(name, datum)| Ok((crate::schema::index_column_for_partition(def, name)?, datum.clone())))
+        .collect()
+}
+
+fn covering_projection(def: Option<&IndexDefinition>, out_cols: &[String], with_positions: bool) -> bool {
+    if with_positions {
+        return false;
+    }
+    let Some(def) = def else {
+        return false;
+    };
+    if def.included.is_empty() {
+        return false;
+    }
+    out_cols.iter().all(|name| name == &def.column || def.included.iter().any(|c| &c.name == name))
+}
+
 /// `(pointers, index plan was cached, overflow)`. The plan is the full file list; only the
 /// buckets `keys` hash to are opened, and the key predicate prunes pages inside those files.
+#[allow(clippy::too_many_arguments)]
 async fn read_index_pointers(
     cache: &CoveredCache,
     index_table: &Table,
     def: &IndexDefinition,
     key: Option<&CoveredKey>,
     keys: &[Datum],
+    partition: &[(String, Datum)],
     max_pointers: Option<usize>,
-) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool, bool)> {
+    base_location: &str,
+    capture: bool,
+) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool, bool, usize, usize, Option<Vec<RecordBatch>>)> {
     let (tasks, plan_cached) = match key {
-        Some(key) => cache.index_tasks(index_table, key).await?,
-        None => (Arc::new(plan_index_tasks(index_table).await?), false),
+        Some(key) => cache.index_tasks(index_table, key, keys, def.buckets, partition).await?,
+        None => (Arc::new(plan_index_tasks(index_table, keys, def.buckets, partition).await?), false),
     };
-    let (pointers, overflow) = pointers_from_tasks(index_table, def, &tasks, keys, max_pointers).await?;
-    Ok((pointers, plan_cached, overflow))
+    let planned = tasks.len();
+    let (pointers, overflow, opened, captured) = pointers_from_tasks(index_table, def, &tasks, keys, partition, max_pointers, base_location, capture).await?;
+    Ok((pointers, plan_cached, overflow, planned, opened, captured))
 }
 
-async fn plan_index_tasks(index_table: &Table) -> Result<Vec<FileScanTask>> {
+fn bucket_ids_for_keys(buckets: u32, keys: &[Datum]) -> Result<Vec<i32>> {
+    match split_keys_by_bucket(buckets, keys)? {
+        Some(map) => {
+            let mut ids: Vec<i32> = map.into_keys().collect();
+            ids.sort_unstable();
+            Ok(ids)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+/// File count of the fullest bucket, with no key predicate. A key predicate drops files
+/// whose bounds miss that key, so the bucket can hold more files than the pruned plan.
+#[cfg(feature = "server")]
+async fn bucket_file_census(index_table: &Table) -> Result<usize> {
     let Some(snapshot) = index_table.metadata().current_snapshot() else {
-        return Ok(Vec::new());
+        return Ok(0);
     };
-    index_table
+    let tasks: Vec<FileScanTask> = index_table
         .scan()
         .snapshot_id(snapshot.snapshot_id())
         .select([COL_FILE, COL_POS])
@@ -1942,20 +2418,68 @@ async fn plan_index_tasks(index_table: &Table) -> Result<Vec<FileScanTask>> {
         .plan_files()
         .await?
         .try_collect()
-        .await
+        .await?;
+    Ok(max_files_in_one_bucket(&tasks))
 }
 
+/// One `plan_files` call. When every key hashes to a bucket, the `index_key IN` predicate is
+/// attached so Iceberg drops files in other buckets. A key that cannot be bucketed plans the
+/// whole snapshot. The returned length is what callers report as `index_files_planned`.
+async fn plan_index_tasks(index_table: &Table, keys: &[Datum], buckets: u32, partition: &[(String, Datum)]) -> Result<Vec<FileScanTask>> {
+    let Some(snapshot) = index_table.metadata().current_snapshot() else {
+        return Ok(Vec::new());
+    };
+    let mut scan = index_table.scan().snapshot_id(snapshot.snapshot_id()).select([COL_FILE, COL_POS]);
+    let mut pred = None;
+    if !bucket_ids_for_keys(buckets, keys)?.is_empty() {
+        pred = Some(Reference::new(COL_KEY).is_in(keys.iter().cloned()));
+    }
+    for (name, datum) in partition {
+        let eq = Reference::new(name).equal_to(datum.clone());
+        pred = Some(match pred {
+            Some(existing) => existing.and(eq),
+            None => eq,
+        });
+    }
+    if let Some(pred) = pred {
+        scan = scan.with_filter(pred);
+    }
+    scan.build()?.plan_files().await?.try_collect().await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn pointers_from_tasks(
     index_table: &Table,
     def: &IndexDefinition,
     tasks: &[FileScanTask],
     keys: &[Datum],
+    partition: &[(String, Datum)],
     max_pointers: Option<usize>,
-) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool)> {
+    base_location: &str,
+    capture: bool,
+) -> Result<(BTreeMap<String, BTreeSet<i64>>, bool, usize, Option<Vec<RecordBatch>>)> {
     let mut out: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     let mut seen = 0usize;
     let mut overflow = false;
-    scan_index_files(index_table, def.buckets, tasks, keys, &[FIELD_FILE, FIELD_POS], |batch| {
+    let mut opened = 0usize;
+    let mut captured = Vec::new();
+    let mut field_ids = vec![FIELD_FILE, FIELD_POS];
+    if capture {
+        field_ids.insert(0, FIELD_KEY);
+        field_ids.extend((0..def.included.len()).map(crate::schema::included_field_id));
+        let idx_schema = index_table.metadata().current_schema();
+        for (name, _) in partition {
+            if let Some(id) = idx_schema.field_id_by_name(name)
+                && !field_ids.contains(&id)
+            {
+                field_ids.push(id);
+            }
+        }
+    }
+    scan_index_files(index_table, def.buckets, tasks, keys, &field_ids, &mut opened, |batch| {
+        if capture {
+            captured.push(batch.clone());
+        }
         let files = to_string_array(batch.column_by_name(COL_FILE).ok_or_else(|| unexpected("file_path"))?)?;
         let pos = batch
             .column_by_name(COL_POS)
@@ -1963,7 +2487,8 @@ async fn pointers_from_tasks(
             .ok_or_else(|| unexpected("pos column"))?;
         for i in 0..batch.num_rows() {
             if files.is_valid(i) {
-                out.entry(files.value(i).to_string()).or_default().insert(pos.value(i));
+                let path = crate::pointer_path::resolve_pointer_path(base_location, files.value(i));
+                out.entry(path).or_default().insert(pos.value(i));
                 seen += 1;
                 if max_pointers.is_some_and(|m| seen > m) {
                     overflow = true;
@@ -1974,7 +2499,7 @@ async fn pointers_from_tasks(
         Ok(false)
     })
     .await?;
-    Ok((out, overflow))
+    Ok((out, overflow, opened, capture.then_some(captured)))
 }
 
 /// In-flight index files per lookup. Independent of the host CPU count.
@@ -2005,26 +2530,15 @@ fn bind_key_in(schema: &SchemaRef, keys: &[Datum]) -> Result<BoundPredicate> {
     Reference::new(COL_KEY).is_in(keys.iter().cloned()).bind(schema.clone(), true)
 }
 
-/// Most data files that share one bucket. Tasks with no single bucket id form one group.
-/// A file split into several tasks counts once.
+/// Most data files that share one partition-bucket tuple. Tasks with no `index_key_bucket`
+/// field form one unscoped group. A file split into several tasks counts once.
+#[cfg(feature = "server")]
 pub(crate) fn max_files_in_one_bucket(tasks: &[FileScanTask]) -> usize {
-    let mut counts: HashMap<Option<i32>, HashSet<&str>> = HashMap::new();
+    let mut counts: HashMap<Option<Struct>, HashSet<&str>> = HashMap::new();
     for task in tasks {
-        counts.entry(task_bucket_id(task)).or_default().insert(task.data_file_path());
+        counts.entry(task_partition_key(task)).or_default().insert(task.data_file_path());
     }
     counts.values().map(HashSet::len).max().unwrap_or(0)
-}
-
-fn task_bucket_id(task: &FileScanTask) -> Option<i32> {
-    let partition = task.partition()?;
-    let fields = partition.fields();
-    if fields.len() != 1 {
-        return None;
-    }
-    match fields[0].as_ref().and_then(Literal::as_primitive_literal) {
-        Some(PrimitiveLiteral::Int(id)) => Some(id),
-        _ => None,
-    }
 }
 
 fn task_in_buckets(task: &FileScanTask, buckets: Option<&HashSet<i32>>) -> bool {
@@ -2040,7 +2554,15 @@ fn task_in_buckets(task: &FileScanTask, buckets: Option<&HashSet<i32>>) -> bool 
 /// Read index files with one key set per bucket. `on_batch` returns true to stop.
 /// Files that cannot be placed in a bucket, and every file when `buckets` cannot split
 /// `keys`, share one full predicate and are opened [`INDEX_SCAN_CONCURRENCY`] at a time.
-async fn scan_index_files<F>(index_table: &Table, buckets: u32, tasks: &[FileScanTask], keys: &[Datum], field_ids: &[i32], mut on_batch: F) -> Result<()>
+async fn scan_index_files<F>(
+    index_table: &Table,
+    buckets: u32,
+    tasks: &[FileScanTask],
+    keys: &[Datum],
+    field_ids: &[i32],
+    opened: &mut usize,
+    mut on_batch: F,
+) -> Result<()>
 where
     F: FnMut(RecordBatch) -> Result<bool>,
 {
@@ -2070,11 +2592,13 @@ where
                     selected.push(retarget_task(task, field_ids, &pred)?);
                 }
             }
+            *opened += selected.len();
             if drive_index_read(index_table, selected, &mut on_batch).await? {
                 return Ok(());
             }
             if !unscoped.is_empty() {
                 let pred = bind_key_in(&schema, keys)?;
+                *opened += unscoped.len();
                 read_index_chunks(index_table, &unscoped, field_ids, &pred, &mut on_batch).await?;
             }
             Ok(())
@@ -2082,6 +2606,7 @@ where
         None => {
             let pred = bind_key_in(&schema, keys)?;
             let refs: Vec<&FileScanTask> = tasks.iter().collect();
+            *opened += refs.len();
             read_index_chunks(index_table, &refs, field_ids, &pred, &mut on_batch).await
         }
     }
@@ -2193,6 +2718,17 @@ fn arrow_schema_for(table: &Table, cols: &[String]) -> Result<ArrowSchemaRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unscoped_plan_reads_every_file() {
+        // An empty bucket-id list is the planner's "whole snapshot" signal: `plan_index_tasks`
+        // attaches no `index_key` predicate, so `plan_files` returns every file. A normal key
+        // still names one bucket. The public writer cannot emit a partition struct that is
+        // not a single bucket id; `cold_lookup_plans_one_bucket` is the lookup-versus-scan.
+        assert!(bucket_ids_for_keys(0, &[Datum::string("a@x")]).unwrap().is_empty());
+        let ids = bucket_ids_for_keys(8, &[Datum::string("a@x")]).unwrap();
+        assert_eq!(ids.len(), 1);
+    }
 
     /// The owned key vectors are one per bucket, not one per file. They partition the input.
     #[test]

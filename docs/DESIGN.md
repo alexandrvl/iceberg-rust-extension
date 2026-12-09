@@ -114,6 +114,24 @@ The Iceberg spec has no secondary indexes. A separate table has several advantag
 Puffin sidecar blobs are a poor fit here. They are meant for small per-file statistics, not a large
 distributed key index.
 
+### Standard reader and format compatibility (v2 and v3)
+Base tables managed or updated by `iceberg-index-ext` maintain 100% specification compliance with
+vanilla Iceberg Format Version 2 and Version 3. Standard external query engines (Apache Spark,
+Trino, DuckDB, Flink, Athena) without this crate can read and write the base table with zero
+modifications:
+- **Base manifests are standard:** Data and delete files are written with fully qualified locations.
+  Index rows store `file_path` relative to the base table location when the data file is a strict
+  child of it (other paths stay absolute); readers resolve relative values against the base table
+  location and pass absolute values through unchanged.
+- **Format-aware deletes:** Mutations on v2 base tables produce standard v2 Parquet position delete
+  files (`(file_path, pos)`). Mutations on v3 base tables produce standard v3 Puffin deletion
+  vectors (`deletion-vector-v1`). Vanilla engines read deletes natively.
+- **Isolated index metadata:** The registry, including `synced_snapshot_id`, lives in the base
+  table property `ext.index.<name>`. Unknown properties are ignored by other engines. There is no
+  `source-table-snapshot-id` summary key.
+- **Page and offset indexes:** Index Parquet and compacted base files are written with page
+  statistics so a lookup can skip pages. Split-block Bloom filters are not enabled.
+
 ### Index table `<ns>.<table>__idx_<name>`
 
 | Field | Type | Note |
@@ -129,10 +147,14 @@ distributed key index.
 - **Partition spec:** `bucket(N, index_key)`, with N = 16 by default. A point lookup touches a
   single bucket.
 - **Sort order:** `index_key ASC`. Rows are buffered per bucket and sorted when that bucket is flushed
-  (comparison sort, default 4 MiB of buffered Arrow bytes). Writers open together on the
-  shared-scan path also share a 64 MiB Arrow budget (`INDEX_WRITE_BUFFER_BYTES / N`), so three
-  indexes flush at ~21 MiB each instead of 64 MiB each. A flush that covers the new files is
-  globally ordered by `index_key`. Older files are not assumed to be globally sorted.
+  (comparison sort, default 4 MiB of buffered Arrow bytes). Each index writer keeps at most
+  `index_ring_depth` Parquet writers open (`DEFAULT_INDEX_RING_DEPTH` 4, max 32), one per bucket.
+  A later flush of a bucket whose writer is still open appends to that file. The coldest writer
+  is closed when a new bucket needs a slot. A 64-bucket index does not hold 64 writers. Writers
+  on the same commit share that many open writers and that many in-flight uploads, and they share
+  a 64 MiB Arrow budget (`INDEX_WRITE_BUFFER_BYTES / N`). A flush that covers the new files is
+  globally ordered by `index_key`. Older files are not assumed to be globally sorted. A flush
+  after that bucket's writer was evicted is a new file.
 - **Lookup:** bucket-filtered row selection on the index files (`index_key IN (...)`), pruned by
   manifests and, when the file has a column index, by Iceberg's page selection. It is not a
   `TableScan::to_arrow()` of the index table. A file with no column index is described in §5.3.
@@ -419,9 +441,15 @@ The crate writes:
    catch-up and a later refresh cover them. A commit does not rewrite buckets that already have
    more than `INDEX_BUCKET_FILE_LIMIT` (8) files. Background index compaction does that, at most
    once every 30 seconds and under the table write lock. When the new files are already on disk,
-   each file is opened once and up to two index writers flush at once (`INDEX_WRITE_CONCURRENCY`).
-   Close is one writer at a time. The tap path (rows still in memory) stays sequential and drops
-   the tapped batches after the last index.
+   each file is opened once. Index writers keep at most `index_ring_depth` Parquet files open
+   (default 4, max 32) and append while a bucket's writer is still in that ring. HTTP
+   merge-on-read groups take the table lock before the key lookup so other HTTP writes do not
+   invalidate their delete plan. Other requests can join the waiting group up to its row limit.
+   Append and merge-on-write still plan outside the lock. A commit that finds a newer snapshot
+   retries. Close is one index writer at a time. The tap
+   path (rows still in memory) stays one index writer at a time and drops the tapped batches
+   after the last index. Data compaction that was given a small-file limit does not rewrite a
+   file at or above that size, so a compacted file is not folded back in on the next tick.
 5. **Build the snapshot.** `SnapshotBuilder` writes the data and delete manifests (rewriting any
    delete manifest whose DVs were replaced) and the manifest list (with v3 row lineage). It adds
    summary totals and emits `AddSnapshot` and `SetSnapshotRef(main)` with the requirements
@@ -709,14 +737,17 @@ local filesystem.
 | 3. MoR + commits | snapshot builder, DV/position-delete writer, swap and REST committers, `RowMutator`, SQL DML | `tests/mutate.rs`, `tests/sql.rs` |
 | 4. Maintenance | data/index compaction with remap, expiry, orphan files | `tests/maintenance.rs` |
 | REST | create/lookup/DML/compaction on a real REST catalog (skipped without `ICEBERG_REST_URI`) | `tests/rest_catalog.rs` |
-| Server | optional HTTP key lookup, full-row append / merge-on-read / merge-on-write, index list and refresh, static bearer allowlist. Append and merge-on-read group-commit; a per-table lock serializes `write_rows`. Insert-only MoR skips the data plan when the synced PK index has no pointers. | `tests/server.rs`, write cases in `tests/mutate.rs` |
+| Server | optional HTTP key lookup, full-row append / merge-on-read / merge-on-write, index list and refresh, static bearer allowlist. Append and merge-on-read group-commit; same-table MoR planning and commit are serialized. Insert-only MoR skips the data plan when the synced PK index has no pointers. | `tests/server.rs`, write cases in `tests/mutate.rs` |
 
 The tests cover:
 - lookup compared with a full scan, catch-up, a failed refresh not duplicating entries, and orphan
   index tables
 - deletes on v2 and v3, and the DV merge
-- a writer commit rewrites an index bucket that already has more than 8 files, in that same
-  snapshot, on v2 and v3; a bucket at or under 8 files is not rewritten
+- a writer commit appends index files and does not fold a bucket that already has more than 8
+  files, on v2 and v3 (`tests/mutate.rs` `writer_commit_does_not_fold_over_limit_bucket`).
+  Background `compact_index` rewrites only buckets over that limit and drops dead pointers
+  inside them. `compact_index_dead` rewrites only buckets that contain a dead pointer
+  (`tests/maintenance.rs`)
 - updates, including changes to the indexed column
 - a lagging index
 - conflict retry, and an applied commit that errored not being re-applied
@@ -729,12 +760,16 @@ The tests cover:
 - end-to-end on `apache/iceberg-rest-fixture` (atomic REST multi-table commits, server-side
   conflict, maintenance) on v2 and v3
 
-- lookup I/O: Parquet footer/page-index cache per file path, index-table handle cached per
-  synced snapshot (retried on a fresh load if a compacted index file is gone), the index
-  snapshot's file plan cached the same way (`LookupStats::index_plan_cached`; a lookup then
-  opens only the bucket files the keys hash to), and per-file routing of indexed files to the
-  filtered scan when page-level point reads are estimated to read more bytes than the key column
-  (`IndexedQuery::with_scan_routing`, `scan_routed_files`)
+- lookup I/O: Parquet footer/page-index cache per file path, one index-table handle per index,
+  replaced when the synced snapshot advances (the previous handle is dropped; iceberg 0.11's
+  manifest cache weighs entries with `size_of_val`, so a handle per snapshot is not a 32 MiB
+  cap). A failed read of a compacted file retries on a fresh load. The index snapshot's file
+  plan is cached per `(index, snapshot, partition)` as a single-flight bucket-indexed
+  `IndexSnapshotPlan` with `FIELD_KEY` manifest bounds and dropped with the handle
+  (`LookupStats::index_plan_cached`; high-cardinality distinct keys reuse the same snapshot plan
+  while selecting only the matching buckets and files whose bounds admit those keys), and per-file
+  routing of indexed files to the filtered scan when page-level point reads are estimated to read
+  more bytes than the key column (`IndexedQuery::with_scan_routing`, `scan_routed_files`)
 - base-table plan cache: the unfiltered plan of the latest snapshot is cached per table uuid
   (single-flight on concurrent misses, one table evicted at a time). The key column's manifest
   bounds are loaded lazily, only when a lookup has catch-up candidates. Tasks are rebuilt per lookup with that
@@ -793,15 +828,25 @@ The tests cover:
   are not a ratio. On the read side, `aa = 'a'` (200 hits) AND `id = 8` on 400 rows / 8 files
   probed both indexes and point-read 1 row (`index_us` 10,620, `point_read_us` 487). The same
   shape with the unique column ordered first probed one index. A one-column lookup still probes
-  one index. Shared-scan multi-index writes split a 64 MiB Arrow budget across open writers and
-  overlap at most two Parquet PUTs; close and the tap path stay one writer at a time.
+  one index. Shared-scan multi-index writes split a 64 MiB Arrow budget across open writers.
+  That measurement overlapped at most two Parquet PUTs. The writer now uses a configurable ring
+  (`index_ring_depth`, default 4). Close and the tap path stay one index writer at a time.
 
 ### Still open
+- The code tasks in [`roadmap.md`](../roadmap.md) are in place: bucket pruning at plan time
+  (`index_files_planned` / `index_files_opened`), one index read for a covering projection,
+  idempotent multi-index refresh (`refresh_indexes` plus `ext.index.covered-snapshot-id`),
+  relative pointer paths, and opt-in partition-aligned indexes (`PartitionStrategy::Aligned`,
+  `get_by_keys_in_partition`, `Maintenance::drop_partition`). The load profiles in that file
+  are not built. Bucket-scoped compaction and the shared `index_key_bucket` reader stay
+  (`compact_index`, `compact_index_dead`).
+- `drop_partition` removes the planned data files and the aligned index files for that equality.
+  Delete files that still name a dropped data file are left for a later rewrite. A new partition
+  spec after create fails refresh and asks for a rebuild; lockstep spec evolution is not built.
 - `DELETE` / `UPDATE` still use one index. A wide `AND` point-reads that index's hits and filters
   the other keys afterward.
-- Index refresh stays one index at a time. Each refresh commits the base table's index property,
-  so refreshing siblings together would conflict. Compaction and snapshot expiry of sibling index
-  tables run up to 4 at a time.
+- Compaction and snapshot expiry of sibling index tables run up to 4 at a time.
+  `refresh_indexes` commits every maintained index and the registry in one pass.
 - A cross-column `OR` wider than 4096 index rows scans the planned snapshot. Two cross-column
   `OR` filters in one query do too.
 - The HTTP server does not expose SQL, predicate strings, row delete/update, composite primary keys,
@@ -827,7 +872,7 @@ The tests cover:
 - Manifest bin-pack is off unless `SnapshotBuilder::with_manifest_binpack` is set. When on, it
   packs only a manifest list longer than 30, and only manifests under 1,000 entries that share
   content type and partition spec, and only in groups of two or more.
-- Merge-on-write is never grouped. Two merge-on-read requests in one linger window that share
+- Merge-on-write is never grouped. Two merge-on-read requests in one group that share
   a primary key fail the group (`duplicate primary key`).
 - Point reads still coalesce with the existing 1 MiB reader. Deletes are not buffered across commits.
 - Orphan-file listing for object stores needs a user-supplied `FileLister`. The expire timer
@@ -835,9 +880,10 @@ The tests cover:
 - On-the-fly data compaction is implemented (`server.optimize`, grouped `compact_data_files`,
   one partition per `max_files` pass, layout-scan rewrite, `rewrite_manifests` when a cold plan
   is slow). `optimize_once` inspects `TableHealth` outside the write lock and caches it per
-  snapshot. `expire_interval_ms` runs `expire_snapshots` (and local orphan cleanup) on the writer.
-  `optimize_once` also expires when the base table or an index has more snapshots than
-  `expire_retain_last`.
+  snapshot; a compact/refresh pass then holds the lock for plan + rewrite + commit so it does
+  not 409 behind continuous MoR. `expire_interval_ms` runs `expire_snapshots` (and local orphan
+  cleanup) on the writer. `optimize_once` also expires when the base table or an index has more
+  snapshots than `expire_retain_last`.
   Auto-index from `/query` equality history is implemented (`IndexUse` Active/Shadow/Disabled).
   Default load-test YAML keeps `auto_index: false`; `./run.sh --dynamic-indexes` is the dedicated
   soak. PK / `origin=User` indexes are never auto-disabled. `GET /metrics` is Prometheus text

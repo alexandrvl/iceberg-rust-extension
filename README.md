@@ -51,6 +51,16 @@ let q = IndexedQuery::new(catalog.clone());
 let res = q.get_by_keys(&ident, "email", &[Datum::string("a@x.com")], None).await?;
 
 mgr.refresh_index(&ident, "idx_email").await?; // incremental; rebuilds after rollback/expiry
+mgr.refresh_indexes(&ident).await?; // every maintained index, one registry commit
+
+// Opt-in: partition the index the way the base table is partitioned, then prune by that equality.
+mgr.create_index(&ident, "idx_day", "email", CreateIndexOptions {
+    buckets: 16,
+    strategy: PartitionStrategy::Aligned,
+    ..Default::default()
+}).await?;
+let day = Datum::timestamp_micros(0);
+let _ = q.get_by_keys_in_partition(&ident, "email", &[Datum::string("a@x.com")], None, &[("ts", day.clone())]).await?;
 
 // MoR delete/update. Indexes stay in sync.
 let m = RowMutator::new(catalog.clone(), committer.clone());
@@ -63,6 +73,7 @@ maint.rewrite_manifests(&ident).await?;
 // Optional `optimize.auto_index` may create `auto_<column>` indexes from `/query` history.
 // `expire_interval_ms` expires snapshots (and local orphans) on the writer.
 maint.compact_index(&ident, "idx_email").await?;
+maint.drop_partition(&ident, "ts", day).await?; // aligned index files for that equality; no Parquet rewrite
 // Unreferenced files older than 3 days, in the base and index tables (local paths; implement
 // `FileLister` for object stores, since `FileIO` cannot list in iceberg 0.11).
 maint.remove_orphan_files(&ident, &LocalFileLister, OrphanOptions::default()).await?;
@@ -97,10 +108,14 @@ first and intersects when that side is wide. One `OR` across indexed columns uni
 ### HTTP server
 
 `iceberg-rest-server` (feature `server`) answers key lookups and full-row writes for tables named
-in a YAML file. It does not create the table. Indexes are created with
+in a YAML file. It does not create the table. `server.log_level` (default `info`, or
+`ICEBERG_LOG_LEVEL`) sets this process's log level. Other crates stay at `warn`, and `RUST_LOG`
+is not read. Indexes are created with
 `POST /v1/tables/{ns}/{table}/indexes`, or with `IndexManager` / SQL. Appends and merge-on-read writes to one
 table can share a commit when `group_commit_linger_ms` is non-zero (default 0).
-`group_commit_max_batch_rows` defaults to 50000. Merge-on-write stays one request per commit. See
+`group_commit_max_batch_rows` defaults to 50000. `index_ring_depth` (default 4, max 32) is how many
+index Parquet uploads run at once; slots are reused, so this is not one writer per bucket.
+Merge-on-write stays one request per commit. See
 [docs/REST_SERVICE_GUIDE.md](docs/REST_SERVICE_GUIDE.md) and [config.example.yaml](config.example.yaml).
 
 ```sh

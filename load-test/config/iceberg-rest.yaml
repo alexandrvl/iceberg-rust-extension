@@ -1,23 +1,26 @@
 server:
   listen: "0.0.0.0:8080"
-  workers: 16
+  log_level: error             # error | warn | info | debug | trace. ICEBERG_LOG_LEVEL overrides.
+  workers: 2
   request_timeout_secs: 120
   max_json_bytes: 33554432
   max_rows: 10000
-  group_commit_linger_ms: 20
+  group_commit_linger_ms: 20  # a waiting MoR group also coalesces while the preceding write runs
   group_commit_max_batch_rows: 50000
+  index_ring_depth: 3        # in-flight index Parquet uploads; slots are reused, max 32
   optimize:
     enabled: true
-    interval_ms: 5000
-    cooldown_ms: 2000
-    min_files_with_deletes: 8
-    min_delete_files: 8
-    max_files_per_pass: 8
+    interval_ms: 3000
+    cooldown_ms: 500
+    min_files_with_deletes: 4
+    min_delete_files: 4
+    max_files_per_pass: 16
     small_file_bytes: 33554432
     layout_scan_rate: 0.05
     backoff_conflicts: 3
     auto_index: false              # set ICEBERG_AUTO_INDEX=true with DYNAMIC_INDEXES=1
     rewrite_manifests_plan_us: 10000
+    max_refresh_files: 64
     expire_interval_ms: 30000      # query replicas set ICEBERG_EXPIRE=false
     expire_max_age_ms: 60000
     expire_retain_last: 5

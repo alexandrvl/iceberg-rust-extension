@@ -19,6 +19,7 @@ pub mod manager;
 pub mod mutate;
 pub mod optimize;
 pub mod point_reader;
+mod pointer_path;
 pub mod query;
 mod rebase;
 pub mod registry;
@@ -32,10 +33,10 @@ pub mod snapshot;
 pub mod sql;
 mod tap;
 
-pub use commit::{CatalogSwapCommitter, TableChange, TableCommitter};
+pub use commit::{CatalogSwapCommitter, CommitGuard, CommitPhase, TableChange, TableCommitter};
 pub use maintenance::{
     DataCompaction, DataCompactionOptions, ExpireOptions, ExpireOutcome, FileLister, IndexCompaction, ListedFile, LocalFileLister, Maintenance,
-    ManifestRewrite, OrphanOptions, OrphanOutcome, RewriteOrder,
+    ManifestRewrite, OrphanOptions, OrphanOutcome, PartitionDrop, RewriteOrder,
 };
 pub use manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
 pub use mutate::{MutationOutcome, RowMutator, Selection, WriteMode, WriteOutcome};
@@ -44,4 +45,4 @@ pub use optimize::{
     recommend_index,
 };
 pub use query::{IndexCombine, IndexProbe, IndexedQuery, LookupResult, LookupStats};
-pub use registry::{IncludedColumn, IndexDefinition, IndexOrigin, IndexUse};
+pub use registry::{IncludedColumn, IndexDefinition, IndexOrigin, IndexUse, PartitionSource, PartitionStrategy};

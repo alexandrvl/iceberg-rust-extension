@@ -142,6 +142,7 @@ fn probe(def: IndexDefinition, keys: Vec<Datum>) -> IndexProbe {
         column: def.column.clone(),
         keys,
         def: Some(def),
+        partition: Vec::new(),
     }
 }
 

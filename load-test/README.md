@@ -48,20 +48,23 @@ The soak harness is **Python only** (catalog init, index create, ingest, oracle)
 
 1. **Surrogate Key & Deduplication:**
    * Primary key: `surrogate_key = sha256(eic_code + interval_start + reading_type + value + status)`.
-   * Secondary index: `idx_surrogate_key` on `surrogate_key` (64 buckets).
+   * Secondary index: `idx_surrogate_key` on `surrogate_key` (32 buckets, `strategy=aligned`).
    * Exact retransmissions (same EIC, interval, type, value, **and** status) reuse that key and are suppressed by `MergeOnRead`.
    * A value change or a status flip (`ESTIMATED` ↔ `VALIDATED`) is a **new** surrogate key. MoR cannot find the previous row by the new key.
 2. **Revisions & Deactivation with Secondary Covering Index:**
    * Business key: `interval_id = eic_code + "#" + interval_start + "#" + reading_type` (no value, no status).
-   * Secondary covering index: `idx_interval_id` on `interval_id` with `INCLUDE (surrogate_key, value, status, active)`.
+   * Secondary covering index: `idx_interval_id` on `interval_id` with `INCLUDE (surrogate_key, value, status, active)` (32 buckets, `strategy=aligned`).
    * A successor (value and/or status) looks up `POST /query` by **`interval_id`**, never by the new surrogate key. The value is bumped until the surrogate is one this worker has not emitted: returning to an earlier value and status is the same primary key, and MoR would replace the inactive row. Then it emits:
      - Deactivation: previous `surrogate_key`, previous value/status, `active: false` (MoR updates that PK).
      - Successor: new `surrogate_key`, new value and/or status, `active: true`.
    * If the lookup misses (lagging replica, no covering index yet), the worker still deactivates the last surrogate key it wrote for that interval.
    * Both keys stay in Iceberg; exactly one `active=true` row per `interval_id`.
-3. **Dynamic Random Batching:**
-   * Ingestion batch sizes vary dynamically between **1 and 5,000 records** per HTTP request.
-4. **Post-Test Verification:**
+3. **Day-partitioned base table (format v2):**
+   * `meter_readings` is Iceberg format-version **2**, partitioned by `days(interval_start)` (`interval_start_day`).
+   * Aligned indexes copy that partition layout so compact/rewrite stay partition-scoped.
+4. **Dynamic Random Batching:**
+   * Ingestion batch sizes vary dynamically between **250 and 4,000** records per HTTP request.
+5. **Post-Test Verification:**
    * Data files are rewritten during ingest by the writer's `server.optimize` loop. The runner does not call Trino `EXECUTE optimize` (it races that loop and writes files with no page index).
    * Compares Trino SQL results against the accounting oracle to ensure zero data loss.
    * Cross-checks point lookups between the REST server secondary index and Trino SQL for bit-for-bit parity.
@@ -76,12 +79,12 @@ that file or be overridden by `load-test/loadtest.env` / the environment.
 
 | YAML path | Env override | Default | Description |
 |---|---|---|---|
-| `table.*` / `indexes` | — | see YAML | Namespace, schema, operator indexes |
+| `table.*` / `indexes` | — | see YAML | Namespace, schema (v2), `days(interval_start)` partition, aligned indexes |
 | `soak.duration` | `LOAD_TEST_DURATION` | `3h` | Test run duration (`30s`, `15m`, `1h`, `3h`) |
 | `soak.customers` | `SIMULATED_CUSTOMERS` | `1000000` | Size of the smart meter customer pool |
-| `soak.concurrency` | `CONCURRENCY` | `8` | Concurrent async HTTP ingestion workers |
-| `soak.min_batch_size` | `MIN_BATCH_SIZE` | `1` | Minimum batch size per HTTP POST |
-| `soak.max_batch_size` | `MAX_BATCH_SIZE` | `5000` | Maximum batch size per HTTP POST |
+| `soak.concurrency` | `CONCURRENCY` | `6` | Concurrent async HTTP ingestion workers |
+| `soak.min_batch_size` | `MIN_BATCH_SIZE` | `250` | Minimum batch size per HTTP POST |
+| `soak.max_batch_size` | `MAX_BATCH_SIZE` | `4000` | Maximum batch size per HTTP POST |
 | `soak.duplicate_rate` | `DUPLICATE_RATE` | `0.05` | Exact duplicate re-transmissions |
 | `soak.revision_rate` | `REVISION_RATE` | `0.03` | Value revisions / status updates |
 | — | `REST_QUERY_REPLICAS` | `3` | Query replicas behind nginx (default `./run.sh`) |

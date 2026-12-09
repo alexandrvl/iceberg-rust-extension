@@ -57,7 +57,7 @@ use crate::commit::TableCommitter;
 use crate::manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
 use crate::mutate::{RowFilter, RowMutator, Selection, UpdateFn};
 use crate::query::{IndexCombine, IndexProbe, IndexedQuery, LookupStats};
-use crate::registry::{self, IndexDefinition};
+use crate::registry::{self, IndexDefinition, PartitionStrategy};
 
 /// Name marker of index tables, hidden from listings.
 const INDEX_TABLE_MARKER: &str = "__idx_";
@@ -544,7 +544,8 @@ fn plan_lookup(table: &Table, indexes: &BTreeMap<String, IndexDefinition>, filte
         }
     }
     if cross.len() == 1 {
-        let (i, probes) = cross.pop().unwrap();
+        let (i, mut probes) = cross.pop().unwrap();
+        attach_partition(schema, &mut probes, filters);
         return Some(PlannedLookup {
             combine: IndexCombine::Or,
             probes,
@@ -565,11 +566,39 @@ fn plan_lookup(table: &Table, indexes: &BTreeMap<String, IndexDefinition>, filte
     if probes.is_empty() {
         None
     } else {
+        attach_partition(schema, &mut probes, filters);
         Some(PlannedLookup {
             combine: IndexCombine::And,
             probes,
             served,
         })
+    }
+}
+
+/// Single equalities on aligned partition sources prune index manifests.
+/// A range or a multi-value `IN` is left off the probe, so every partition is read.
+fn attach_partition(schema: &Schema, probes: &mut [IndexProbe], filters: &[Expr]) {
+    for probe in probes.iter_mut() {
+        let Some(def) = probe.def.as_ref() else { continue };
+        if def.strategy != PartitionStrategy::Aligned {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for src in &def.partition_sources {
+            if src.name == probe.column || !seen.insert(src.name.as_str()) {
+                continue;
+            }
+            let Some(field) = schema.field_by_id(src.field_id) else { continue };
+            let Type::Primitive(ty) = field.field_type.as_ref() else { continue };
+            for filter in filters {
+                if let Some(keys) = keys_from_filter(filter, &src.name, ty)
+                    && keys.len() == 1
+                {
+                    probe.partition.push((src.name.clone(), keys[0].clone()));
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -588,6 +617,7 @@ fn single_probe(schema: &Schema, indexes: &BTreeMap<String, IndexDefinition>, fi
                 column: def.column.clone(),
                 keys,
                 def: Some(def.clone()),
+                partition: Vec::new(),
             });
         }
     }

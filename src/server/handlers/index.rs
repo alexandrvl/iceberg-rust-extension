@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::invalid;
-use crate::manager::{CreateIndexOptions, DEFAULT_BUCKETS, IndexManager, RefreshOutcome};
-use crate::registry::{IndexOrigin, IndexUse};
+use crate::manager::{CreateIndexOptions, DEFAULT_BUCKETS, RefreshOutcome};
+use crate::registry::{IndexOrigin, IndexUse, PartitionStrategy};
 
 use super::super::state::AppState;
 use super::ApiError;
@@ -21,6 +21,9 @@ struct CreateIndexBody {
     buckets: Option<u32>,
     #[serde(default)]
     included: Vec<String>,
+    /// `global` (default) or `aligned`.
+    #[serde(default)]
+    strategy: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,10 +56,16 @@ pub async fn create(
     if body.name.is_empty() || body.column.is_empty() {
         return Err(invalid("name and column are required").into());
     }
+    let strategy = match body.strategy.as_deref() {
+        None | Some("global") => PartitionStrategy::Global,
+        Some("aligned") => PartitionStrategy::Aligned,
+        Some(other) => return Err(invalid(format!("unknown partition strategy {other}")).into()),
+    };
     let ident = super::ident(&ns, &table)?;
     let key = format!("{ns}.{table}");
     let _gate = state.write_locks.acquire(&key).await;
-    let def = IndexManager::new(state.catalog.clone())
+    let def = state
+        .index_manager()
         .create_index(
             &ident,
             &body.name,
@@ -64,6 +73,7 @@ pub async fn create(
             CreateIndexOptions {
                 buckets: body.buckets.unwrap_or(DEFAULT_BUCKETS),
                 included: body.included,
+                strategy,
                 ..Default::default()
             },
         )
@@ -83,7 +93,7 @@ pub async fn list(State(state): State<Arc<AppState>>, Path((ns, table)): Path<(S
     let ident = super::ident(&ns, &table)?;
     let loaded = state.catalog.load_table(&ident).await?;
     let current = loaded.metadata().current_snapshot_id();
-    let defs = IndexManager::new(state.catalog.clone()).list_indexes(&ident).await?;
+    let defs = state.index_manager().list_indexes(&ident).await?;
     let indexes = defs
         .into_iter()
         .map(|def| IndexInfo {
@@ -101,11 +111,12 @@ pub async fn list(State(state): State<Arc<AppState>>, Path((ns, table)): Path<(S
 
 pub async fn refresh(State(state): State<Arc<AppState>>, Path((ns, table)): Path<(String, String)>) -> std::result::Result<Json<Value>, ApiError> {
     let ident = super::ident(&ns, &table)?;
-    let mgr = IndexManager::new(state.catalog.clone());
+    let mgr = state.index_manager();
     let defs = mgr.list_indexes(&ident).await?;
+    let mut refreshed: std::collections::HashMap<String, RefreshOutcome> = mgr.refresh_indexes(&ident).await?.into_iter().collect();
     let mut indexes = Vec::with_capacity(defs.len());
     for def in defs {
-        let outcome = mgr.refresh_index(&ident, &def.name).await?;
+        let outcome = refreshed.remove(&def.name).unwrap_or(RefreshOutcome::UpToDate);
         let (status, files, entries) = match outcome {
             RefreshOutcome::UpToDate => ("up_to_date", None, None),
             RefreshOutcome::Incremental { files, entries } => ("incremental", Some(files), Some(entries)),

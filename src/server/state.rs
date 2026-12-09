@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, Result, TableIdent};
 
-use crate::commit::TableCommitter;
+use crate::commit::{CommitPhase, TableCommitter};
 use crate::maintenance::{INDEX_BUCKET_FILE_LIMIT, Maintenance};
-use crate::manager::{CreateIndexOptions, IndexManager};
+use crate::manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
 use crate::mutate::RowMutator;
 use crate::optimize::{IndexCostPolicy, OptimizeAction, TableHealth, TableHealthCache, collect_file_costs, decide, recommend_index};
 use crate::query::IndexedQuery;
@@ -17,7 +17,7 @@ use crate::registry::{self, IndexDefinition, IndexOrigin, IndexUse};
 use crate::schema;
 
 use super::config::ServerConfig;
-use super::group::{TableWriteLocks, WriteGroups};
+use super::group::{COMMIT_SCOPE, LockingCommitter, TableWriteLocks, WriteGroups, with_commit_table};
 use super::metrics::FlightRing;
 
 /// Catalog, committer, and the allowlist for one process.
@@ -34,6 +34,8 @@ pub struct AppState {
     optimizer: IndexCompactor,
     last_optimize: Mutex<HashMap<String, Instant>>,
     last_index_compact: Mutex<HashMap<String, Instant>>,
+    /// When the flight window first crossed the stale-pointer rate. Cleared when the rate drops.
+    stale_high_since: Mutex<HashMap<String, Instant>>,
     health_cache: TableHealthCache,
     auto_index: Mutex<AutoIndexTracker>,
 }
@@ -42,13 +44,14 @@ impl AppState {
     /// Build state around an already opened catalog. Tests use this with `MemoryCatalog`.
     /// Does not start the optimizer loop; call [`spawn_optimizer`] or [`optimize_once`].
     pub fn new(catalog: Arc<dyn Catalog>, committer: Arc<dyn TableCommitter>, config: ServerConfig) -> Self {
-        let query = IndexedQuery::new(catalog.clone());
-        let mutator = RowMutator::new(catalog.clone(), committer.clone());
         let write_locks = TableWriteLocks::default();
+        let committer = Arc::new(LockingCommitter::new(committer, write_locks.clone()));
+        let query = IndexedQuery::new(catalog.clone());
+        let mutator = RowMutator::new(catalog.clone(), committer.clone()).with_index_ring_depth(config.server.index_ring_depth);
         let groups = WriteGroups::new(
             config.server.group_commit_linger_ms,
             config.server.group_commit_max_batch_rows,
-            write_locks.clone(),
+            committer.clone(),
         );
         Self {
             catalog,
@@ -63,6 +66,7 @@ impl AppState {
             optimizer: IndexCompactor::default(),
             last_optimize: Mutex::new(HashMap::new()),
             last_index_compact: Mutex::new(HashMap::new()),
+            stale_high_since: Mutex::new(HashMap::new()),
             health_cache: TableHealthCache::default(),
             auto_index: Mutex::new(AutoIndexTracker::default()),
         }
@@ -75,6 +79,14 @@ impl AppState {
         spawn_optimizer(Arc::clone(&state));
         spawn_expire(Arc::clone(&state));
         Ok(state)
+    }
+
+    pub(crate) fn index_manager(&self) -> IndexManager {
+        IndexManager::new(Arc::clone(&self.catalog)).with_index_ring_depth(self.config.server.index_ring_depth)
+    }
+
+    pub(crate) fn maintenance(&self) -> Maintenance {
+        Maintenance::new(Arc::clone(&self.catalog), Arc::clone(&self.committer)).with_index_ring_depth(self.config.server.index_ring_depth)
     }
 }
 
@@ -122,15 +134,24 @@ impl IndexCompactor {
             false
         }
     }
+
+    fn is_running(&self, key: &str) -> bool {
+        self.jobs.lock().unwrap().get(key).is_some_and(|job| job.running)
+    }
 }
 
 /// Minimum gap between background index rewrites of one table.
 const INDEX_COMPACT_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// Skip-path dead sweep: at least this many recent queries, and at least this share of them
+/// saw a stale pointer, for [`INDEX_COMPACT_COOLDOWN`].
+const STALE_SWEEP_MIN_QUERIES: u32 = 4;
+const STALE_SWEEP_RATE: f64 = 0.5;
+
 /// After a successful write, compact in the background when a cached index plan already
 /// shows a bucket over [`INDEX_BUCKET_FILE_LIMIT`]. Does not plan files and does not wait.
-/// At most once per [`INDEX_COMPACT_COOLDOWN`], and under the table write lock so it cannot
-/// commit between a writer's plan and its commit.
+/// At most once per [`INDEX_COMPACT_COOLDOWN`]. Holds the table lock for plan + rewrite +
+/// commit so a concurrent MoR write cannot invalidate the snapshot mid-pass.
 pub(crate) fn schedule_index_compaction(state: &Arc<AppState>, table: &Table, ident: &TableIdent) {
     let uuid = table.metadata().uuid().to_string();
     let over = state.query.cached_index_bucket_over(&uuid, INDEX_BUCKET_FILE_LIMIT) || state.mutator.cached_index_bucket_over(&uuid, INDEX_BUCKET_FILE_LIMIT);
@@ -154,26 +175,33 @@ pub(crate) fn schedule_index_compaction(state: &Arc<AppState>, table: &Table, id
     let state = Arc::clone(state);
     let ident = ident.clone();
     tokio::spawn(async move {
-        let _gate = state.write_locks.acquire(&key).await;
-        loop {
-            let maint = Maintenance::new(Arc::clone(&state.catalog), Arc::clone(&state.committer));
-            let started = Instant::now();
-            match maint.compact_indexes(&ident).await {
-                Ok(_) => {
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    state.metrics.record_index_compact(&key, true, duration_ms);
-                    tracing::info!(table = %ident, duration_ms, "compacted indexes");
+        with_commit_table(key.clone(), async {
+            // Same lock MoR holds for lookup→commit. Plan under it or every pass 409s.
+            let _guard = state.committer.acquire_commit_guard(CommitPhase::Rebase).await;
+            loop {
+                let maint = state.maintenance();
+                let started = Instant::now();
+                match maint.compact_indexes(&ident).await {
+                    Ok(out) => {
+                        let duration_ms = started.elapsed().as_millis() as u64;
+                        let rewritten: u64 = out.values().map(|c| c.files_rewritten as u64).sum();
+                        let kept: u64 = out.values().map(|c| c.files_kept as u64).sum();
+                        state.metrics.record_index_compact(&key, true, duration_ms);
+                        state.metrics.record_index_compact_files(&key, rewritten, kept);
+                        tracing::info!(table = %ident, duration_ms, files_rewritten = rewritten, files_kept = kept, "compacted indexes");
+                    }
+                    Err(e) => {
+                        let duration_ms = started.elapsed().as_millis() as u64;
+                        state.metrics.record_index_compact(&key, false, duration_ms);
+                        tracing::warn!("background index compaction of {ident} failed: {e}");
+                    }
                 }
-                Err(e) => {
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    state.metrics.record_index_compact(&key, false, duration_ms);
-                    tracing::warn!("background index compaction of {ident} failed: {e}");
+                if !state.compactor.again(&key) {
+                    break;
                 }
             }
-            if !state.compactor.again(&key) {
-                break;
-            }
-        }
+        })
+        .await;
     });
 }
 
@@ -229,8 +257,9 @@ fn table_ident(key: &str) -> Option<TableIdent> {
     Some(TableIdent::new(NamespaceIdent::new(ns.to_string()), name.to_string()))
 }
 
-/// Inspect outside the write lock. Acquire the lock only for a compact, manifest rewrite,
-/// or auto-index tick. Compact-first: auto-index only runs when [`decide`] returns Skip.
+/// Inspect outside the write lock. When a compact or refresh is due, the locked pass holds
+/// the table mutex for plan + rewrite + commit. Compact-first: auto-index only runs when
+/// [`decide`] returns Skip.
 pub async fn optimize_once(state: &Arc<AppState>, ident: &TableIdent) -> Result<OptimizeAction> {
     expire_if_snapshot_count_high(state, ident).await?;
     let key = ident.to_string();
@@ -246,15 +275,15 @@ pub async fn optimize_once(state: &Arc<AppState>, ident: &TableIdent) -> Result<
     let health = state.health_cache.get_or_inspect(&table, policy.small_file_bytes).await?;
     let flight = state.metrics.window(&key);
     let action = decide(&health, &policy, &flight);
-    let needs_lock = !matches!(action, OptimizeAction::Skip) || state.config.server.optimize.auto_index;
+    let refresh_due = capped_refresh_due(state, ident, &table, &flight).await?;
+    let needs_lock = !matches!(action, OptimizeAction::Skip) || state.config.server.optimize.auto_index || dead_sweep_due(state, &key, &flight) || refresh_due;
     if !needs_lock {
         state.metrics.record_optimize(&key, true, true, 0, 0);
         return Ok(OptimizeAction::Skip);
     }
-    let (_gate, lock_wait_us) = state.write_locks.acquire_timed(&key).await;
-    let lock_wait_ms = lock_wait_us / 1000;
     let started = Instant::now();
-    let out = optimize_locked(state, ident, &key, cooldown, lock_wait_ms).await;
+    let (out, lock_wait_us) = with_commit_table(key.clone(), optimize_locked(state, ident, &key, cooldown)).await;
+    let lock_wait_ms = lock_wait_us / 1000;
     let duration_ms = started.elapsed().as_millis() as u64;
     match &out {
         Ok(OptimizeAction::Skip) => state.metrics.record_optimize(&key, true, true, duration_ms, lock_wait_ms),
@@ -264,7 +293,10 @@ pub async fn optimize_once(state: &Arc<AppState>, ident: &TableIdent) -> Result<
     out
 }
 
-async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, cooldown: Duration, lock_wait_ms: u64) -> Result<OptimizeAction> {
+async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, cooldown: Duration) -> Result<OptimizeAction> {
+    // Wait for any in-flight MoR/append commit, then load fresh metadata. Planning a
+    // compact against a snapshot that another local writer is about to replace always 409s.
+    let _guard = state.committer.acquire_commit_guard(CommitPhase::Rebase).await;
     if cooldown > Duration::ZERO {
         let last = state.last_optimize.lock().unwrap().get(key).copied();
         if last.is_some_and(|t| t.elapsed() < cooldown) {
@@ -279,7 +311,7 @@ async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, c
     match action.clone() {
         OptimizeAction::CompactData(opts) => {
             refresh_lagging(state, ident, health.snapshot_id).await?;
-            let maint = Maintenance::new(Arc::clone(&state.catalog), Arc::clone(&state.committer));
+            let maint = state.maintenance();
             let compact = maint.compact_data_files(ident, opts).await?;
             state.last_optimize.lock().unwrap().insert(key.to_string(), Instant::now());
             if compact.files_removed > 0 {
@@ -289,14 +321,14 @@ async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, c
                     files_added = compact.files_added,
                     delete_files_removed = compact.delete_files_removed,
                     rows = compact.rows,
-                    lock_wait_ms,
+                    lock_wait_ms = COMMIT_SCOPE.try_with(|scope| scope.wait_us.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0) / 1000,
                     "optimized table"
                 );
             }
             Ok(action)
         }
         OptimizeAction::RewriteManifests => {
-            let maint = Maintenance::new(Arc::clone(&state.catalog), Arc::clone(&state.committer));
+            let maint = state.maintenance();
             let packed = maint.rewrite_manifests(ident).await?;
             state.last_optimize.lock().unwrap().insert(key.to_string(), Instant::now());
             if packed.committed {
@@ -310,12 +342,80 @@ async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, c
             Ok(action)
         }
         OptimizeAction::Skip => {
+            if dead_sweep_due(state, key, &flight) && !state.compactor.is_running(key) {
+                sweep_dead_indexes(state, ident, key).await?;
+            }
+            if capped_refresh_due(state, ident, &table, &flight).await? {
+                refresh_capped(state, ident).await?;
+            }
             if state.config.server.optimize.auto_index {
                 auto_index_tick(state, ident, key, &table, &health, &flight).await?;
             }
             Ok(action)
         }
     }
+}
+
+/// True when the stale-pointer rate has stayed at or above [`STALE_SWEEP_RATE`] for
+/// [`INDEX_COMPACT_COOLDOWN`], and a file-count fold is not in its cooldown or running.
+fn dead_sweep_due(state: &AppState, key: &str, flight: &crate::optimize::FlightWindow) -> bool {
+    if !state.config.server.optimize.enabled {
+        return false;
+    }
+    let high = flight.queries >= STALE_SWEEP_MIN_QUERIES && flight.stale_query_rate() >= STALE_SWEEP_RATE;
+    let mut since = state.stale_high_since.lock().unwrap();
+    if !high {
+        since.remove(key);
+        return false;
+    }
+    let started = since.entry(key.to_string()).or_insert_with(Instant::now);
+    if started.elapsed() < INDEX_COMPACT_COOLDOWN {
+        return false;
+    }
+    if state.compactor.is_running(key) {
+        return false;
+    }
+    !state
+        .last_index_compact
+        .lock()
+        .unwrap()
+        .get(key)
+        .is_some_and(|t| t.elapsed() < INDEX_COMPACT_COOLDOWN)
+}
+
+/// Dead-pointer sweep for every maintained index. Does not fold thin buckets that are still live.
+async fn sweep_dead_indexes(state: &AppState, ident: &TableIdent, key: &str) -> Result<()> {
+    state.stale_high_since.lock().unwrap().remove(key);
+    state.last_index_compact.lock().unwrap().insert(key.to_string(), Instant::now());
+    let maint = state.maintenance();
+    let names: Vec<String> = state
+        .index_manager()
+        .list_indexes(ident)
+        .await?
+        .into_iter()
+        .filter(|d| d.is_maintained())
+        .map(|d| d.name)
+        .collect();
+    let started = Instant::now();
+    let mut rewritten = 0u64;
+    let mut kept = 0u64;
+    for name in names {
+        match maint.compact_index_dead(ident, &name).await {
+            Ok(stats) => {
+                rewritten += stats.files_rewritten as u64;
+                kept += stats.files_kept as u64;
+            }
+            Err(e) => {
+                state.metrics.record_index_compact(key, false, started.elapsed().as_millis() as u64);
+                return Err(e);
+            }
+        }
+    }
+    let duration_ms = started.elapsed().as_millis() as u64;
+    state.metrics.record_index_compact(key, true, duration_ms);
+    state.metrics.record_index_compact_files(key, rewritten, kept);
+    tracing::info!(table = %ident, duration_ms, files_rewritten = rewritten, files_kept = kept, "swept dead index pointers");
+    Ok(())
 }
 
 /// Expire when the base table or an index has more snapshots than `expire_retain_last`
@@ -373,18 +473,20 @@ fn snapshots_exceed(table: &Table, retain: usize, older_than_ms: Option<i64>) ->
 pub async fn expire_once(state: &Arc<AppState>, ident: &TableIdent) -> Result<()> {
     let key = ident.to_string();
     let opt = &state.config.server.optimize;
-    let _gate = state.write_locks.acquire(&key).await;
-    let maint = Maintenance::new(Arc::clone(&state.catalog), Arc::clone(&state.committer));
+    let maint = state.maintenance();
     let older_than_ms = expire_cutoff_ms(opt.expire_max_age_ms);
-    let out = maint
-        .expire_snapshots(
-            ident,
-            crate::ExpireOptions {
-                older_than_ms,
-                retain_last: opt.expire_retain_last,
-            },
-        )
-        .await?;
+    let out = {
+        let _gate = state.write_locks.acquire(&key).await;
+        maint
+            .expire_snapshots(
+                ident,
+                crate::ExpireOptions {
+                    older_than_ms,
+                    retain_last: opt.expire_retain_last,
+                },
+            )
+            .await?
+    };
     tracing::info!(table = %ident, base_expired = out.base_expired, index_expired = out.index_expired, "expired snapshots");
     if let Some(age) = opt.orphan_max_age_ms.filter(|n| *n > 0)
         && state.config.catalog.storage.kind == super::config::StorageKind::Local
@@ -436,11 +538,59 @@ async fn refresh_lagging(state: &Arc<AppState>, ident: &TableIdent, snapshot_id:
     let Some(current) = snapshot_id else {
         return Ok(());
     };
-    let mgr = IndexManager::new(Arc::clone(&state.catalog));
-    for def in mgr.list_indexes(ident).await? {
-        if def.is_maintained() && def.synced_snapshot_id != Some(current) {
-            mgr.refresh_index(ident, &def.name).await?;
+    let mgr = state.index_manager();
+    let behind = mgr
+        .list_indexes(ident)
+        .await?
+        .into_iter()
+        .any(|def| def.is_maintained() && def.synced_snapshot_id != Some(current));
+    if behind {
+        mgr.refresh_indexes(ident).await?;
+    }
+    Ok(())
+}
+
+/// True when the skip path should refresh every maintained index.
+/// The lag must be a whole snapshot of at most `max_refresh_files` data files.
+/// Query replicas (`optimize.enabled` false, including `ICEBERG_OPTIMIZE=false`) stay idle.
+async fn capped_refresh_due(state: &AppState, ident: &TableIdent, table: &Table, flight: &crate::optimize::FlightWindow) -> Result<bool> {
+    if !state.config.server.optimize.enabled {
+        return Ok(false);
+    }
+    if flight.queries_with_catchup == 0 {
+        return Ok(false);
+    }
+    let current = table.metadata().current_snapshot_id();
+    let mgr = state.index_manager();
+    let behind: Vec<_> = mgr
+        .list_indexes(ident)
+        .await?
+        .into_iter()
+        .filter(|def| def.is_maintained() && def.synced_snapshot_id != current)
+        .collect();
+    if behind.is_empty() {
+        return Ok(false);
+    }
+    let mut uncovered = 0usize;
+    for def in &behind {
+        uncovered = uncovered.max(crate::manager::uncovered_data_files(table, def).await?);
+    }
+    let cap = state.config.server.optimize.max_refresh_files;
+    if uncovered == 0 || uncovered > cap {
+        if uncovered > cap {
+            tracing::info!(table = %ident, uncovered, cap, "index lag exceeds the automatic refresh cap; leaving it to query catch-up");
         }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+async fn refresh_capped(state: &Arc<AppState>, ident: &TableIdent) -> Result<()> {
+    let mgr = state.index_manager();
+    let outcomes = mgr.refresh_indexes(ident).await?;
+    let refreshed = outcomes.iter().filter(|(_, outcome)| !matches!(outcome, RefreshOutcome::UpToDate)).count();
+    if refreshed > 0 {
+        tracing::info!(table = %ident, indexes = refreshed, "refreshed lagging indexes");
     }
     Ok(())
 }
@@ -480,7 +630,7 @@ async fn auto_index_tick(
         return Ok(());
     }
     let protected = protected_columns(state, key);
-    let mgr = IndexManager::new(Arc::clone(&state.catalog));
+    let mgr = state.index_manager();
     let defs = mgr.list_indexes(ident).await?;
     for def in &defs {
         if def.origin != IndexOrigin::Auto {

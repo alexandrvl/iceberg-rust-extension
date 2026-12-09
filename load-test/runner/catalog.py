@@ -65,6 +65,33 @@ def iceberg_schema(columns: list[dict[str, Any]]) -> dict[str, Any]:
     return {"type": "struct", "fields": fields}
 
 
+def _field_ids_by_name(columns: list[dict[str, Any]]) -> dict[str, int]:
+    ids: dict[str, int] = {}
+    for i, col in enumerate(columns, start=1):
+        ids[str(col["name"])] = int(col.get("id") or i)
+    return ids
+
+
+def iceberg_partition_spec(columns: list[dict[str, Any]], partition: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Build an Iceberg REST partition-spec from YAML `table.partition` entries."""
+    if not partition:
+        return None
+    ids = _field_ids_by_name(columns)
+    fields = []
+    for i, part in enumerate(partition, start=1000):
+        source = str(part["source"])
+        source_id = ids[source]
+        fields.append(
+            {
+                "source-id": source_id,
+                "field-id": int(part.get("field_id") or i),
+                "name": str(part["name"]),
+                "transform": str(part["transform"]).strip().lower(),
+            }
+        )
+    return {"spec-id": 0, "fields": fields}
+
+
 async def _exists(session: aiohttp.ClientSession, url: str, token: str) -> bool:
     async with session.get(url, headers=_headers(token), timeout=aiohttp.ClientTimeout(total=15)) as resp:
         if resp.status == 404:
@@ -104,13 +131,22 @@ async def ensure_table(session: aiohttp.ClientSession, cfg: dict[str, Any], toke
     if await _exists(session, url, token):
         print(f"Table `{ns}.{name}` already exists.")
         return
-    print(f"Creating table `{ns}.{name}` (format-version={cfg['format_version']})...")
-    payload = {
+    props = {"format-version": str(cfg["format_version"])}
+    for key, value in (cfg.get("properties") or {}).items():
+        props[str(key)] = str(value)
+    partition_spec = iceberg_partition_spec(cfg["schema"], cfg.get("partition") or [])
+    print(
+        f"Creating table `{ns}.{name}` (format-version={cfg['format_version']}"
+        f", partition_fields={len(partition_spec['fields']) if partition_spec else 0})..."
+    )
+    payload: dict[str, Any] = {
         "name": name,
         "schema": iceberg_schema(cfg["schema"]),
         "stage-create": False,
-        "properties": {"format-version": str(cfg["format_version"])},
+        "properties": props,
     }
+    if partition_spec is not None:
+        payload["partition-spec"] = partition_spec
     async with session.post(
         f"{root}/namespaces/{ns}/tables",
         json=payload,
