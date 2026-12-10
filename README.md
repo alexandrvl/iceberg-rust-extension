@@ -174,16 +174,22 @@ For the full design, the upstream facts it relies on, and the phase status, see
 
 ## Status and limitations
 
-Phases 1–4 are implemented. The integration tests run on `MemoryCatalog` with the local
-filesystem; `tests/rest_catalog.rs` runs against a real REST catalog when `ICEBERG_REST_URI` is set
-(see the file header for the `apache/iceberg-rest-fixture` Docker command). Equality deletes are
-applied on the index path too (point reads, lookups, and mutation targets). Still open:
-- cross-checking the deletion vectors with Spark and iceberg-java
-- the indexed scan has a single output partition
+Phases 1–4, the REST server with on-the-fly table optimization, and black-box load testing are
+implemented. Integration tests run on `MemoryCatalog` with local storage; `tests/rest_catalog.rs`
+runs against an active Iceberg REST catalog when `ICEBERG_REST_URI` is set. Lookups and point mutations
+support format versions 2 and 3, including deletion vectors (Puffin DVs), position deletes, and
+equality deletes. Indexed scans in DataFusion run multi-partitioned (`target_partitions`), pushing
+down early-exit limits. Parquet writer properties (`write.parquet.*`) are configurable across
+both base and index tables (see [docs/DESIGN.md](docs/DESIGN.md)).
 
-Encrypted tables are rejected.
+Still open:
+- Cross-checking generated Puffin deletion vectors directly against Apache Spark and `iceberg-java` readers.
+- Native multi-table committers for PostgreSQL (`SqlCatalog`), AWS Glue (`GlueCatalog`), and Hive Metastore (`HmsCatalog`); production multi-table transactions currently require an Iceberg REST catalog (see [docs/CATALOG_SUPPORT_IMPROVEMENTS.md](docs/CATALOG_SUPPORT_IMPROVEMENTS.md)).
+- Automatic lockstep partition spec evolution across base and aligned index tables (a changed partition spec currently requires an index rebuild).
 
-Some internals will be replaced by upstream APIs when they land: #3134 (`TransactionAction`),
+Encrypted tables are rejected across snapshot generation, delete writing, and point reads.
+
+Some internals will be replaced by upstream APIs when they land in `apache/iceberg-rust`: #3134 (`TransactionAction`),
 #2678 / #2203 (RowDelta, DV writer), and #2784 (multi-table commit).
 
 ## Development

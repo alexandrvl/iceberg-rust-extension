@@ -375,3 +375,91 @@ async fn sql_plan_ignores_disabled() {
     assert!(!plan.contains("IndexedIcebergScanExec"), "{plan}");
     assert_eq!(ids(&collect(&s, q).await), vec![7]);
 }
+
+#[tokio::test]
+async fn create_index_with_page_and_row_group_options() {
+    let env = setup().await;
+    append(&env, 0..100, 100).await;
+    let s = session(&env).await;
+    collect(
+        &s,
+        "CREATE INDEX idx_email ON ns.orders (email) WITH (buckets = 4, page_size_bytes = 65536, page_row_limit = 1000, row_group_size_bytes = 4194304, row_group_row_limit = 50000)",
+    )
+    .await;
+
+    let base = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email").unwrap().unwrap();
+    let idx_ident = def.index_ident().unwrap();
+    let idx_table = env.catalog.load_table(&idx_ident).await.unwrap();
+    let props = idx_table.metadata().properties();
+    assert_eq!(props.get("write.parquet.page-size-bytes").map(|s| s.as_str()), Some("65536"));
+    assert_eq!(props.get("write.parquet.page-row-limit").map(|s| s.as_str()), Some("1000"));
+    assert_eq!(props.get("write.parquet.row-group-size-bytes").map(|s| s.as_str()), Some("4194304"));
+    assert_eq!(props.get("write.parquet.row-group-row-limit").map(|s| s.as_str()), Some("50000"));
+}
+
+#[tokio::test]
+async fn create_index_with_invalid_options() {
+    let env = setup().await;
+    let s = session(&env).await;
+
+    let err = s.sql("CREATE INDEX idx_1 ON ns.orders (email) WITH (page_size_bytes = 0)").await.unwrap_err();
+    assert!(err.to_string().contains("page_size_bytes must be greater than 0"), "{err}");
+
+    let err = s.sql("CREATE INDEX idx_2 ON ns.orders (email) WITH (page_row_limit = -5)").await.unwrap_err();
+    assert!(err.to_string().contains("invalid page_row_limit"), "{err}");
+
+    let err = s.sql("CREATE INDEX idx_3 ON ns.orders (email) WITH (unknown_option = 10)").await.unwrap_err();
+    assert!(err.to_string().contains("unsupported index option"), "{err}");
+}
+
+#[tokio::test]
+async fn alter_table_set_tblproperties_and_shorthand() {
+    let env = setup().await;
+    let s = session(&env).await;
+
+    // 1. Standard Iceberg TBLPROPERTIES
+    let df = s
+        .sql(
+            "ALTER TABLE ns.orders SET TBLPROPERTIES (
+                'write.parquet.page-size-bytes' = '65536',
+                'write.parquet.page-row-limit' = '1000',
+                'write.parquet.row-group-size-bytes' = '67108864'
+            )",
+        )
+        .await
+        .unwrap();
+    let batches = df.collect().await.unwrap();
+    assert_eq!(batches[0].num_rows(), 3);
+
+    let tbl = env.catalog.load_table(&env.ident).await.unwrap();
+    let props = tbl.metadata().properties();
+    assert_eq!(props.get("write.parquet.page-size-bytes").map(|s| s.as_str()), Some("65536"));
+    assert_eq!(props.get("write.parquet.page-row-limit").map(|s| s.as_str()), Some("1000"));
+    assert_eq!(props.get("write.parquet.row-group-size-bytes").map(|s| s.as_str()), Some("67108864"));
+
+    // 2. Friendly shorthand PROPERTIES
+    let df2 = s
+        .sql("ALTER TABLE ns.orders SET PROPERTIES (page_size_bytes = 32768, compression_codec = 'snappy')")
+        .await
+        .unwrap();
+    let batches2 = df2.collect().await.unwrap();
+    assert_eq!(batches2[0].num_rows(), 2);
+
+    let tbl2 = env.catalog.load_table(&env.ident).await.unwrap();
+    let props2 = tbl2.metadata().properties();
+    assert_eq!(props2.get("write.parquet.page-size-bytes").map(|s| s.as_str()), Some("32768"));
+    assert_eq!(props2.get("write.parquet.compression-codec").map(|s| s.as_str()), Some("snappy"));
+}
+
+#[tokio::test]
+async fn alter_table_with_invalid_properties() {
+    let env = setup().await;
+    let s = session(&env).await;
+
+    let err = s.sql("ALTER TABLE ns.orders SET PROPERTIES (page_size_bytes = 0)").await.unwrap_err();
+    assert!(err.to_string().contains("page-size-bytes must be greater than 0"), "{err}");
+
+    let err = s.sql("ALTER TABLE ns.orders SET PROPERTIES (compression_codec = 'bogus')").await.unwrap_err();
+    assert!(err.to_string().contains("unsupported compression codec"), "{err}");
+}

@@ -27,7 +27,10 @@ use iceberg::writer::partitioning::fanout_writer::FanoutWriter;
 use iceberg::{Catalog, Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime, TableCommit, TableCreation, TableIdent};
 use parquet::file::properties::WriterProperties;
 
-use crate::arrow_util::{conform, to_string_array};
+use crate::arrow_util::{
+    PROP_PARQUET_COMPRESSION_CODEC, PROP_PARQUET_COMPRESSION_LEVEL, PROP_PARQUET_DICT_SIZE_BYTES, PROP_PARQUET_PAGE_ROW_LIMIT, PROP_PARQUET_PAGE_SIZE_BYTES,
+    PROP_PARQUET_ROW_GROUP_ROW_LIMIT, PROP_PARQUET_ROW_GROUP_SIZE_BYTES, conform, parse_property_usize, to_string_array, writer_properties_builder_for_table,
+};
 use crate::commit::is_conflict;
 use crate::error::{ext, invalid, unexpected};
 use crate::registry::{
@@ -85,20 +88,33 @@ pub(crate) fn index_write_budget(writers: usize) -> usize {
 /// A bucket with this many files or fewer is not rewritten.
 pub const INDEX_BUCKET_FILE_LIMIT: usize = 8;
 
+/// Default Parquet data page size for index tables (64 KiB).
+pub const DEFAULT_INDEX_PAGE_SIZE_BYTES: usize = 64 * 1024;
+/// Default Parquet data page row limit for index tables (1,000 rows).
+pub const DEFAULT_INDEX_PAGE_ROW_LIMIT: usize = 1000;
+/// Default Parquet row group size in bytes for index tables (8 MiB).
+pub const DEFAULT_INDEX_ROW_GROUP_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Options for [`IndexManager::create_index`].
 #[derive(Debug, Clone)]
 pub struct CreateIndexOptions {
     pub buckets: u32,
     /// Top-level primitive columns stored beside the key. Empty keeps definition version 1.
     pub included: Vec<String>,
+    /// Target Parquet data page size in bytes. Default [`DEFAULT_INDEX_PAGE_SIZE_BYTES`].
+    pub page_size_bytes: Option<usize>,
+    /// Target Parquet data page row limit. Default [`DEFAULT_INDEX_PAGE_ROW_LIMIT`].
+    pub page_row_limit: Option<usize>,
+    /// Target Parquet row group size in bytes. Default [`DEFAULT_INDEX_ROW_GROUP_SIZE_BYTES`].
+    pub row_group_size_bytes: Option<usize>,
+    /// Optional limit on the number of rows per row group.
+    pub row_group_row_limit: Option<usize>,
     #[doc(hidden)]
     pub page_index: bool,
     #[doc(hidden)]
     pub flush_bytes: usize,
     #[doc(hidden)]
     pub max_row_group_rows: Option<usize>,
-    #[doc(hidden)]
-    pub page_row_limit: Option<usize>,
     /// Planner/writer mode of the new definition. Default [`IndexUse::Active`].
     pub use_state: IndexUse,
     /// Who created the index. Default [`IndexOrigin::User`] (never auto-disabled).
@@ -112,10 +128,13 @@ impl Default for CreateIndexOptions {
         Self {
             buckets: DEFAULT_BUCKETS,
             included: Vec::new(),
+            page_size_bytes: None,
+            page_row_limit: None,
+            row_group_size_bytes: None,
+            row_group_row_limit: None,
             page_index: true,
             flush_bytes: INDEX_BUCKET_FLUSH_BYTES,
             max_row_group_rows: None,
-            page_row_limit: None,
             use_state: IndexUse::Active,
             origin: IndexOrigin::User,
             strategy: crate::registry::PartitionStrategy::Global,
@@ -126,6 +145,26 @@ impl Default for CreateIndexOptions {
 impl CreateIndexOptions {
     pub fn with_included(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.included = columns.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_page_size_bytes(mut self, bytes: usize) -> Self {
+        self.page_size_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_page_row_limit(mut self, limit: usize) -> Self {
+        self.page_row_limit = Some(limit);
+        self
+    }
+
+    pub fn with_row_group_size_bytes(mut self, bytes: usize) -> Self {
+        self.row_group_size_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_row_group_row_limit(mut self, limit: usize) -> Self {
+        self.row_group_row_limit = Some(limit);
         self
     }
 }
@@ -394,7 +433,16 @@ impl IndexManager {
         let mut def = old.clone();
         def.generation += 1;
         def.index_table = format!("{}__idx_{}_g{}", table.identifier().name(), def.name, def.generation);
-        let entries = self.build_generation(table, &mut def, &CreateIndexOptions::default()).await?;
+        let mut opts = CreateIndexOptions::default();
+        let old_ident = old.index_ident()?;
+        if let Ok(old_table) = self.catalog.load_table(&old_ident).await {
+            let old_props = old_table.metadata().properties();
+            opts.page_size_bytes = parse_property_usize(old_props, PROP_PARQUET_PAGE_SIZE_BYTES);
+            opts.page_row_limit = parse_property_usize(old_props, PROP_PARQUET_PAGE_ROW_LIMIT);
+            opts.row_group_size_bytes = parse_property_usize(old_props, PROP_PARQUET_ROW_GROUP_SIZE_BYTES);
+            opts.row_group_row_limit = parse_property_usize(old_props, PROP_PARQUET_ROW_GROUP_ROW_LIMIT);
+        }
+        let entries = self.build_generation(table, &mut def, &opts).await?;
         self.save_definition(table.identifier(), &def).await?;
         let old_ident = old.index_ident()?;
         if self.catalog.table_exists(&old_ident).await? {
@@ -423,16 +471,44 @@ impl IndexManager {
             })
             .collect::<Result<Vec<_>>>()?;
         let idx_schema = schema::index_schema_with_extras(&key_type, &included, &extras)?;
+        let mut properties = vec![
+            (PROP_BASE_TABLE.to_string(), table.identifier().to_string()),
+            (PROP_INDEX_NAME.to_string(), def.name.clone()),
+            (
+                PROP_PARQUET_PAGE_SIZE_BYTES.to_string(),
+                opts.page_size_bytes.unwrap_or(DEFAULT_INDEX_PAGE_SIZE_BYTES).to_string(),
+            ),
+            (
+                PROP_PARQUET_PAGE_ROW_LIMIT.to_string(),
+                opts.page_row_limit.unwrap_or(DEFAULT_INDEX_PAGE_ROW_LIMIT).to_string(),
+            ),
+            (
+                PROP_PARQUET_ROW_GROUP_SIZE_BYTES.to_string(),
+                opts.row_group_size_bytes.unwrap_or(DEFAULT_INDEX_ROW_GROUP_SIZE_BYTES).to_string(),
+            ),
+        ];
+        if let Some(rows) = opts.row_group_row_limit.or(opts.max_row_group_rows) {
+            properties.push((PROP_PARQUET_ROW_GROUP_ROW_LIMIT.to_string(), rows.to_string()));
+        }
+        let base_props = table.metadata().properties();
+        if let Some(codec) = base_props.get(PROP_PARQUET_COMPRESSION_CODEC) {
+            properties.push((PROP_PARQUET_COMPRESSION_CODEC.to_string(), codec.clone()));
+            if let Some(level) = base_props.get(PROP_PARQUET_COMPRESSION_LEVEL) {
+                properties.push((PROP_PARQUET_COMPRESSION_LEVEL.to_string(), level.clone()));
+            }
+        } else {
+            properties.push((PROP_PARQUET_COMPRESSION_CODEC.to_string(), "zstd".to_string()));
+        }
+        if let Some(dict) = base_props.get(PROP_PARQUET_DICT_SIZE_BYTES) {
+            properties.push((PROP_PARQUET_DICT_SIZE_BYTES.to_string(), dict.clone()));
+        }
         let creation = TableCreation::builder()
             .name(def.index_table.clone())
             .schema(idx_schema.clone())
             .partition_spec(schema::index_partition_spec_with(def.buckets, &def.partition_sources)?)
             .sort_order(schema::index_sort_order(&idx_schema)?)
             .format_version(INDEX_FORMAT_VERSION)
-            .properties([
-                (PROP_BASE_TABLE.to_string(), table.identifier().to_string()),
-                (PROP_INDEX_NAME.to_string(), def.name.clone()),
-            ])
+            .properties(properties)
             .build();
         let ident = def.index_ident()?;
         self.drop_orphan(table, def, &ident).await?;
@@ -484,7 +560,8 @@ impl IndexManager {
             return Err(Error::new(ErrorKind::CatalogCommitConflicts, format!("table {base} snapshot moved")).with_retryable(true));
         }
         let view = commit_once_view(&table)?;
-        let mut action = Transaction::new(&view).update_table_properties();
+        let tx = Transaction::new(&view);
+        let mut action = tx.update_table_properties();
         let mut sets = 0usize;
         for def in defs {
             if let Some(stored) = registry::get_index(table.metadata(), &def.name)?
@@ -500,7 +577,7 @@ impl IndexManager {
         if sets == 0 {
             return Ok(());
         }
-        let tx = action.apply(Transaction::new(&view))?;
+        let tx = action.apply(tx)?;
         let guard = CommitGuard {
             inner: Arc::clone(&self.catalog),
             covered: None,
@@ -854,16 +931,34 @@ impl IndexEntryWriter {
         let idx_arrow: ArrowSchemaRef = Arc::new(schema_to_arrow_schema(&idx_schema)?);
         let spec = index_table.metadata().default_partition_spec().clone();
         let splitter = RecordBatchPartitionSplitter::try_new_with_computed_values(idx_schema.clone(), spec)?;
-        let mut props = WriterProperties::builder().set_statistics_enabled(if opts.page_index {
-            parquet::file::properties::EnabledStatistics::Page
-        } else {
-            parquet::file::properties::EnabledStatistics::None
-        });
-        if let Some(rows) = opts.max_row_group_rows {
+        let mut props = writer_properties_builder_for_table(index_table);
+        let table_props = index_table.metadata().properties();
+        if table_props.get(PROP_PARQUET_PAGE_SIZE_BYTES).is_none() && opts.page_size_bytes.is_none() {
+            props = props.set_data_page_size_limit(DEFAULT_INDEX_PAGE_SIZE_BYTES);
+        }
+        if table_props.get(PROP_PARQUET_PAGE_ROW_LIMIT).is_none() && opts.page_row_limit.is_none() {
+            props = props.set_data_page_row_count_limit(DEFAULT_INDEX_PAGE_ROW_LIMIT);
+            props = props.set_write_batch_size(DEFAULT_INDEX_PAGE_ROW_LIMIT.min(1024));
+        }
+        if table_props.get(PROP_PARQUET_ROW_GROUP_SIZE_BYTES).is_none() && opts.row_group_size_bytes.is_none() {
+            props = props.set_max_row_group_bytes(Some(DEFAULT_INDEX_ROW_GROUP_SIZE_BYTES));
+        }
+
+        if !opts.page_index {
+            props = props.set_statistics_enabled(parquet::file::properties::EnabledStatistics::None);
+        }
+        if let Some(bytes) = opts.row_group_size_bytes {
+            props = props.set_max_row_group_bytes(Some(bytes));
+        }
+        if let Some(rows) = opts.row_group_row_limit.or(opts.max_row_group_rows) {
             props = props.set_max_row_group_row_count(Some(rows));
+        }
+        if let Some(bytes) = opts.page_size_bytes {
+            props = props.set_data_page_size_limit(bytes);
         }
         if let Some(rows) = opts.page_row_limit {
             props = props.set_data_page_row_count_limit(rows);
+            props = props.set_write_batch_size(rows.min(1024));
         }
         let slot = IndexFileSlot {
             schema: idx_schema,

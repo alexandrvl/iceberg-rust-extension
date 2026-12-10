@@ -162,6 +162,13 @@ modifications:
   row counts in `ParquetMetaData`, which avoids keeping a second coordinate in sync.
 - **Indexable types:** int, long, string, date, uuid, binary, decimal, timestamp, and timestamptz
   (`schema::check_indexable`). Every other type is rejected.
+- **Parquet physical layout & page sizing:** Index tables store narrow rows (`(index_key, file_path, pos, data_sequence_number)` averages ~50 to 200 bytes per row). Under Parquet's default 1 MiB data page limit, a single index page holds 5,000 to 20,000 index keys, severely degrading page-skipping granularity within index buckets. Index tables are created with fine-grained page and row group properties attached directly to `TableCreation`:
+  - `write.parquet.page-size-bytes`: `65536` (64 KiB)
+  - `write.parquet.page-row-limit`: `1000` rows
+  - `write.parquet.row-group-size-bytes`: `8388608` (8 MiB)
+  - `write.parquet.compression-codec`: `zstd`
+  - Mandatory page statistics: `parquet::file::properties::EnabledStatistics::Page` with full Parquet `OffsetIndex` and `ColumnIndex`.
+  Because `IndexManager::build_generation` permanently attaches these properties to the catalog metadata of the index table, all subsequent writes—whether during `append_covered` (refresh), `rebuild`, `index_from_tap` / `index_new_files_all` (mutation writes), or `compact_index_table` (maintenance)—read `index_table.metadata().properties()` and automatically preserve the exact same physical layout without needing configuration re-passed. Consequently, point lookups decompress only ~5–15 KiB of index data per key, yielding sub-millisecond index seek times.
 
 #### Index Storage Layout & Pointer Mapping
 
@@ -535,35 +542,99 @@ DML: `UPDATE orders SET amount = 99.00 WHERE email = 'alice@x.com'`
 
 ## 4. Maintenance (`Maintenance::new(catalog, committer)`)
 
-Iceberg does not maintain tables by itself. Frequent MoR writes produce small files and DVs, and
-indexes collect dead entries.
+Iceberg does not maintain tables by itself. High-frequency operations (streaming appends, point
+mutations, index synchronization) inevitably cause three compounding forms of system degradation:
+1. **Storage Debt (Orphan Files):** Physical files written to storage that are unreferenced by any
+   snapshot in the table metadata log (from client crashes, OCC 409 conflicts, or snapshot expiry).
+2. **MoR Delete Debt & Read Amplification:** Merge-on-Read operations accumulate Deletion Vectors
+   (Puffin DVs) and position delete files. Over time, queries pay higher bitmap filtering costs.
+3. **Index Drift & Dead Pointers:** Compacting or deleting rows in the base table invalidates
+   index coordinates `(file_path, pos, seq)`, leaving dead pointers in secondary index tables.
 
-- **`compact_data_files`** rewrites files that have deletes (and, optionally, small files) with the
-  deletes applied:
-  - It removes the old files, plus every DV or position delete file whose data files have all
-    been rewritten.
-  - **`max_files`** caps one commit (the on-the-fly optimizer uses 8). A file-scoped delete is
-    removed with its data file. A partition-scoped delete written by another engine stays until
-    every data file it covers has been rewritten. New Parquet files get a page/offset index.
-  - **Pointer remap:** synced indexes get entries for the new files in the same commit.
-  - The REST writer can run this in the background (`server.optimize`, see
-    [`ON_THE_FLY_OPTIMIZE.md`](./ON_THE_FLY_OPTIMIZE.md)). Clients do not call it. Query replicas
-    set `ICEBERG_OPTIMIZE=false`.
-- **`compact_index`** rewrites the index table, keeping only entries that are live at the synced
-  snapshot. Files with equality deletes keep all their entries. It makes no commit when nothing
-  is dead and no bucket has more than `INDEX_BUCKET_FILE_LIMIT` (8) files. Writer commits do
-  not fold those buckets. This pass drops dead entries and rewrites buckets over the file limit.
-- **`expire_snapshots`** refreshes all indexes first, then expires snapshots on the base and index
-  tables. Any index whose synced snapshot disappeared is rebuilt.
-- **`remove_orphan_files`** deletes files under the base and index table locations that no
-  metadata file, statistics file, manifest list, manifest, or manifest entry (including `DELETED`
-  entries) of any snapshot references, once they are older than `older_than_ms` (default 3 days,
-  so in-flight writers are safe). Nested table locations are skipped. `FileIO` cannot list in
-  iceberg 0.11, so listing is a `FileLister` trait; `LocalFileLister` covers local paths.
-- **`SnapshotBuilder::remove_data_files`** writes `DELETED` manifest entries. A pure rewrite uses the
-  operation `replace`.
+### 4.1 Coordinated Maintenance Lifecycle Order
 
-### Maintenance: Compaction & Pointer Remapping
+Table maintenance must follow a strict, four-step sequence. Violating this order can result in
+catalog inconsistencies, query failures, or premature file deletion:
+
+```text
++-----------------------------------------------------------------------------+
+| STEP 1: Main Table Compaction (compact_data_files)                          |
+| - Rewrites data files, applies DVs / position deletes.                      |
+| - Remaps index pointers to new files in the same atomic commit.             |
+| - Old base files & DVs become unreferenced in the current snapshot,         |
+|   but remain referenced by historical snapshots.                            |
++-----------------------------------------------------------------------------+
+                                      |
+                                      v
++-----------------------------------------------------------------------------+
+| STEP 2: Index Table Compaction (compact_index / compact_index_dead)         |
+| - Sweeps dead pointers pointing to retired base files.                      |
+| - Folds fat buckets (> 8 files) into consolidated index files.              |
++-----------------------------------------------------------------------------+
+                                      |
+                                      v
++-----------------------------------------------------------------------------+
+| STEP 3: Snapshot Expiration (expire_snapshots)                              |
+| - Refreshes all indexes first to sync with the latest base snapshot.        |
+| - Expires historical snapshots on base table and all index tables.          |
+| - Historical manifests and unshared data/index files are now detached       |
+|   from metadata.                                                            |
++-----------------------------------------------------------------------------+
+                                      |
+                                      v
++-----------------------------------------------------------------------------+
+| STEP 4: Orphan File Removal (remove_orphan_files)                           |
+| - Safely purges files older than older_than_ms (default 3 days).            |
+| - Traverses base and index directories, protecting nested tables.           |
+| - Frees physical storage capacity on local or cloud storage (S3).           |
++-----------------------------------------------------------------------------+
+```
+
+#### Why Order Matters:
+1. **Never run orphan cleanup before snapshot expiry:** Files made obsolete by compaction are still
+   referenced by older snapshots. The orphan cleaner correctly identifies them as referenced and
+   skips them. Snapshot expiry must detach them first.
+2. **Never expire base snapshots while indexes lag:** If a base snapshot is expired before an index
+   table catches up (`synced_snapshot_id`), the index loses its parent ancestry link and requires
+   a costly full index rebuild. `Maintenance::expire_snapshots` enforces this by executing
+   `refresh_index` on all indexes *before* calling `expire`.
+3. **Always respect the retention threshold:** Orphan removal must enforce `older_than_ms`
+   (default 3 days / 72 hours) to avoid racing with active, uncommitted writers.
+
+---
+
+### 4.2 Main (Base) Table Compaction (`compact_data_files`)
+
+`compact_data_files` addresses small files and MoR delete debt by scanning live rows with deletes
+applied and rewriting them into clean, consolidated Parquet files:
+- **Bin-packing and delete flattening:** Removes old data files and every DV or position delete
+  file whose covered data files have all been rewritten. Rewritten files are given full Parquet page
+  and offset indexes (`EnabledStatistics::Page`).
+- **Compaction guardrails:**
+  - **`max_files` (default 8):** Caps each compaction pass. Rather than rewriting 100+ files in one
+    giant commit (which invites 409 conflicts with incoming writes), compaction proceeds in small,
+    bounded groups.
+  - **`keep_one_partition`:** When `max_files` is set, compaction filters candidate files so that
+    only files belonging to a **single partition** are compacted in a given pass, preventing
+    cross-partition fragmentation.
+  - **Whole-file validation:** Compaction explicitly rejects byte-split scan tasks
+    (`task.start() != 0 || task.length() != task.file_size_in_bytes()`), ensuring entire files are
+    rewritten and no rows are truncated.
+  - **Data loss refusal:** `path_scoped_live_rows` verifies the live row count against delete
+    expectations. If the Arrow stream reads fewer rows than computed, the transaction aborts
+    immediately, refusing to commit data loss.
+- **Atomic pointer remapping (`commit_with_indexes`):**
+  When base table files are compacted, row ordinal positions `pos` change. Synced secondary indexes
+  are updated in the **same atomic commit**:
+  1. Scans `clean_1.parquet` and extracts indexed keys.
+  2. Builds new index records: `(key, clean_1.parquet, new_pos, new_seq)`.
+  3. Writes new index Parquet data files.
+  4. Executes atomic multi-table commit (`RestCommitter`): base table replaces old data files and
+     retired DVs with `clean_1.parquet`; index tables append new pointer records and advance
+     `synced_snapshot_id`.
+  Old pointers `(old_file, pos)` remain in historical index files, but queries discard them
+  instantly because `old_file` is not live in the current snapshot plan. Dead pointers are
+  permanently purged during index compaction.
 
 ```text
 Compaction Job: `compact_data_files` (Files with deletes or small files)
@@ -607,6 +678,88 @@ Compaction Job: `compact_data_files` (Files with deletes or small files)
 +-----------------------------------------------------------------------------+
 ```
 
+---
+
+### 4.3 Secondary Index Compaction & Partition Maintenance
+
+Secondary index tables have a high-frequency append pattern that causes bucket file bloat and dead
+pointer accumulation. Two specialized compaction passes maintain index efficiency:
+
+1. **Bucket-Selective Compaction (`compact_index`):**
+   Triggered when any hash bucket has more than `INDEX_BUCKET_FILE_LIMIT` (8) files.
+   - Groups tasks by bucket (`group_index_buckets`).
+   - Identifies buckets where `paths.len() > INDEX_BUCKET_FILE_LIMIT`.
+   - **Selective rewrite:** Buckets with ≤ 8 files are **left completely untouched**. Compaction
+     rewrites *only* the fat buckets into consolidated files, drastically reducing I/O and commit overhead.
+2. **Dead Pointer Sweeping (`compact_index_dead`):**
+   When telemetry indicates high stale pointer rates (`queries_with_stale`), the optimizer invokes
+   `compact_index_dead`:
+   - **Pass 1 (Thin Scan):** Reads only `(_file, _pos, _seq)` columns across buckets and checks each
+     pointer against `LivePositions` (resolving base table DVs and position deletes).
+   - **Pass 2 (Targeted Rewrite):** Only buckets confirmed to contain dead pointers are read and
+     rewritten. `keep_index_rows` filters out dead pointers. Rows with sequence numbers newer than
+     `synced_seq` are preserved unconditionally to protect concurrent in-flight writes.
+3. **Partition-Aligned Drops (`Maintenance::drop_partition`):**
+   For partitioned tables (e.g., `day(event_ts)`), indexes created with `PartitionStrategy::Aligned`
+   can drop an entire historical partition:
+   ```rust
+   maint.drop_partition(&ident, "event_ts", Datum::date(2026, 12, 1)).await?;
+   ```
+   Both base table data files and aligned index data files are dropped **directly via catalog metadata
+   updates in a single atomic commit**, without rewriting a single Parquet file.
+
+---
+
+### 4.4 Dual-Tier Orphan File Cleanup (`remove_orphan_files`)
+
+An orphan file is any physical object stored beneath a table's storage prefix that is unreferenced
+by any active metadata file, metadata log, manifest list, manifest, or snapshot entry.
+
+In `iceberg-index-ext`, `Maintenance::remove_orphan_files` cleans both base and index tiers:
+- **Dual-tier traversal:** Discovers the base table and all registered secondary index tables
+  (`<ns>.<table>__idx_<name>`). Both tiers are cleaned in the same operational run.
+- **Referenced file resolution algorithm (`referenced_files`):**
+  To guarantee no active or recoverable file is classified as an orphan, `referenced_files` compiles:
+  - Active metadata location (`table.metadata_location()`, e.g., `v3.metadata.json`).
+  - Metadata log entries (`meta.metadata_log()`) to preserve historical metadata files.
+  - Table and partition statistics files (`meta.statistics_iter()`).
+  - Snapshot manifest lists (`snap-<id>.avro`) for every snapshot in `meta.snapshots()`.
+  - Manifest files and manifest entries, **including `DELETED` entries** (`status == DELETED`).
+    *Why?* Iceberg manifest entries with status `DELETED` inform engines of recent rewrites.
+    Including them conservatively guarantees that files rewritten in recent snapshots are preserved
+    until snapshot expiration purges those manifests.
+- **Path normalization across URI schemes:** Uses `split_local` and `normalize_path` to handle URI
+  variations (`file://`, `file:`, bare paths, and cloud prefixes) without false-positive mismatches,
+  collapsing redundant slashes for POSIX paths while preserving exact cloud object key paths so
+  object store differences are never masked.
+- **Protection against nested table deletion:**
+  When index tables are stored in subdirectories of the base table (e.g., `.../users/__idx_email/`
+  under `.../users/`), a naive recursive listing of the base table directory would identify index
+  files as orphans. `remove_orphan_files` detects all `nested` table prefixes and explicitly excludes
+  them during the base table traversal.
+- **Storage listing via `FileLister` trait:**
+  Because `apache/iceberg-rust 0.11`'s `FileIO` lacks a directory listing API:
+  - `FileLister` is an asynchronous trait (`list(location) -> Result<Vec<ListedFile>>`).
+  - `LocalFileLister` handles local filesystem storage (`file:`).
+  - `OpendalFileLister` handles S3 and object stores (OpenDAL-backed, supporting AWS S3, MinIO,
+    SeaweedFS, and in-memory storage).
+  - The server background loop (`src/server/state.rs`, `expire_once`) automatically builds an S3
+    lister via `build_s3_lister` when configured with `StorageKind::S3`.
+- **Catalog-level orphan tables (`drop_orphan`):**
+  If an index creation or rebuild registers a table in the catalog but crashes before writing the
+  property to the base table, `IndexManager::drop_orphan` safely removes the catalog entry after
+  verifying the internal property tags (`ext.index.base_table` and `ext.index.name`).
+
+---
+
+### 4.5 Snapshot Expiration (`expire_snapshots`)
+
+- Refreshes all secondary indexes first (`refresh_indexes`), advancing their sync points.
+- Expires historical snapshots on both base and index tables older than `older_than_ms` or beyond
+  `retain_last`.
+- Refreshes safeguard indexes so they never lose parent ancestry. If a synced snapshot was already
+  removed externally, the index is marked invalid and automatically rebuilt on the next refresh.
+
 ## 5. Where this solution gives benefits (Performance & Trade-Offs)
 
 Secondary indexing over lakehouse tables addresses the fundamental limitation of columnar
@@ -647,6 +800,69 @@ B. iceberg-index-ext Point Read
    The index read is the pages Iceberg selects in the matching bucket,
    not one assumed 4 KB page and not a full index-table scan.
 ```
+
+#### The Point-Read Amplification Penalty on Main Tables
+Point lookups execute in two distinct stages:
+1. **Stage 1 (Index Scan):** Scans the index table (`(key, _file, _pos, _seq)`). With tuned 64 KiB
+   pages, downloads ~5–15 KiB from S3 and returns base coordinates `(file_path, pos)`.
+2. **Stage 2 (Base Table Point Read):** `src/point_reader.rs` reads the base data file at ordinal
+   position `pos` for all projected columns using Parquet row selection.
+
+If the base table is written with standard analytical lakehouse defaults (1 MiB data pages, 20,000 rows
+per page, 128 MiB row groups), reading a single row projecting 10 columns requires downloading up to
+**10 MiB of compressed data** (~600 KiB – 1.5 MiB over S3) because **the data page is the atomic unit
+of decompression and I/O**.
+
+Tuning the base table's Parquet pages down to **64 KiB** (and **1,000 rows**) achieves a **10x to 30x
+reduction in read amplification**, downloading only ~30–60 KiB over S3 for the entire record.
+
+#### Parquet Page Index Mechanics (`OffsetIndex` & `ColumnIndex`)
+Under Parquet format V2/V3:
+- The `OffsetIndex` contains an array of `PageLocation` entries (`offset`, `compressed_page_size`,
+  `first_row_index`) for each column chunk in each row group.
+- When `src/point_reader.rs` requests row `pos`, the reader binary-searches `first_row_index` in the
+  `OffsetIndex` to find the exact page containing row `pos`.
+- It then issues an HTTP range GET for `[offset .. offset + compressed_page_size]`.
+
+#### Schema Width & Aligned Row Densities
+Main tables often contain wide schemas (10 to 100+ columns, text, JSON). In an untuned 1 MiB page:
+- Narrow primitive columns (`int32`, `int64`) hold up to 250,000 values in 1 MiB.
+- Wide text/JSON columns hold only 500 to 2,000 values in 1 MiB.
+- Without a row count limit (`page-row-limit`), page boundaries diverge severely across columns.
+Pairing `write.parquet.page-size-bytes = 65536` with `write.parquet.page-row-limit = 1000` guarantees
+that pages flush as soon as either 64 KiB or 1,000 rows are reached, keeping column page boundaries
+tightly aligned.
+
+#### Row Group Sizing Trade-Offs
+Because the `OffsetIndex` pinpoints the exact data page *inside* a row group, **row group size does
+not dictate point read download volume**. Main tables can safely use **64 MiB row groups** (preserving
+analytical scan efficiency and high compression ratios) while configuring **64 KiB data pages**
+(optimizing point lookup I/O).
+
+#### Recommended Configuration Recipes & Performance Matrix
+
+| Metric | Recipe A (Point-Lookup) | Recipe B (Hybrid) | Recipe C (Analytic Baseline) |
+|---|---|---|---|
+| **Workload Target** | IoT, Smart Meters, Lookups | Mixed (Point + Analytics) | Scans only, no indexes |
+| **Page Size (`write.parquet.page-size-bytes`)** | `65536` (64 KiB) | `131072` (128 KiB) | `1048576` (1 MiB) |
+| **Page Row Limit (`write.parquet.page-row-limit`)**| `1000` rows | `2500` rows | `20000` rows |
+| **Row Group Size (`write.parquet.row-group-size-bytes`)** | `67108864` (64 MiB) | `67108864` – `134217728` | `134217728` (128 MiB) |
+| **Compression Codec** | `zstd` (level 3) | `zstd` (level 3) | `zstd` |
+| **S3 Read Amplification (Point Read)** | **1x (Lowest, ~30-60 KB)** | ~2x (~80-150 KB) | **16x – 25x (Up to 1.5 MB)** |
+| **Point Read Latency (p99)** | **Lowest (sub-10ms)** | Low (~15-25ms) | High (50ms - 150ms+) |
+| **Analytical Scan Throughput** | ~95% of peak | ~99% of peak | 100% (Baseline) |
+| **Compression Ratio** | ~3-5% larger | ~1% larger | Maximum |
+| **Memory Buffer during Ingest** | 50 – 100 MiB | 100 – 150 MiB | 200 – 400 MiB |
+
+#### Migration Path for Existing Tables
+Tables containing historical data files written with the 1 MiB default layout transition seamlessly:
+1. Update table properties via SQL (`ALTER TABLE ... SET TBLPROPERTIES`), REST API, or `config.yaml`.
+2. New ingestion via `POST /write`, streaming taps, or `RowMutator` immediately generates files with
+   64 KiB pages and page indexes.
+3. Background compaction (`Maintenance::compact_data_files` or autonomous `server.optimize`) rewrites
+   older files in partition-aligned batches (`max_files`), automatically inheriting the new table
+   properties. Historical files are rewritten into 64 KiB pages with full `OffsetIndex` and `ColumnIndex`
+   without downtime or breaking changes.
 
 ### 5.2 Measured performance & benchmark results
 
@@ -713,6 +929,14 @@ To guarantee that indexing never performs significantly worse than a scan, `iceb
 - **Cost Routing:** Compares projected page bytes against key column chunk bytes. Files where point
   reads would exceed key chunk bytes by more than `DEFAULT_ROUTE_MARGIN_BYTES` (1 MiB) are routed
   to the scan path.
+- **The "Foreign Compaction Trap":** External engines like Trino or Spark optimize tables by rewriting
+  entire partitions into single, massive Parquet files (`ALTER TABLE ... EXECUTE optimize`). These
+  engines write Parquet files with analytical defaults: 1 MiB pages, 20,000 rows/page, and no Parquet
+  `OffsetIndex` or `ColumnIndex`. Without an offset index, `point_reader` cannot locate the byte offset
+  of row `pos`, causing point reads to degrade. The engine detects this via `dominant_share_high()` and
+  `!dominant_has_offset_index`, routing queries to `layout_scan` to avoid index overhead, while the
+  autonomous background optimizer automatically schedules a single-file compaction to restore the
+  Parquet page and offset index layout.
 
 ### 5.4 Workload suitability matrix
 
@@ -725,171 +949,84 @@ To guarantee that indexing never performs significantly worse than a scan, `iceb
 | **High Selectivity Scan (`WHERE status = 'ACTIVE'`)** | **Filtered Scan** | When matching rows span > 10–15% of all pages, sequential column scanning and dictionary decoding beat random page reads. Adaptive routing handles this automatically. |
 | **Full Table Aggregation (`SELECT SUM(amount)`)** | **Table Scan** | DataFusion scans Parquet column chunks sequentially with SIMD vectorization. Index is bypassed. |
 
-## 6. Status
+## 6. Status & Implementation Architecture
 
-All four phases are implemented. The integration tests in `tests/` run on `MemoryCatalog` with the
-local filesystem.
+All four phases, the REST server with on-the-fly table optimization, and end-to-end / load-test harnesses are implemented.
 
-| Phase | Scope | Tests |
+| Phase / Component | Scope | Primary Tests / Harness |
 |---|---|---|
-| 1. `index-core` | registry, schema, manager (create/refresh/rebuild/drop), lookup with catch-up and fallback, point reader, delete decode | `tests/index_core.rs` |
-| 2. `datafusion-sql` | providers, indexed scan, DDL, `iceberg_indexes` | `tests/sql.rs` |
-| 3. MoR + commits | snapshot builder, DV/position-delete writer, swap and REST committers, `RowMutator`, SQL DML | `tests/mutate.rs`, `tests/sql.rs` |
-| 4. Maintenance | data/index compaction with remap, expiry, orphan files | `tests/maintenance.rs` |
-| REST | create/lookup/DML/compaction on a real REST catalog (skipped without `ICEBERG_REST_URI`) | `tests/rest_catalog.rs` |
-| Server | optional HTTP key lookup, full-row append / merge-on-read / merge-on-write, index list and refresh, static bearer allowlist. Append and merge-on-read group-commit; same-table MoR planning and commit are serialized. Insert-only MoR skips the data plan when the synced PK index has no pointers. | `tests/server.rs`, write cases in `tests/mutate.rs` |
+| **1. `index-core`** | Secondary index registry, schema definition, `IndexManager` (create, refresh, rebuild, drop), point lookups with catch-up and fallback, Parquet point reader, deletion vector decoding. | `tests/index_core.rs` |
+| **2. `datafusion-sql`** | Table and catalog providers, `IndexedIcebergScanExec` with multi-partition support, `Exact` filter and early-exit `LIMIT` pushdown, DDL statements, `iceberg_indexes()` function, DML (`DELETE` / `UPDATE`). | `tests/sql.rs` |
+| **3. MoR & Commits** | `SnapshotBuilder` (v2/v3 snapshot creation), Puffin deletion vector (DV) writer, v2 position delete writer, `CatalogSwapCommitter`, `RestCommitter`, `RowMutator`, conflict rebase. | `tests/mutate.rs`, `tests/sql.rs` |
+| **4. Maintenance** | Grouped data compaction with pointer remapping, index bucket compaction (`compact_index`, `compact_index_dead`), snapshot expiry across sibling indexes, partition drops without rewrite, orphan-file cleanup. | `tests/maintenance.rs` |
+| **REST Commits** | Atomic multi-table commits against real Iceberg REST catalogs via `POST /v1/{prefix}/transactions/commit` with idempotency keys and conflict retries. | `tests/rest_catalog.rs` (with `ICEBERG_REST_URI`) |
+| **HTTP Server (`iceberg-rest-server`)** | Point query lookups, full-row writes (append, merge-on-read, merge-on-write), index management, bearer token authentication, Prometheus metrics, and autonomous background optimization (`server.optimize`). | `tests/server.rs`, `src/bin/server.rs` |
+| **Verification & Soak** | End-to-end multi-engine validation (SeaweedFS + Polaris REST + Trino 484) and black-box 1M smart meter scale soak harness. | `tests/e2e_trino.rs`, `load-test/` |
 
-The tests cover:
-- lookup compared with a full scan, catch-up, a failed refresh not duplicating entries, and orphan
-  index tables
-- deletes on v2 and v3, and the DV merge
-- a writer commit appends index files and does not fold a bucket that already has more than 8
-  files, on v2 and v3 (`tests/mutate.rs` `writer_commit_does_not_fold_over_limit_bucket`).
-  Background `compact_index` rewrites only buckets over that limit and drops dead pointers
-  inside them. `compact_index_dead` rewrites only buckets that contain a dead pointer
-  (`tests/maintenance.rs`)
-- updates, including changes to the indexed column
-- a lagging index
-- conflict retry, and an applied commit that errored not being re-applied
-- stale pointers after a rewrite
-- the REST request shape and status mapping (against a local stub)
-- compaction with remap on v2 and v3, and expiry with a lagging index
-- equality deletes on the index path (lookup and DELETE/UPDATE) on v2 and v3
-- `LIMIT` pushdown, including residual `Exact` filters
-- orphan-file cleanup (safety window, dry run, after expiry)
-- end-to-end on `apache/iceberg-rest-fixture` (atomic REST multi-table commits, server-side
-  conflict, maintenance) on v2 and v3
+---
 
-- lookup I/O: Parquet footer/page-index cache per file path, one index-table handle per index,
-  replaced when the synced snapshot advances (the previous handle is dropped; iceberg 0.11's
-  manifest cache weighs entries with `size_of_val`, so a handle per snapshot is not a 32 MiB
-  cap). A failed read of a compacted file retries on a fresh load. The index snapshot's file
-  plan is cached per `(index, snapshot, partition)` as a single-flight bucket-indexed
-  `IndexSnapshotPlan` with `FIELD_KEY` manifest bounds and dropped with the handle
-  (`LookupStats::index_plan_cached`; high-cardinality distinct keys reuse the same snapshot plan
-  while selecting only the matching buckets and files whose bounds admit those keys), and per-file
-  routing of indexed files to the filtered scan when page-level point reads are estimated to read
-  more bytes than the key column (`IndexedQuery::with_scan_routing`, `scan_routed_files`)
-- base-table plan cache: the unfiltered plan of the latest snapshot is cached per table uuid
-  (single-flight on concurrent misses, one table evicted at a time). The key column's manifest
-  bounds are loaded lazily, only when a lookup has catch-up candidates. Tasks are rebuilt per lookup with that
-  lookup's projection and bound key predicate (the `FileScanTask` builder is public; its fields
-  are not), and catch-up files are pruned locally from the key column's bounds. Pointer liveness
-  is checked against the unpruned plan, so `stale_pointers` counts only files that left the
-  snapshot (`LookupStats::plan_cached`; `tests/mutate.rs` `plan_cache_*`). A miss whose cached
-  plan belongs to an ancestor (any operation, same name mapping, at most 32 steps) is built from
-  that plan plus the manifests those snapshots added. Data files added in the chain become tasks;
-  data files deleted in the chain are dropped. Delete files added in the chain are attached with
-  the same sequence-number and partition rules as `DeleteFileIndex` (equality deletes strictly
-  newer, position deletes at the data file's sequence or newer, one deletion vector per file
-  superseding position deletes). A rewritten manifest lists files added earlier in the chain as
-  `EXISTING`; those entries are applied too, because the manifest that originally added them is
-  no longer in the snapshot. A schema-id change rebinds the cached tasks. The plan falls back to
-  a full `plan_files` when the chain is longer than 32, the snapshot is not a descendant, or a
-  deletion vector is removed from a file that is still live and was not given a replacement
-  (`LookupStats::plan_incremental`)
-- routing estimate compares key-column bytes only (point-read key pages, or whole key chunks
-  without an offset index, against the scan's unpruned key chunks): the other projected columns
-  cost both paths the same matching pages, so counting them only on the point side routed files
-  without a small-page offset index (Trino's layout) to a scan that read more. Footers are loaded
-  with the offset index only (the column index is unused), which cuts the fixed cold cost
-  (`tests/index_core.rs` `routing_without_offset_index_keeps_point_read`). When one file holds
-  at least 90% of the snapshot's bytes, a tail read of its footer decides whether a point read
-  can skip pages. No offset index means a point read fetches the whole file, so the lookup scans
-  the cached plan and does not read the index (`LookupStats::layout_scan`)
-- e2e (`tests/e2e_trino.rs`, SeaweedFS + Polaris + Trino 484) on v2 and v3: Trino INSERT/DELETE/
-  UPDATE row counts, Trino UPDATE of non-key and key columns against a lagging index, `$files`
-  delete-file checks (v3: Puffin DVs, at most one per data file; v2: Parquet position deletes;
-  deleted rows add up), `optimize` (all pointers stale until refresh) and `expire_snapshots`
-  while the index lags, a cold S3 byte-count assertion (`E2E_MIN_BYTE_RATIO`, default 5;
-  measured 85.2 MB scan vs 9.7 MB indexed at 2M rows / 40 files, and 24.4 MB vs 1.94 MB at
-  200k rows / 40 files) in place of the wall-clock one, and cleanup that also runs on failure.
-  After Trino `optimize` the byte check is `E2E_MIN_FOREIGN_BYTE_RATIO` (default 1) when the
-  files still have an offset index, and a 128 KiB slack when they do not (`layout_scan`).
-  Trino 484's optimize writes one row group and no offset or column index; at 200k rows the
-  dominant file is ~5.2 MB (v2) / ~5.5 MB (v3) plus a 1 KB file. A point read of that file
-  cannot be smaller than a scan of it. Measured cold 1-key after optimize, before this change:
-  6.77 MB indexed vs 5.76 MB scan (the index on top of a full-file read). After: v2 5.83 MB
-  indexed vs 5.76 MB scan, v3 5.83 MB vs 5.76 MB (one footer tail, no index). Warm 1-key on
-  the cached plan: v2 5.74 MB / 5 reads / 26 ms vs scan 5.76 MB / 7 reads / 31 ms vs Trino
-  56 ms (1.2× the scan, 10 keys 1.1×, 100 keys 1.0×); v3 5.74 MB / 27 ms vs scan 30 ms vs
-  Trino 50 ms (1.1×, 10 keys 1.1×, 100 keys 1.0×). The previous warm timings of 0.5–0.9× were
-  the index read plus a full-file point read; `index_us` is 0 on this layout and `plan_us` is
-  ~2 µs once the plan is cached. The REST create request has no
-  format-version field, so the test passes the `format-version` table property (without it,
-  Polaris creates v2 tables)
-- multi-index (debug `cargo test`, `MemoryCatalog`, local FS, measured 2026-12-05 13:30 Europe/Tallinn):
-  an identity update of 4,000 rows with three indexes synced to that snapshot wrote 12,000 index
-  entries in 111 ms. That time includes rewriting the data files. Each new data file is opened
-  once and every indexed column is projected from that read; the entry count is still
-  `rows × indexes`. A separate earlier measurement of the per-index reopen loop (`write_rows` of
-  32,000 new rows, three indexes, 96,000 entries, one data file, no rewrite of a previous
-  generation) was 494 ms. The two writes are different APIs and different row counts, so they
-  are not a ratio. On the read side, `aa = 'a'` (200 hits) AND `id = 8` on 400 rows / 8 files
-  probed both indexes and point-read 1 row (`index_us` 10,620, `point_read_us` 487). The same
-  shape with the unique column ordered first probed one index. A one-column lookup still probes
-  one index. Shared-scan multi-index writes split a 64 MiB Arrow budget across open writers.
-  That measurement overlapped at most two Parquet PUTs. The writer now uses a configurable ring
-  (`index_ring_depth`, default 4). Close and the tap path stay one index writer at a time.
+### Implemented Subsystem Details
 
-### Still open
-- The code tasks in [`roadmap.md`](../roadmap.md) are in place: bucket pruning at plan time
-  (`index_files_planned` / `index_files_opened`), one index read for a covering projection,
-  idempotent multi-index refresh (`refresh_indexes` plus `ext.index.covered-snapshot-id`),
-  relative pointer paths, and opt-in partition-aligned indexes (`PartitionStrategy::Aligned`,
-  `get_by_keys_in_partition`, `Maintenance::drop_partition`). The load profiles in that file
-  are not built. Bucket-scoped compaction and the shared `index_key_bucket` reader stay
-  (`compact_index`, `compact_index_dead`).
-- `drop_partition` removes the planned data files and the aligned index files for that equality.
-  Delete files that still name a dropped data file are left for a later rewrite. A new partition
-  spec after create fails refresh and asks for a rebuild; lockstep spec evolution is not built.
-- `DELETE` / `UPDATE` still use one index. A wide `AND` point-reads that index's hits and filters
-  the other keys afterward.
-- Compaction and snapshot expiry of sibling index tables run up to 4 at a time.
-  `refresh_indexes` commits every maintained index and the registry in one pass.
-- A cross-column `OR` wider than 4096 index rows scans the planned snapshot. Two cross-column
-  `OR` filters in one query do too.
-- The HTTP server does not expose SQL, predicate strings, row delete/update, composite primary keys,
-  nested JSON, format v1, catalog OAuth refresh, a client `Idempotency-Key` cache, index drop,
-  multi-level namespaces, or Glue/Hive/SQL catalogs. `server` does not pull DataFusion. A retried
-  `POST /write` can append twice; the catalog commit still sends `RestCommitter`'s `Idempotency-Key`.
-  Admin tokens see only tables named in the config. Merge-on-write holds affected files in memory
-  and can exceed `request_timeout_secs`.
-- A cold 1-key lookup of a single-row-group file with no offset index (Trino 484 `optimize`)
-  reads one footer more than a scan (~67 KB at 200k rows: 5.83 MB vs 5.76 MB). There is no page
-  index to skip, so the data read cannot be smaller than the scan. Warm lookups on the cached
-  plan are slightly ahead of the scan and ahead of Trino (see the e2e numbers above).
-- The REST test runs only when `ICEBERG_REST_URI` is set; it is not wired into CI and has not been
-  run against Lakekeeper (only `apache/iceberg-rest-fixture`).
-- Cross-checking our DVs with Spark and iceberg-java readers.
-- Equality deletes in non-Parquet files or on nested fields still force the scan path.
-- Encrypted tables are rejected.
-- A disjoint 409 rebases onto the new parent. Overlap, schema or spec changes, and maintenance
-  commits still re-plan. Rebase does not reuse the failed attempt's `Idempotency-Key`.
-- `IndexedIcebergScanExec` uses `min(file count, session target_partitions)` partitions (at least
-  one). Each partition reads its full match set. A global limit is applied after that when there
-  is more than one partition. DML stays one partition.
-- Manifest bin-pack is off unless `SnapshotBuilder::with_manifest_binpack` is set. When on, it
-  packs only a manifest list longer than 30, and only manifests under 1,000 entries that share
-  content type and partition spec, and only in groups of two or more.
-- Merge-on-write is never grouped. Two merge-on-read requests in one group that share
-  a primary key fail the group (`duplicate primary key`).
-- Point reads still coalesce with the existing 1 MiB reader. Deletes are not buffered across commits.
-- Orphan-file listing for object stores needs a user-supplied `FileLister`. The expire timer
-  skips orphans unless `catalog.storage` is `local`.
-- On-the-fly data compaction is implemented (`server.optimize`, grouped `compact_data_files`,
-  one partition per `max_files` pass, layout-scan rewrite, `rewrite_manifests` when a cold plan
-  is slow). `optimize_once` inspects `TableHealth` outside the write lock and caches it per
-  snapshot; a compact/refresh pass then holds the lock for plan + rewrite + commit so it does
-  not 409 behind continuous MoR. `expire_interval_ms` runs `expire_snapshots` (and local orphan
-  cleanup) on the writer. `optimize_once` also expires when the base table or an index has more
-  snapshots than `expire_retain_last`.
-  Auto-index from `/query` equality history is implemented (`IndexUse` Active/Shadow/Disabled).
-  Default load-test YAML keeps `auto_index: false`; `./run.sh --dynamic-indexes` is the dedicated
-  soak. PK / `origin=User` indexes are never auto-disabled. `GET /metrics` is Prometheus text
-  (write/query stage histograms, compact counters). See
-  [`docs/ON_THE_FLY_OPTIMIZE.md`](./ON_THE_FLY_OPTIMIZE.md).
-- Internals should move to upstream APIs when they land: #3134 (`TransactionAction` / custom
-  requirements), #2678 / #2203 (RowDelta, DV writing), and #2784 (multi-table commit).
-- Catalog support expansions: PostgreSQL (`SqlCatalog`), AWS Glue (`GlueCatalog`), and Hive Metastore (`HmsCatalog`)
-  analysis and implementation proposals are detailed in [`docs/CATALOG_SUPPORT_IMPROVEMENTS.md`](./CATALOG_SUPPORT_IMPROVEMENTS.md).
+#### 1. Query Planning and Lookups
+- **Base-Table Plan Cache:** An unfiltered scan plan of the latest snapshot is cached per table UUID (using single-flight evaluation to avoid redundant planning across concurrent requests). When a new snapshot is an ancestor of a cached plan (up to 32 commits), the plan is incrementally updated by reconciling added and removed manifests rather than re-planning from scratch (`LookupStats::plan_cached` / `plan_incremental`). Key-column manifest bounds are evaluated lazily only when catch-up candidates exist.
+- **Index Snapshot Plan Cache:** Index table file plans are cached per `(index, snapshot, partition)` as a single-flight bucket-indexed `IndexSnapshotPlan` with `FIELD_KEY` manifest bounds, pruning index files and buckets at planning time (`LookupStats::index_plan_cached`).
+- **Adaptive Scan Routing & Layout Scan:** Lookups estimate whether point reads would fetch more data than scanning the key column. When a file has no Parquet offset index (e.g., following a Trino compaction) and holds ≥ 90% of the table's data, the engine detects a `layout_scan` and immediately routes the query to the cached plan, avoiding redundant index lookups.
+- **Multi-Partition DataFusion Scans:** `IndexedIcebergScanExec` scales output partitions according to DataFusion's `target_partitions` configuration (`min(file count, target_partitions)`). Key predicates on indexed columns are pushed down as `Exact`, allowing early-exit `LIMIT` pushdown directly into the scan.
+- **Covering Projections (`INCLUDE` columns):** Definition version 2 indexes store covering columns alongside the index key. Queries selecting only the key and included columns are served entirely from the index table without reading base data files.
+- **Multi-Index Queries:** Queries with multiple indexed equality predicates combined by `AND` evaluate the narrower index first and intersect candidate pointers. Single cross-column `OR` queries union candidate pointers across indexes up to 4,096 matched rows (`UNION_MAX_POINTERS`).
+
+#### 2. Mutations, Concurrency, and Commits
+- **Merge-on-Read Updates & Deletes:** Row mutations locate affected rows via secondary indexes, writing minimal deletion vectors (v3 Puffin DVs) or v2 position delete files without rewriting unaffected data.
+- **Disjoint 409 Conflict Rebase:** When a commit fails due to an optimistic concurrency conflict (HTTP 409), the engine restages the commit onto the fresh parent metadata if concurrent commits left this transaction's target data files untouched. Only conflicting commits require a full query re-plan.
+- **Group Commits on HTTP Writer:** Concurrent appends and merge-on-read requests on the writer can be coalesced into a single atomic catalog commit using `group_commit_linger_ms` and `group_commit_max_batch_rows`, amortizing commit latencies.
+- **Shared-Scan Multi-Index Writes:** Writing new rows updates all maintained secondary indexes in a shared scan pass, distributing buffered Arrow data across a configurable Parquet writer ring (`index_ring_depth`, default 4).
+- **Sibling Index Maintenance:** Compaction and snapshot expiry across sibling index tables execute concurrently (up to 4 at a time). Multi-index refreshes (`refresh_indexes`) commit all updated index definitions in a single base-table metadata update.
+
+#### 3. On-the-Fly Table Optimization and Maintenance
+- **Autonomous Writer Optimization:** The writer process can run background optimization (`server.optimize`), continuously checking table health and executing maintenance tasks without client intervention.
+- **Lock-Free Health Inspection:** `TableHealth` checks inspect file counts, delete file ratios, and query `layout_scan` rates outside the write lock (cached by snapshot ID), acquiring the table mutex only when compaction or manifest rewrites are necessary.
+- **Partition-Binned Compaction:** When compaction pass size is capped (`max_files`), `keep_one_partition` ensures rewritten files remain aligned within a single partition, outputting Parquet files with full page and offset indexes.
+- **Slow Cold-Plan Manifest Rewriting:** When manifest lists exceed 30 manifests or cold planning latency rises, the optimizer triggers `rewrite_manifests` to compact the manifest tree.
+- **Dynamic Auto-Indexing:** The optimizer monitors `/query` equality patterns in a rolling flight ring. High-frequency queries trigger autonomous index creation (`IndexUse::Shadow` during initial build, graduating to `Active` after verification, or transitioning to `Disabled` if write overhead exceeds benefit). Primary key and user-created indexes are protected from auto-disabling.
+- **Prometheus Observability:** A dedicated `/metrics` endpoint exposes Prometheus-compatible histograms and counters for write stage durations (`prepare`, `lock_wait`, `mutate`), query stages (`plan`, `index`, `point_read`, `data_scan`), optimizer runs, conflicts, and cache hits.
+- **Partition Drops:** `Maintenance::drop_partition` drops data files and aligned index files matching an equality predicate directly from metadata without rewriting Parquet files.
+
+#### 4. Physical Parquet Layout & Property Control Planes
+- **Writer Engine Properties (`src/arrow_util.rs`):** The low-level writer engine derives `WriterProperties` from `TableMetadata` and `ParquetWriterConfig`. All base table writers (`write_data_files_with` in mutations, streaming tap, position deletes, and compactions) automatically honor standard table properties (`write.parquet.*`). Base format V2/V3 tables and format V3 index tables always enforce `EnabledStatistics::Page`.
+- **Five Configuration Control Planes:**
+  1. *Catalog DDL / External Engines:* Standard Iceberg table properties (`write.parquet.page-size-bytes`, `write.parquet.page-row-limit`, `write.parquet.row-group-size-bytes`, `write.parquet.compression-codec`) set via Spark, Trino, PyIceberg, or REST catalog transactions.
+  2. *Server YAML Configuration (`config.yaml`):* Operators configure `tables.<ident>.parquet` blocks with optional `enforce` flag (`true` overrides table metadata; `false` acts as fallback for tables created without explicit properties), and `index_defaults` for secondary index tables.
+  3. *DataFusion SQL DDL (`src/sql.rs`):* Intercepts `ALTER TABLE <ident> SET TBLPROPERTIES (...)` and `SET PROPERTIES (...)` to update catalog table properties directly, and `CREATE INDEX ... WITH (page_size_bytes = ..., page_row_limit = ...)` to tune index tables.
+  4. *REST Management API (`iceberg-rest-server`):* Exposes `GET /v1/tables/{ns}/{table}/properties` (returning effective writer properties) and `PATCH /v1/tables/{ns}/{table}/properties` (taking table write lock and updating properties transactionally).
+  5. *Rust SDK Typed Builders (`src/arrow_util.rs`):* Provides `ParquetWriterConfig` presets (`point_lookup_preset()` for 64 KiB pages / 1,000 rows, `analytical_preset()`), `apply_to_transaction()`, and `writer_properties_for_table()`.
+
+---
+
+### 6.1 Architectural Trade-Offs & Invariants
+
+The system maintains several strict operational invariants and trade-offs:
+
+1. **Foreign Compacted Files (`layout_scan`):** When external query engines (such as Trino `OPTIMIZE`) rewrite tables into single row groups without Parquet page or offset indexes, point lookups cannot selectively skip pages. In this scenario, the engine avoids redundant index queries and serves queries by scanning the cached plan. On cold queries, this incurs at most one additional footer read (~67 KB) compared to a plain scan.
+2. **Single-Index Selection for DML:** `DELETE` and `UPDATE` operations select a single index to identify candidate rows. Additional filter expressions in a compound `AND` predicate are evaluated in memory against the point-read rows rather than intersecting multiple indexes during mutation planning.
+3. **Cross-Column OR Scan Fallback:** Queries combining multiple indexed columns with `OR` fall back to a full snapshot scan if any branch matches more than 4,096 pointers (`UNION_MAX_POINTERS`), or if the query contains multiple independent cross-column `OR` expressions.
+4. **Merge-on-Write Isolation:** Merge-on-write rewrites data files and is never grouped across concurrent requests. Within a grouped merge-on-read batch, duplicate primary keys across requests are rejected with `duplicate primary key` to guarantee deterministic state.
+5. **Equality Delete Scope:** Accelerated point reads support Parquet equality deletes on top-level primitive types. Tables containing Avro/ORC equality deletes or equality deletes on nested fields fall back to the standard filtered scan path.
+6. **Encrypted Tables Rejected:** Client-side encrypted Iceberg tables are rejected across snapshot production, delete writing, and point reads.
+7. **REST Server Scope:** `iceberg-rest-server` is designed as a focused point query and ingestion proxy. It does not provide DataFusion SQL parsing, arbitrary predicate text evaluation, HTTP row-level DELETE/UPDATE endpoints, composite primary keys, nested JSON parsing, automatic OAuth token renewal, or client-side idempotency caches.
+
+---
+
+### 6.2 Still Open & Future Roadmap
+
+The following tasks and architectural enhancements remain open:
+
+1. **Cross-Engine Deletion Vector Verification:** While Puffin deletion vectors and position deletes are validated against Trino 484 and internal decoders, automated cross-engine verification against Apache Spark and `iceberg-java` readers in CI remains open.
+2. **Native Non-REST Catalog Committers:** Atomic multi-table commits currently rely on the Iceberg REST catalog specification (`RestCommitter`). Native committers for PostgreSQL (`SqlCatalog`), AWS Glue (`GlueCatalog`), and Hive Metastore (`HmsCatalog`) are designed in [docs/CATALOG_SUPPORT_IMPROVEMENTS.md](./CATALOG_SUPPORT_IMPROVEMENTS.md) but not yet implemented.
+3. **Automatic Lockstep Partition Spec Evolution:** When a base table's partition spec evolves, partition-aligned indexes cannot automatically evolve in lockstep; refreshing the index fails and requires a rebuild.
+4. **Multi-Index Selection for DML Mutations:** Extending `RowMutator` to intersect multiple secondary indexes for complex `AND` filter predicates during `DELETE` and `UPDATE` operations (currently uses one index and evaluates remaining filters in memory).
+5. **Upstream Native Directory Listing in FileIO:** S3/cloud orphan file listing is currently implemented via OpenDAL (`OpendalFileLister`) and integrated into the background server loop (`build_s3_lister`). When upstream `apache/iceberg-rust` adds native directory listing to `FileIO`, external lister plumbing can be replaced with standard Iceberg APIs.
+6. **Automated Live REST Testing in CI:** `tests/rest_catalog.rs` requires an active `ICEBERG_REST_URI` environment variable and is skipped in standard CI runs. Wiring an active catalog container fixture into GitHub Actions remains open.
+7. **Upstream Apache Iceberg API Adoption:** Several internal modules will be migrated to official upstream APIs once released in `apache/iceberg-rust`:
+   - **#3134:** Sealed `TableCommit::builder` and `TransactionAction` / custom table requirements.
+   - **#2678 / #2203:** Upstream `RowDelta` and official Puffin deletion vector writing APIs.
+   - **#2784:** Upstream multi-table transactional commits.

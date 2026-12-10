@@ -670,6 +670,45 @@ async fn orphan_files_are_removed() {
     );
 }
 
+#[tokio::test]
+async fn orphan_files_are_removed_with_opendal_lister() {
+    use iceberg_index_ext::{OpendalFileLister, OrphanOptions};
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..1000, 500).await;
+    create_idx(&env).await;
+
+    let base = env.catalog.load_table(&env.ident).await.unwrap();
+    let location = base.metadata().location().to_string();
+
+    let op = opendal::Operator::new(opendal::services::Fs::default().root("/")).unwrap();
+    let lister = OpendalFileLister::new(op, "file");
+
+    let junk = format!("{location}/data/junk_opendal_orphan.parquet");
+    let out = base.file_io().new_output(&junk).unwrap();
+    out.write(bytes::Bytes::from_static(b"junk-opendal")).await.unwrap();
+    assert!(base.file_io().exists(&junk).await.unwrap());
+
+    let future = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 60_000;
+
+    let dry = OrphanOptions {
+        older_than_ms: future,
+        dry_run: true,
+    };
+    let o = maint(&env).remove_orphan_files(&env.ident, &lister, dry).await.unwrap();
+    assert!(o.orphans.iter().any(|p| p.ends_with("junk_opendal_orphan.parquet")), "{o:?}");
+    assert!(base.file_io().exists(&junk).await.unwrap());
+
+    let opts = OrphanOptions {
+        older_than_ms: future,
+        dry_run: false,
+    };
+    let outcome = maint(&env).remove_orphan_files(&env.ident, &lister, opts).await.unwrap();
+    assert!(outcome.orphans.iter().any(|p| p.ends_with("junk_opendal_orphan.parquet")), "{outcome:?}");
+    assert!(!base.file_io().exists(&junk).await.unwrap());
+
+    check_all(&env).await;
+}
+
 async fn index_paths_by_bucket(env: &Env) -> BTreeMap<i32, BTreeSet<String>> {
     let table = env.catalog.load_table(&env.ident).await.unwrap();
     let def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
@@ -795,6 +834,83 @@ async fn compact_data_files_respects_max_files_v2() {
 #[tokio::test]
 async fn compact_data_files_respects_max_files_v3() {
     compact_data_files_respects_max_files(FormatVersion::V3).await;
+}
+
+async fn files_with_deletes(env: &Env) -> usize {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    tasks.iter().filter(|t| !t.deletes().is_empty()).count()
+}
+
+async fn compact_data_files_does_not_starve_pure_small_files(version: FormatVersion) {
+    let env = setup(version).await;
+    // 4 files with deletes
+    append(&env, 0..4000, 1000).await;
+    create_idx(&env).await;
+    mutator(&env)
+        .delete(&env.ident, Selection::All, Some(id_filter(|id| id % 10 == 7)))
+        .await
+        .unwrap();
+    // 4 pure small files without deletes
+    append(&env, 4000..8000, 1000).await;
+
+    assert_eq!(data_files(&env).await, 8);
+    assert_eq!(files_with_deletes(&env).await, 4);
+
+    let before = scan_rows(&env, None).await;
+
+    // With max_files = 4 and DeletesDesc, 50% (2) are files with deletes,
+    // and 50% (2) are pure small files, instead of taking 4 files with deletes.
+    let c = maint(&env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                max_files: Some(4),
+                small_file_bytes: Some(1 << 30),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(c.files_removed, 4, "{c:?}");
+    assert_eq!(c.files_added, 1, "{c:?}");
+    // 8 - 4 + 1 = 5 data files remaining
+    assert_eq!(data_files(&env).await, 5);
+    // Exactly 2 of the 4 files with deletes remain (proving 2 were compacted, not all 4)
+    assert_eq!(files_with_deletes(&env).await, 2);
+
+    assert_eq!(scan_rows(&env, None).await, before);
+    check_all(&env).await;
+
+    // Second pass compacts the remaining 2 files with deletes + remaining 2 pure small files
+    let c2 = maint(&env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                max_files: Some(4),
+                small_file_bytes: Some(1 << 30),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(c2.files_removed, 4, "{c2:?}");
+    assert_eq!(c2.files_added, 1, "{c2:?}");
+    assert_eq!(files_with_deletes(&env).await, 0);
+    assert_eq!(scan_rows(&env, None).await, before);
+    check_all(&env).await;
+}
+
+#[tokio::test]
+async fn compact_data_files_does_not_starve_pure_small_files_v2() {
+    compact_data_files_does_not_starve_pure_small_files(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn compact_data_files_does_not_starve_pure_small_files_v3() {
+    compact_data_files_does_not_starve_pure_small_files(FormatVersion::V3).await;
 }
 
 async fn compact_data_files_writes_offset_index(version: FormatVersion) {

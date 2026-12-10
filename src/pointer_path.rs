@@ -43,14 +43,14 @@ fn child_suffix(base: &str, path: &str) -> Option<String> {
     }
 }
 
-struct Parts<'a> {
-    scheme: &'a str,
-    authority: &'a str,
-    path: &'a str,
+pub(crate) struct Parts<'a> {
+    pub(crate) scheme: &'a str,
+    pub(crate) authority: &'a str,
+    pub(crate) path: &'a str,
 }
 
 /// `scheme://authority/path`. `path` includes the leading `/` when one was present.
-fn split_uri(s: &str) -> Option<Parts<'_>> {
+pub(crate) fn split_uri(s: &str) -> Option<Parts<'_>> {
     let idx = s.find("://")?;
     let scheme = &s[..idx];
     if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'.' || b == b'-') {

@@ -23,6 +23,12 @@ table:
   properties:
     write.target-file-size-bytes: "134217728"
     write.parquet.compression-codec: "zstd"
+    write.parquet.compression-level: "3"
+    write.parquet.page-size-bytes: "65536"
+    write.parquet.page-row-limit: "1000"
+    write.parquet.row-group-size-bytes: "67108864"
+    write.parquet.row-group-row-limit: "100000"
+    write.parquet.dict-size-bytes: "2097152"
     commit.retry.num-retries: "10"
 
 # skip_if_dynamic: omitted when DYNAMIC_INDEXES=1 so the writer can build auto_<column>.
@@ -31,7 +37,7 @@ table:
 indexes:
   - name: idx_surrogate_key
     column: surrogate_key
-    buckets: 6
+    buckets: 32
     strategy: aligned
   - name: idx_interval_id
     column: interval_id

@@ -48,6 +48,7 @@ use datafusion::sql::sqlparser::parser::Parser;
 use futures::TryStreamExt;
 use iceberg::spec::{Datum, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
+use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use iceberg_datafusion::physical_plan::convert_filters_to_predicate;
 use iceberg_datafusion::{IcebergCatalogProvider, IcebergStaticTableProvider, to_datafusion_error};
@@ -1075,7 +1076,13 @@ impl IndexedSession {
         if let Some(r) = self.try_refresh(sql).await? {
             return Ok(r);
         }
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok();
+        let normalized_sql = if let Some(pos) = sql.to_ascii_uppercase().find("SET PROPERTIES") {
+            let (before, after) = sql.split_at(pos);
+            format!("{}SET TBLPROPERTIES{}", before, &after["SET PROPERTIES".len()..])
+        } else {
+            sql.to_string()
+        };
+        let stmts = Parser::parse_sql(&GenericDialect {}, &normalized_sql).ok();
         if let Some([stmt]) = stmts.as_deref() {
             match stmt {
                 Statement::CreateIndex(ci) => return self.create_index(ci).await,
@@ -1088,6 +1095,7 @@ impl IndexedSession {
                 } => {
                     return self.drop_index(*if_exists, names, table.as_ref()).await;
                 }
+                Statement::AlterTable(at) => return self.alter_table(at).await,
                 _ => {}
             }
         }
@@ -1118,15 +1126,36 @@ impl IndexedSession {
                     left,
                     op: sqlast::BinaryOperator::Eq,
                     right,
-                } if matches!(left.as_ref(), sqlast::Expr::Identifier(i) if i.value.eq_ignore_ascii_case("buckets")) => {
-                    opts.buckets = match right.as_ref() {
-                        sqlast::Expr::Value(v) => match &v.value {
-                            sqlast::Value::Number(n, _) => n.parse().map_err(|_| plan_err(format!("invalid buckets {n}")))?,
+                } => match left.as_ref() {
+                    sqlast::Expr::Identifier(i) if i.value.eq_ignore_ascii_case("buckets") => {
+                        opts.buckets = match right.as_ref() {
+                            sqlast::Expr::Value(v) => match &v.value {
+                                sqlast::Value::Number(n, _) => {
+                                    let b: u32 = n.parse().map_err(|_| plan_err(format!("invalid buckets {n}")))?;
+                                    if b == 0 {
+                                        return Err(plan_err("buckets must be greater than 0"));
+                                    }
+                                    b
+                                }
+                                other => return Err(plan_err(format!("invalid buckets {other}"))),
+                            },
                             other => return Err(plan_err(format!("invalid buckets {other}"))),
-                        },
-                        other => return Err(plan_err(format!("invalid buckets {other}"))),
+                        };
                     }
-                }
+                    sqlast::Expr::Identifier(i) if i.value.eq_ignore_ascii_case("page_size_bytes") => {
+                        opts.page_size_bytes = Some(parse_with_usize("page_size_bytes", right.as_ref())?);
+                    }
+                    sqlast::Expr::Identifier(i) if i.value.eq_ignore_ascii_case("page_row_limit") => {
+                        opts.page_row_limit = Some(parse_with_usize("page_row_limit", right.as_ref())?);
+                    }
+                    sqlast::Expr::Identifier(i) if i.value.eq_ignore_ascii_case("row_group_size_bytes") => {
+                        opts.row_group_size_bytes = Some(parse_with_usize("row_group_size_bytes", right.as_ref())?);
+                    }
+                    sqlast::Expr::Identifier(i) if i.value.eq_ignore_ascii_case("row_group_row_limit") => {
+                        opts.row_group_row_limit = Some(parse_with_usize("row_group_row_limit", right.as_ref())?);
+                    }
+                    other => return Err(plan_err(format!("unsupported index option {other}"))),
+                },
                 other => return Err(plan_err(format!("unsupported index option {other}"))),
             }
         }
@@ -1163,6 +1192,53 @@ impl IndexedSession {
         }
         self.manager.drop_index(&base, &idx).await.map_err(df)?;
         self.ctx.read_empty()
+    }
+
+    async fn alter_table(&self, at: &sqlast::AlterTable) -> DFResult<DataFrame> {
+        let base = self.resolve(&at.name)?;
+        let mut props_to_set = Vec::new();
+        for op in &at.operations {
+            let options = match op {
+                sqlast::AlterTableOperation::SetTblProperties { table_properties } => table_properties,
+                sqlast::AlterTableOperation::SetOptionsParens { options } => options,
+                other => return Err(plan_err(format!("unsupported ALTER TABLE operation {other:?}"))),
+            };
+            for opt in options {
+                let (raw_key, raw_val) = match opt {
+                    sqlast::SqlOption::KeyValue { key, value } => {
+                        let val_str = expr_to_string(value)?;
+                        (key.value.clone(), val_str)
+                    }
+                    other => return Err(plan_err(format!("unsupported table option {other:?}"))),
+                };
+                let key = normalize_property_key(&raw_key);
+                validate_table_property(&key, &raw_val)?;
+                props_to_set.push((key, raw_val));
+            }
+        }
+        if props_to_set.is_empty() {
+            return Err(plan_err("no properties specified to SET"));
+        }
+
+        let table = self.manager.catalog().load_table(&base).await.map_err(df)?;
+        let tx = Transaction::new(&table);
+        let mut action = tx.update_table_properties();
+        for (k, v) in &props_to_set {
+            action = action.set(k.clone(), v.clone());
+        }
+        let tx = action.apply(tx).map_err(df)?;
+        tx.commit(self.manager.catalog().as_ref()).await.map_err(df)?;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Utf8, false),
+            Field::new("status", DataType::Utf8, false),
+        ]));
+        let keys = Arc::new(StringArray::from(props_to_set.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()));
+        let vals = Arc::new(StringArray::from(props_to_set.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>()));
+        let statuses = Arc::new(StringArray::from(vec!["updated"; props_to_set.len()]));
+        let batch = RecordBatch::try_new(schema, vec![keys, vals, statuses])?;
+        self.ctx.read_batch(batch)
     }
 
     /// `REFRESH INDEX idx ON ns.t` (not in sqlparser; tokenised here).
@@ -1228,6 +1304,22 @@ fn plan_err(msg: impl Into<String>) -> DataFusionError {
     DataFusionError::Plan(msg.into())
 }
 
+fn parse_with_usize(key: &str, right: &sqlast::Expr) -> DFResult<usize> {
+    match right {
+        sqlast::Expr::Value(v) => match &v.value {
+            sqlast::Value::Number(n, _) => {
+                let val: usize = n.parse().map_err(|_| plan_err(format!("invalid {key} {n}")))?;
+                if val == 0 {
+                    return Err(plan_err(format!("{key} must be greater than 0")));
+                }
+                Ok(val)
+            }
+            other => Err(plan_err(format!("invalid {key} {other}"))),
+        },
+        other => Err(plan_err(format!("invalid {key} {other}"))),
+    }
+}
+
 fn idents(name: &ObjectName) -> DFResult<Vec<String>> {
     name.0
         .iter()
@@ -1270,6 +1362,54 @@ fn defs_batch(defs: &[IndexDefinition]) -> DFResult<RecordBatch> {
             Arc::new(BooleanArray::from(vec![true; defs.len()])),
         ],
     )?)
+}
+
+fn expr_to_string(expr: &sqlast::Expr) -> DFResult<String> {
+    match expr {
+        sqlast::Expr::Value(v) => match &v.value {
+            sqlast::Value::SingleQuotedString(s) | sqlast::Value::DoubleQuotedString(s) => Ok(s.clone()),
+            sqlast::Value::Number(n, _) => Ok(n.clone()),
+            sqlast::Value::Boolean(b) => Ok(b.to_string()),
+            other => Err(plan_err(format!("unsupported value {other}"))),
+        },
+        sqlast::Expr::Identifier(i) => Ok(i.value.clone()),
+        other => Err(plan_err(format!("unsupported expression {other}"))),
+    }
+}
+
+fn normalize_property_key(key: &str) -> String {
+    let unquoted = key.trim_matches('\'').trim_matches('"');
+    match unquoted {
+        "page_size_bytes" => crate::arrow_util::PROP_PARQUET_PAGE_SIZE_BYTES.to_string(),
+        "page_row_limit" => crate::arrow_util::PROP_PARQUET_PAGE_ROW_LIMIT.to_string(),
+        "row_group_size_bytes" => crate::arrow_util::PROP_PARQUET_ROW_GROUP_SIZE_BYTES.to_string(),
+        "row_group_row_limit" => crate::arrow_util::PROP_PARQUET_ROW_GROUP_ROW_LIMIT.to_string(),
+        "dict_size_bytes" => crate::arrow_util::PROP_PARQUET_DICT_SIZE_BYTES.to_string(),
+        "compression_codec" => crate::arrow_util::PROP_PARQUET_COMPRESSION_CODEC.to_string(),
+        "compression_level" => crate::arrow_util::PROP_PARQUET_COMPRESSION_LEVEL.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn validate_table_property(key: &str, val: &str) -> DFResult<()> {
+    match key {
+        crate::arrow_util::PROP_PARQUET_PAGE_SIZE_BYTES
+        | crate::arrow_util::PROP_PARQUET_PAGE_ROW_LIMIT
+        | crate::arrow_util::PROP_PARQUET_ROW_GROUP_SIZE_BYTES
+        | crate::arrow_util::PROP_PARQUET_ROW_GROUP_ROW_LIMIT
+        | crate::arrow_util::PROP_PARQUET_DICT_SIZE_BYTES
+        | crate::arrow_util::PROP_PARQUET_COMPRESSION_LEVEL => {
+            let n = val.trim().parse::<usize>().map_err(|_| plan_err(format!("invalid {key} {val:?}")))?;
+            if n == 0 {
+                return Err(plan_err(format!("{key} must be greater than 0")));
+            }
+        }
+        crate::arrow_util::PROP_PARQUET_COMPRESSION_CODEC if crate::arrow_util::parse_compression_codec(val, None).is_none() => {
+            return Err(plan_err(format!("unsupported compression codec {val:?}")));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------

@@ -46,6 +46,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(handlers::list_indexes).post(handlers::create_index),
         )
         .route("/v1/tables/{namespace}/{table}/indexes/refresh", post(handlers::refresh_indexes))
+        .route(
+            "/v1/tables/{namespace}/{table}/properties",
+            get(handlers::get_properties).patch(handlers::patch_properties),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), authorize_request))
         .layer(RequestBodyLimitLayer::new(limit))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout))

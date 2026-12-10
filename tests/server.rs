@@ -382,6 +382,222 @@ async fn http_create_index_then_query_matches_scan() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
+#[tokio::test]
+async fn http_create_index_with_parquet_options_and_defaults() {
+    let cfg = ServerConfig::from_yaml(
+        r#"
+server:
+  listen: "127.0.0.1:8080"
+  request_timeout_secs: 30
+  max_json_bytes: 8388608
+  max_rows: 10000
+catalog:
+  type: rest
+  uri: "http://127.0.0.1:9"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+admin_tokens: ["admin-token"]
+tables:
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    read_tokens: ["read-token"]
+    write_tokens: ["write-token"]
+    index_defaults:
+      page_size_bytes: 131072
+      page_row_limit: 2000
+      row_group_size_bytes: 16777216
+      row_group_row_limit: 25000
+"#,
+    )
+    .unwrap();
+    let env = setup().await;
+    let app = shared_app(&env, cfg);
+    append(&env, &[0, 1, 2]).await;
+
+    // 1. Explicit options override index_defaults
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/indexes",
+        Some("write-token"),
+        Some(json!({
+            "name": "idx_explicit",
+            "column": "id",
+            "buckets": 2,
+            "page_size_bytes": 65536,
+            "page_row_limit": 1000,
+            "row_group_size_bytes": 4194304,
+            "row_group_row_limit": 10000
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let base = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_explicit").unwrap().unwrap();
+    let idx_table = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
+    let props = idx_table.metadata().properties();
+    assert_eq!(props.get("write.parquet.page-size-bytes").map(|s| s.as_str()), Some("65536"));
+    assert_eq!(props.get("write.parquet.page-row-limit").map(|s| s.as_str()), Some("1000"));
+    assert_eq!(props.get("write.parquet.row-group-size-bytes").map(|s| s.as_str()), Some("4194304"));
+    assert_eq!(props.get("write.parquet.row-group-row-limit").map(|s| s.as_str()), Some("10000"));
+
+    // 2. Omitted options fallback to index_defaults
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/indexes",
+        Some("write-token"),
+        Some(json!({
+            "name": "idx_fallback",
+            "column": "email",
+            "buckets": 2
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let base = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_fallback").unwrap().unwrap();
+    let idx_table = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
+    let props = idx_table.metadata().properties();
+    assert_eq!(props.get("write.parquet.page-size-bytes").map(|s| s.as_str()), Some("131072"));
+    assert_eq!(props.get("write.parquet.page-row-limit").map(|s| s.as_str()), Some("2000"));
+    assert_eq!(props.get("write.parquet.row-group-size-bytes").map(|s| s.as_str()), Some("16777216"));
+    assert_eq!(props.get("write.parquet.row-group-row-limit").map(|s| s.as_str()), Some("25000"));
+
+    // 3. 0 values rejected
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/indexes",
+        Some("write-token"),
+        Some(json!({
+            "name": "idx_bad",
+            "column": "amount",
+            "page_size_bytes": 0
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn http_get_and_patch_table_properties() {
+    let cfg = ServerConfig::from_yaml(
+        r#"
+server:
+  listen: "127.0.0.1:8080"
+  request_timeout_secs: 30
+  max_json_bytes: 8388608
+  max_rows: 10000
+catalog:
+  type: rest
+  uri: "http://127.0.0.1:9"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+admin_tokens: ["admin-token"]
+tables:
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    read_tokens: ["read-token"]
+    write_tokens: ["write-token"]
+    parquet:
+      page_size_bytes: 65536
+      page_row_limit: 1000
+      row_group_size_bytes: 67108864
+      row_group_row_limit: 100000
+      dict_size_bytes: 2097152
+      compression_codec: zstd
+      compression_level: 3
+"#,
+    )
+    .unwrap();
+    let env = setup().await;
+    let app = shared_app(&env, cfg);
+
+    // 1. Missing token -> 401
+    let (status, _) = call_on(&app, "GET", "/v1/tables/ns/orders/properties", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 2. GET with read-token -> 200 OK
+    let (status, body) = call_on(&app, "GET", "/v1/tables/ns/orders/properties", Some("read-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["table"], "ns.orders");
+    let eff = &body["effective_writer_properties"];
+    assert_eq!(eff["page_size_bytes"], 65536);
+    assert_eq!(eff["page_row_limit"], 1000);
+    assert_eq!(eff["row_group_size_bytes"], 67108864);
+    assert_eq!(eff["compression_codec"], "zstd");
+
+    // 3. PATCH with read-token -> 403 Forbidden
+    let (status, _) = call_on(
+        &app,
+        "PATCH",
+        "/v1/tables/ns/orders/properties",
+        Some("read-token"),
+        Some(json!({"properties": {"write.parquet.page-size-bytes": "32768"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 4. PATCH with 0 value -> 400 Bad Request
+    let (status, body) = call_on(
+        &app,
+        "PATCH",
+        "/v1/tables/ns/orders/properties",
+        Some("write-token"),
+        Some(json!({"properties": {"write.parquet.page-size-bytes": "0"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // 5. PATCH with invalid codec -> 400 Bad Request
+    let (status, body) = call_on(
+        &app,
+        "PATCH",
+        "/v1/tables/ns/orders/properties",
+        Some("write-token"),
+        Some(json!({"properties": {"write.parquet.compression-codec": "unknown_codec"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // 6. PATCH valid properties -> 200 OK and updates table
+    let (status, body) = call_on(
+        &app,
+        "PATCH",
+        "/v1/tables/ns/orders/properties",
+        Some("write-token"),
+        Some(json!({
+            "properties": {
+                "write.parquet.page-size-bytes": "32768",
+                "write.parquet.compression-codec": "snappy"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let props = table.metadata().properties();
+    assert_eq!(props.get("write.parquet.page-size-bytes").map(|s| s.as_str()), Some("32768"));
+    assert_eq!(props.get("write.parquet.compression-codec").map(|s| s.as_str()), Some("snappy"));
+
+    // 7. GET reflects updated properties
+    let (status, body) = call_on(&app, "GET", "/v1/tables/ns/orders/properties", Some("read-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let eff = &body["effective_writer_properties"];
+    assert_eq!(eff["page_size_bytes"], 32768);
+    assert_eq!(eff["compression_codec"], "snappy");
+}
+
 fn config_with(extra_server: &str, table: &str) -> ServerConfig {
     ServerConfig::from_yaml(&format!(
         r#"
@@ -1517,4 +1733,31 @@ async fn call_on(app: &axum::Router, method: &str, path: &str, token: Option<&st
         serde_json::from_slice(&bytes).unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
     };
     (status, json)
+}
+
+#[tokio::test]
+async fn server_s3_storage_config_builds_lister() {
+    use iceberg_index_ext::FileLister;
+    let yaml = r#"
+server:
+  listen: "127.0.0.1:8080"
+catalog:
+  type: rest
+  uri: "http://127.0.0.1:9"
+  storage:
+    type: s3
+    endpoint: "http://127.0.0.1:9000"
+    access_key_id: "test-key"
+    secret_access_key: "test-secret"
+    region: "us-east-1"
+    path_style_access: true
+admin_tokens: ["admin-token"]
+tables:
+  "ns.orders":
+    write_mode: append
+"#;
+    let cfg: ServerConfig = serde_yaml::from_str(yaml).unwrap();
+    let lister = cfg.catalog.storage.build_s3_lister("s3://my-bucket/warehouse/ns/orders").unwrap();
+    let err = lister.list("s3://other-bucket/path").await.unwrap_err();
+    assert!(err.to_string().contains("does not match lister bucket"));
 }

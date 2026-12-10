@@ -17,9 +17,8 @@ use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::partitioning::PartitioningWriter;
 use iceberg::writer::partitioning::fanout_writer::FanoutWriter;
 use iceberg::writer::partitioning::unpartitioned_writer::UnpartitionedWriter;
-use parquet::file::properties::WriterProperties;
 
-use crate::arrow_util::{field_id, repeated_pointer_columns};
+use crate::arrow_util::{ParquetWriterConfig, field_id, repeated_pointer_columns, writer_properties_for_table_with_config};
 use crate::error::unexpected;
 use crate::registry::IndexDefinition;
 
@@ -51,11 +50,16 @@ pub(crate) struct DataTap {
 }
 
 impl DataTap {
+    #[allow(dead_code)]
     pub(crate) fn open(table: &Table, target_file_size: Option<usize>) -> Result<Self> {
+        Self::open_with_config(table, target_file_size, None)
+    }
+
+    pub(crate) fn open_with_config(table: &Table, target_file_size: Option<usize>, config: Option<&ParquetWriterConfig>) -> Result<Self> {
         let schema = table.metadata().current_schema().clone();
         let arrow = Arc::new(schema_to_arrow_schema(&schema)?);
         let spec = table.metadata().default_partition_spec().clone();
-        let rolling = rolling(table, schema, target_file_size)?;
+        let rolling = rolling_with_config(table, schema, target_file_size, config)?;
         let builder = DataFileWriterBuilder::new(rolling);
         let writers = if spec.is_unpartitioned() {
             Writers::Plain(Box::new(UnpartitionedWriter::new(builder)))
@@ -103,8 +107,14 @@ impl DataTap {
     }
 }
 
+#[allow(dead_code)]
 fn rolling(table: &Table, schema: Arc<Schema>, target_file_size: Option<usize>) -> Result<Rolling> {
-    let parquet = ParquetWriterBuilder::new(WriterProperties::builder().build(), schema);
+    rolling_with_config(table, schema, target_file_size, None)
+}
+
+fn rolling_with_config(table: &Table, schema: Arc<Schema>, target_file_size: Option<usize>, config: Option<&ParquetWriterConfig>) -> Result<Rolling> {
+    let props = writer_properties_for_table_with_config(table, config, |b| b);
+    let parquet = ParquetWriterBuilder::new(props, schema);
     let file_io = table.file_io().clone();
     let location = DefaultLocationGenerator::new(table.metadata())?;
     let name = DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet);

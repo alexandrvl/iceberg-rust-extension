@@ -9,7 +9,7 @@
 //! let rows = IndexedQuery::new(catalog).get_by_keys(&ident, "email", &[Datum::string("a@x")], None).await?;
 //! ```
 
-mod arrow_util;
+pub mod arrow_util;
 pub mod commit;
 pub mod delete_writer;
 pub mod deletes;
@@ -33,12 +33,22 @@ pub mod snapshot;
 pub mod sql;
 mod tap;
 
+pub use arrow_util::{
+    PROP_PARQUET_COMPRESSION_CODEC, PROP_PARQUET_COMPRESSION_LEVEL, PROP_PARQUET_DICT_SIZE_BYTES, PROP_PARQUET_PAGE_ROW_LIMIT, PROP_PARQUET_PAGE_SIZE_BYTES,
+    PROP_PARQUET_ROW_GROUP_ROW_LIMIT, PROP_PARQUET_ROW_GROUP_SIZE_BYTES, ParquetWriterConfig, parse_compression_codec, parse_property_usize,
+    writer_properties_builder_for_metadata, writer_properties_builder_for_table, writer_properties_builder_for_table_with_config,
+    writer_properties_builder_with_config, writer_properties_for_table, writer_properties_for_table_with_config,
+};
 pub use commit::{CatalogSwapCommitter, CommitGuard, CommitPhase, TableChange, TableCommitter};
+#[cfg(any(feature = "server", feature = "opendal-s3"))]
+pub use maintenance::OpendalFileLister;
 pub use maintenance::{
     DataCompaction, DataCompactionOptions, ExpireOptions, ExpireOutcome, FileLister, IndexCompaction, ListedFile, LocalFileLister, Maintenance,
     ManifestRewrite, OrphanOptions, OrphanOutcome, PartitionDrop, RewriteOrder,
 };
-pub use manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
+pub use manager::{
+    CreateIndexOptions, DEFAULT_INDEX_PAGE_ROW_LIMIT, DEFAULT_INDEX_PAGE_SIZE_BYTES, DEFAULT_INDEX_ROW_GROUP_SIZE_BYTES, IndexManager, RefreshOutcome,
+};
 pub use mutate::{MutationOutcome, RowMutator, Selection, WriteMode, WriteOutcome};
 pub use optimize::{
     FlightWindow, IndexCostEstimate, IndexCostPolicy, OptimizeAction, OptimizePolicy, TableHealth, TableHealthCache, decide, estimate_index, inspect_table,

@@ -49,6 +49,9 @@ async def create_index(
     strategy = spec.get("strategy")
     if strategy:
         payload["strategy"] = str(strategy).strip().lower()
+    for prop in ("page_size_bytes", "page_row_limit", "row_group_size_bytes", "row_group_row_limit"):
+        if prop in spec:
+            payload[prop] = int(spec[prop])
     url = _index_url(rest_url, namespace, table)
     timeout = aiohttp.ClientTimeout(total=120)
     async with session.post(url, json=payload, headers=_headers(token), timeout=timeout) as resp:

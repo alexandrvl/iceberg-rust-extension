@@ -14,10 +14,14 @@ datafusion-sql = ["index-core", "dep:datafusion", "dep:iceberg-datafusion"]
 # Phase 3: REST multi-table commit (MoR DV/position-delete writing is part of index-core)
 rest-multi-commit = ["index-core", "dep:reqwest"]
 full = ["datafusion-sql", "rest-multi-commit"]
+# S3 and OpenDAL storage integration
+opendal-s3 = ["dep:opendal"]
 # Optional HTTP server. Does not pull DataFusion; SQL endpoints are deferred.
 server = [
     "index-core",
     "rest-multi-commit",
+    "opendal-s3",
+    "dep:iceberg-storage-opendal",
     "dep:axum",
     "dep:tower",
     "dep:tower-http",
@@ -26,7 +30,6 @@ server = [
     "dep:tracing-subscriber",
     "dep:arrow-json",
     "dep:iceberg-catalog-rest",
-    "dep:iceberg-storage-opendal",
     "dep:prometheus",
 ]
 
@@ -61,6 +64,7 @@ tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter
 arrow-json = { version = "58.4", optional = true }
 iceberg-catalog-rest = { version = "0.11.0", optional = true }
 iceberg-storage-opendal = { version = "0.11.0", default-features = false, features = ["opendal-s3"], optional = true }
+opendal = { version = "0.58", default-features = false, features = ["services-s3", "services-memory"], optional = true }
 prometheus = { version = "0.14", optional = true }
 
 [[bin]]
@@ -73,6 +77,7 @@ tempfile = "3"
 iceberg-catalog-rest = "0.11.0"
 serde_json = "1"
 async-trait = "0.1"
+opendal = { version = "0.58", default-features = false, features = ["services-s3", "services-memory", "services-fs"] }
 # e2e test (tests/e2e_trino.rs): S3 FileIO and Faker data
 iceberg-storage-opendal = { version = "0.11.0", default-features = false, features = ["opendal-s3"] }
 fake = "4"

@@ -613,13 +613,12 @@ multiplies write amplification on the same commit lane compact is trying to save
 
 Skip ticks must not wait on an in-flight `/write`. Compact still holds the mutex (`optimizer_holds_write_mutex`). Orphan listing stays `LocalFileLister` only (S3 has no iceberg 0.11 list API).
 
-## 9. Later (not this plan)
+## 9. Later (future enhancements)
 
-- Sort order from predicate columns (`compute_sort_order_stats` / overlap depth).
-- Auto `drop_index` of Disabled auto-indexes after a long idle (Azure 90-day shape).
-- Covering `INCLUDE` columns from `/query` `select` lists (definition v2).
-- Composite / multi-column indexes (not in iceberg-index-ext today).
-- Admin `GET /v1/tables/{ns}/{table}/optimize` (health + last action), admin token only.
-- Prometheus histograms.
-- Partial-progress across **partitions** once compaction bins by partition
-  (`DESIGN.md` still-open: compaction output is not binned by partition).
+- Sort order optimization from predicate columns (`compute_sort_order_stats` / overlap depth).
+- Auto `drop_index` of Disabled auto-indexes after an extended idle period (e.g. 90-day retention).
+- Dynamic covering `INCLUDE` columns inferred from frequent `/query` `select` projections.
+- Composite / multi-column secondary indexes.
+- Dedicated admin endpoint `GET /v1/tables/{ns}/{table}/optimize` (exposing real-time health and last optimization action, protected by admin bearer token).
+
+*(Note: Prometheus histograms on `GET /metrics` and partition-binned compaction passes via `keep_one_partition` were delivered in Phases A/C and G).*

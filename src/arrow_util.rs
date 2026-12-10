@@ -1,5 +1,6 @@
 //! Small arrow helpers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::types::{Int16Type, Int32Type, Int64Type};
@@ -7,10 +8,308 @@ use arrow_array::{Array, ArrayRef, BooleanArray, LargeStringArray, RecordBatch, 
 use arrow_schema::{DataType, SchemaRef as ArrowSchemaRef};
 use iceberg::Result;
 use iceberg::arrow::arrow_primitive_to_literal;
-use iceberg::spec::{Datum, Literal, Type};
+use iceberg::spec::{Datum, FormatVersion, Literal, TableMetadata, Type};
+use iceberg::table::Table;
+use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder};
+use serde::{Deserialize, Serialize};
 
-use crate::error::{ext, unexpected};
+use crate::error::{ext, invalid, unexpected};
+
+pub const PROP_PARQUET_PAGE_SIZE_BYTES: &str = "write.parquet.page-size-bytes";
+pub const PROP_PARQUET_PAGE_ROW_LIMIT: &str = "write.parquet.page-row-limit";
+pub const PROP_PARQUET_ROW_GROUP_SIZE_BYTES: &str = "write.parquet.row-group-size-bytes";
+pub const PROP_PARQUET_ROW_GROUP_ROW_LIMIT: &str = "write.parquet.row-group-row-limit";
+pub const PROP_PARQUET_DICT_SIZE_BYTES: &str = "write.parquet.dict-size-bytes";
+pub const PROP_PARQUET_COMPRESSION_CODEC: &str = "write.parquet.compression-codec";
+pub const PROP_PARQUET_COMPRESSION_LEVEL: &str = "write.parquet.compression-level";
+
+/// Configurable Parquet writer options for base tables and writers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParquetWriterConfig {
+    #[serde(default)]
+    pub page_size_bytes: Option<usize>,
+    #[serde(default)]
+    pub page_row_limit: Option<usize>,
+    #[serde(default)]
+    pub row_group_size_bytes: Option<usize>,
+    #[serde(default)]
+    pub row_group_row_limit: Option<usize>,
+    #[serde(default)]
+    pub dict_size_bytes: Option<usize>,
+    #[serde(default)]
+    pub compression_codec: Option<String>,
+    #[serde(default)]
+    pub compression_level: Option<usize>,
+    /// When true, overrides table metadata properties with these values.
+    /// When false (default), values act as fallbacks when table properties are unset.
+    #[serde(default)]
+    pub enforce: bool,
+}
+
+impl ParquetWriterConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Preset optimized for tables queried via secondary indexes (point lookups):
+    /// 64 KiB pages, 1,000 rows per page, 64 MiB row groups, and ZSTD compression.
+    pub fn point_lookup_preset() -> Self {
+        Self {
+            page_size_bytes: Some(64 * 1024),
+            page_row_limit: Some(1000),
+            row_group_size_bytes: Some(64 * 1024 * 1024),
+            row_group_row_limit: Some(100_000),
+            dict_size_bytes: Some(2 * 1024 * 1024),
+            compression_codec: Some("zstd".to_string()),
+            compression_level: Some(3),
+            enforce: false,
+        }
+    }
+
+    /// Preset optimized for analytical scans:
+    /// 1 MiB pages, 20,000 rows per page, 128 MiB row groups, and ZSTD compression.
+    pub fn analytical_preset() -> Self {
+        Self {
+            page_size_bytes: Some(1024 * 1024),
+            page_row_limit: Some(20_000),
+            row_group_size_bytes: Some(128 * 1024 * 1024),
+            row_group_row_limit: None,
+            dict_size_bytes: Some(2 * 1024 * 1024),
+            compression_codec: Some("zstd".to_string()),
+            compression_level: None,
+            enforce: false,
+        }
+    }
+
+    pub fn with_page_size_bytes(mut self, n: usize) -> Self {
+        self.page_size_bytes = Some(n);
+        self
+    }
+
+    pub fn with_page_row_limit(mut self, n: usize) -> Self {
+        self.page_row_limit = Some(n);
+        self
+    }
+
+    pub fn with_row_group_size_bytes(mut self, n: usize) -> Self {
+        self.row_group_size_bytes = Some(n);
+        self
+    }
+
+    pub fn with_row_group_row_limit(mut self, n: usize) -> Self {
+        self.row_group_row_limit = Some(n);
+        self
+    }
+
+    pub fn with_dict_size_bytes(mut self, n: usize) -> Self {
+        self.dict_size_bytes = Some(n);
+        self
+    }
+
+    pub fn with_compression(mut self, codec: impl Into<String>, level: Option<usize>) -> Self {
+        self.compression_codec = Some(codec.into());
+        self.compression_level = level;
+        self
+    }
+
+    pub fn with_enforce(mut self, enforce: bool) -> Self {
+        self.enforce = enforce;
+        self
+    }
+
+    /// Validate that all configured integer properties are strictly greater than 0 and codecs are valid.
+    pub fn validate(&self) -> Result<()> {
+        if self.page_size_bytes == Some(0) {
+            return Err(invalid("page_size_bytes must be greater than 0"));
+        }
+        if self.page_row_limit == Some(0) {
+            return Err(invalid("page_row_limit must be greater than 0"));
+        }
+        if self.row_group_size_bytes == Some(0) {
+            return Err(invalid("row_group_size_bytes must be greater than 0"));
+        }
+        if self.row_group_row_limit == Some(0) {
+            return Err(invalid("row_group_row_limit must be greater than 0"));
+        }
+        if self.dict_size_bytes == Some(0) {
+            return Err(invalid("dict_size_bytes must be greater than 0"));
+        }
+        if self.compression_level == Some(0) {
+            return Err(invalid("compression_level must be greater than 0"));
+        }
+        if let Some(codec) = &self.compression_codec
+            && parse_compression_codec(codec, self.compression_level).is_none()
+        {
+            return Err(invalid(format!("unsupported compression codec {codec:?}")));
+        }
+        Ok(())
+    }
+
+    /// Convert this configuration to standard `write.parquet.*` table properties.
+    pub fn to_properties(&self) -> HashMap<String, String> {
+        let mut props = HashMap::new();
+        self.apply_to_properties(&mut props);
+        props
+    }
+
+    /// Insert this configuration's standard `write.parquet.*` properties into a map.
+    pub fn apply_to_properties(&self, props: &mut HashMap<String, String>) {
+        if let Some(v) = self.page_size_bytes {
+            props.insert(PROP_PARQUET_PAGE_SIZE_BYTES.to_string(), v.to_string());
+        }
+        if let Some(v) = self.page_row_limit {
+            props.insert(PROP_PARQUET_PAGE_ROW_LIMIT.to_string(), v.to_string());
+        }
+        if let Some(v) = self.row_group_size_bytes {
+            props.insert(PROP_PARQUET_ROW_GROUP_SIZE_BYTES.to_string(), v.to_string());
+        }
+        if let Some(v) = self.row_group_row_limit {
+            props.insert(PROP_PARQUET_ROW_GROUP_ROW_LIMIT.to_string(), v.to_string());
+        }
+        if let Some(v) = self.dict_size_bytes {
+            props.insert(PROP_PARQUET_DICT_SIZE_BYTES.to_string(), v.to_string());
+        }
+        if let Some(codec) = &self.compression_codec {
+            props.insert(PROP_PARQUET_COMPRESSION_CODEC.to_string(), codec.clone());
+        }
+        if let Some(level) = self.compression_level {
+            props.insert(PROP_PARQUET_COMPRESSION_LEVEL.to_string(), level.to_string());
+        }
+    }
+
+    /// Apply these properties to an active table [`Transaction`].
+    pub fn apply_to_transaction(&self, tx: Transaction) -> Result<Transaction> {
+        let mut action = tx.update_table_properties();
+        for (k, v) in self.to_properties() {
+            action = action.set(k, v);
+        }
+        action.apply(tx)
+    }
+}
+
+/// Parse a positive `usize` from table properties, returning `None` if absent, malformed, or zero.
+pub fn parse_property_usize(props: &HashMap<String, String>, key: &str) -> Option<usize> {
+    props.get(key).and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0)
+}
+
+/// Parse compression codec name and optional compression level into Parquet [`Compression`].
+pub fn parse_compression_codec(codec: &str, level: Option<usize>) -> Option<Compression> {
+    let trimmed = codec.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "uncompressed" => Some(Compression::UNCOMPRESSED),
+        "snappy" => Some(Compression::SNAPPY),
+        "gzip" => {
+            let lvl = level.and_then(|l| GzipLevel::try_new(l as u32).ok()).unwrap_or_default();
+            Some(Compression::GZIP(lvl))
+        }
+        "lzo" => Some(Compression::LZO),
+        "brotli" => {
+            let lvl = level.and_then(|l| BrotliLevel::try_new(l as u32).ok()).unwrap_or_default();
+            Some(Compression::BROTLI(lvl))
+        }
+        "lz4" => Some(Compression::LZ4),
+        "lz4_raw" => Some(Compression::LZ4_RAW),
+        "zstd" => {
+            let lvl = level.and_then(|l| ZstdLevel::try_new(l as i32).ok()).unwrap_or_default();
+            Some(Compression::ZSTD(lvl))
+        }
+        _ => trimmed.parse::<Compression>().ok(),
+    }
+}
+
+/// Create a [`WriterPropertiesBuilder`] configured with standard `write.parquet.*` table properties
+/// and an optional [`ParquetWriterConfig`] (acting as fallback or override depending on `enforce`).
+pub fn writer_properties_builder_with_config(metadata: &TableMetadata, config: Option<&ParquetWriterConfig>) -> WriterPropertiesBuilder {
+    let props = metadata.properties();
+    let mut builder = WriterProperties::builder().set_compression(Compression::ZSTD(Default::default()));
+
+    let enforce = config.map(|c| c.enforce).unwrap_or(false);
+
+    let resolve_usize = |table_key: &str, cfg_val: Option<usize>| -> Option<usize> {
+        let table_val = parse_property_usize(props, table_key);
+        if enforce { cfg_val.or(table_val) } else { table_val.or(cfg_val) }
+    };
+
+    // 1. Row group sizing
+    if let Some(bytes) = resolve_usize(PROP_PARQUET_ROW_GROUP_SIZE_BYTES, config.and_then(|c| c.row_group_size_bytes)) {
+        builder = builder.set_max_row_group_bytes(Some(bytes));
+    }
+    if let Some(rows) = resolve_usize(PROP_PARQUET_ROW_GROUP_ROW_LIMIT, config.and_then(|c| c.row_group_row_limit)) {
+        builder = builder.set_max_row_group_row_count(Some(rows));
+    }
+
+    // 2. Data page sizing
+    if let Some(bytes) = resolve_usize(PROP_PARQUET_PAGE_SIZE_BYTES, config.and_then(|c| c.page_size_bytes)) {
+        builder = builder.set_data_page_size_limit(bytes);
+    }
+    if let Some(rows) = resolve_usize(PROP_PARQUET_PAGE_ROW_LIMIT, config.and_then(|c| c.page_row_limit)) {
+        builder = builder.set_data_page_row_count_limit(rows);
+        builder = builder.set_write_batch_size(rows.min(1024));
+    }
+
+    // 3. Dictionary page sizing
+    if let Some(bytes) = resolve_usize(PROP_PARQUET_DICT_SIZE_BYTES, config.and_then(|c| c.dict_size_bytes)) {
+        builder = builder.set_dictionary_page_size_limit(bytes);
+    }
+
+    // 4. Compression codec & level
+    let table_codec = props.get(PROP_PARQUET_COMPRESSION_CODEC).cloned();
+    let table_level = parse_property_usize(props, PROP_PARQUET_COMPRESSION_LEVEL);
+    let (chosen_codec, chosen_level) = if enforce {
+        let c = config.and_then(|c| c.compression_codec.clone()).or(table_codec);
+        let l = config.and_then(|c| c.compression_level).or(table_level);
+        (c, l)
+    } else {
+        let c = table_codec.or_else(|| config.and_then(|c| c.compression_codec.clone()));
+        let l = table_level.or_else(|| config.and_then(|c| c.compression_level));
+        (c, l)
+    };
+    if let Some(codec) = chosen_codec
+        && let Some(c) = parse_compression_codec(&codec, chosen_level)
+    {
+        builder = builder.set_compression(c);
+    }
+
+    // 5. Mandatory page statistics for V2/V3
+    if metadata.format_version() >= FormatVersion::V2 {
+        builder = builder.set_statistics_enabled(EnabledStatistics::Page);
+    }
+
+    builder
+}
+
+/// Create a [`WriterPropertiesBuilder`] configured with standard `write.parquet.*` table properties.
+pub fn writer_properties_builder_for_metadata(metadata: &TableMetadata) -> WriterPropertiesBuilder {
+    writer_properties_builder_with_config(metadata, None)
+}
+
+/// Create a [`WriterPropertiesBuilder`] configured with standard `write.parquet.*` table properties.
+pub fn writer_properties_builder_for_table(table: &Table) -> WriterPropertiesBuilder {
+    writer_properties_builder_for_metadata(table.metadata())
+}
+
+/// Create a [`WriterPropertiesBuilder`] configured with standard `write.parquet.*` table properties and config.
+pub fn writer_properties_builder_for_table_with_config(table: &Table, config: Option<&ParquetWriterConfig>) -> WriterPropertiesBuilder {
+    writer_properties_builder_with_config(table.metadata(), config)
+}
+
+/// Build [`WriterProperties`] derived from table properties, with an optional builder callback.
+pub fn writer_properties_for_table(table: &Table, extra_builder: impl FnOnce(WriterPropertiesBuilder) -> WriterPropertiesBuilder) -> WriterProperties {
+    writer_properties_for_table_with_config(table, None, extra_builder)
+}
+
+/// Build [`WriterProperties`] derived from table properties and config, with an optional builder callback.
+pub fn writer_properties_for_table_with_config(
+    table: &Table,
+    config: Option<&ParquetWriterConfig>,
+    extra_builder: impl FnOnce(WriterPropertiesBuilder) -> WriterPropertiesBuilder,
+) -> WriterProperties {
+    extra_builder(writer_properties_builder_for_table_with_config(table, config)).build()
+}
 
 /// Materialize a string-like column (Utf8, LargeUtf8 or RunEndEncoded<_, Utf8>) as a plain
 /// `StringArray`. Iceberg emits the `_file` metadata column run-end encoded.
@@ -125,5 +424,75 @@ mod tests {
         assert_eq!(run.len(), n);
         assert_eq!(run.run_ends().values(), &[n as i32]);
         assert_eq!(run.values().len(), 1);
+    }
+
+    #[test]
+    fn parse_property_usize_validations() {
+        let mut props = HashMap::new();
+        props.insert("valid".to_string(), " 65536 ".to_string());
+        props.insert("zero".to_string(), "0".to_string());
+        props.insert("neg".to_string(), "-10".to_string());
+        props.insert("invalid".to_string(), "abc".to_string());
+
+        assert_eq!(parse_property_usize(&props, "valid"), Some(65536));
+        assert_eq!(parse_property_usize(&props, "zero"), None);
+        assert_eq!(parse_property_usize(&props, "neg"), None);
+        assert_eq!(parse_property_usize(&props, "invalid"), None);
+        assert_eq!(parse_property_usize(&props, "missing"), None);
+    }
+
+    #[test]
+    fn parse_compression_codec_variants() {
+        assert_eq!(parse_compression_codec("uncompressed", None), Some(Compression::UNCOMPRESSED));
+        assert_eq!(parse_compression_codec("SNAPPY", None), Some(Compression::SNAPPY));
+        assert_eq!(parse_compression_codec("zstd", None), Some(Compression::ZSTD(Default::default())));
+        assert_eq!(
+            parse_compression_codec("zstd", Some(3)),
+            Some(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+        );
+        assert_eq!(
+            parse_compression_codec("gzip", Some(9)),
+            Some(Compression::GZIP(GzipLevel::try_new(9).unwrap()))
+        );
+        assert_eq!(parse_compression_codec("unknown", None), None);
+    }
+
+    #[test]
+    fn parquet_writer_config_presets_and_properties() {
+        let point = ParquetWriterConfig::point_lookup_preset();
+        assert_eq!(point.page_size_bytes, Some(64 * 1024));
+        assert_eq!(point.page_row_limit, Some(1000));
+        assert_eq!(point.row_group_size_bytes, Some(64 * 1024 * 1024));
+        assert_eq!(point.row_group_row_limit, Some(100_000));
+        assert_eq!(point.compression_codec.as_deref(), Some("zstd"));
+        assert_eq!(point.compression_level, Some(3));
+        assert!(!point.enforce);
+
+        let props = point.to_properties();
+        assert_eq!(props.get(PROP_PARQUET_PAGE_SIZE_BYTES).map(|s| s.as_str()), Some("65536"));
+        assert_eq!(props.get(PROP_PARQUET_PAGE_ROW_LIMIT).map(|s| s.as_str()), Some("1000"));
+        assert_eq!(props.get(PROP_PARQUET_ROW_GROUP_SIZE_BYTES).map(|s| s.as_str()), Some("67108864"));
+        assert_eq!(props.get(PROP_PARQUET_ROW_GROUP_ROW_LIMIT).map(|s| s.as_str()), Some("100000"));
+        assert_eq!(props.get(PROP_PARQUET_COMPRESSION_CODEC).map(|s| s.as_str()), Some("zstd"));
+        assert_eq!(props.get(PROP_PARQUET_COMPRESSION_LEVEL).map(|s| s.as_str()), Some("3"));
+
+        let analytic = ParquetWriterConfig::analytical_preset();
+        assert_eq!(analytic.page_size_bytes, Some(1024 * 1024));
+        assert_eq!(analytic.page_row_limit, Some(20_000));
+        assert_eq!(analytic.row_group_size_bytes, Some(128 * 1024 * 1024));
+    }
+
+    #[test]
+    fn parquet_writer_config_validation() {
+        assert!(ParquetWriterConfig::point_lookup_preset().validate().is_ok());
+        assert!(ParquetWriterConfig::analytical_preset().validate().is_ok());
+        assert!(ParquetWriterConfig::default().validate().is_ok());
+
+        assert!(ParquetWriterConfig::new().with_page_size_bytes(0).validate().is_err());
+        assert!(ParquetWriterConfig::new().with_page_row_limit(0).validate().is_err());
+        assert!(ParquetWriterConfig::new().with_row_group_size_bytes(0).validate().is_err());
+        assert!(ParquetWriterConfig::new().with_row_group_row_limit(0).validate().is_err());
+        assert!(ParquetWriterConfig::new().with_dict_size_bytes(0).validate().is_err());
+        assert!(ParquetWriterConfig::new().with_compression("invalid_codec", None).validate().is_err());
     }
 }

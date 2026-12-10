@@ -111,6 +111,8 @@ fn route_action(method: &str, path: &str) -> Option<(String, Action)> {
         ("POST", ["write"]) => Action::Write,
         ("POST", ["indexes"]) => Action::Write,
         ("POST", ["indexes", "refresh"]) => Action::Write,
+        ("GET", ["properties"]) => Action::Read,
+        ("PATCH", ["properties"]) => Action::Write,
         _ => return None,
     };
     Some((table, action))

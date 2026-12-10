@@ -42,10 +42,9 @@ use iceberg::writer::partitioning::unpartitioned_writer::UnpartitionedWriter;
 use iceberg::{Catalog, Result, Runtime, TableIdent, TableUpdate};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
-use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
 
-use crate::arrow_util::{conform, field_id, to_string_array};
+use crate::arrow_util::{ParquetWriterConfig, conform, field_id, to_string_array, writer_properties_for_table_with_config};
 use crate::commit::{CommitPhase, TableChange, TableCommitter, is_conflict};
 use crate::delete_writer::{FileDeletes, write_deletes_cached};
 use crate::error::{ext, feature, invalid, unexpected};
@@ -125,6 +124,7 @@ pub struct RowMutator {
     max_attempts: u32,
     target_file_size: Option<usize>,
     index_ring_depth: usize,
+    parquet_configs: HashMap<TableIdent, ParquetWriterConfig>,
 }
 
 impl std::fmt::Debug for RowMutator {
@@ -145,6 +145,7 @@ impl RowMutator {
             max_attempts: 4,
             target_file_size: None,
             index_ring_depth: crate::manager::DEFAULT_INDEX_RING_DEPTH,
+            parquet_configs: HashMap::new(),
         }
     }
 
@@ -159,6 +160,18 @@ impl RowMutator {
     /// A batch is never split across files.
     pub fn with_target_file_size(mut self, bytes: Option<usize>) -> Self {
         self.target_file_size = bytes;
+        self
+    }
+
+    /// Configure base table Parquet writer properties for a specific table.
+    pub fn with_parquet_config(mut self, ident: TableIdent, config: ParquetWriterConfig) -> Self {
+        self.parquet_configs.insert(ident, config);
+        self
+    }
+
+    /// Configure base table Parquet writer properties for multiple tables.
+    pub fn with_parquet_configs(mut self, configs: HashMap<TableIdent, ParquetWriterConfig>) -> Self {
+        self.parquet_configs.extend(configs);
         self
     }
 
@@ -380,7 +393,8 @@ impl RowMutator {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let written = write_deletes_cached(&table, deletes, &self.cache.dv).await?;
-                let new_files = write_data_files(&table, batches).await?;
+                let parquet_cfg = self.parquet_configs.get(table.identifier());
+                let new_files = write_data_files_with_config(&table, batches, false, self.target_file_size, parquet_cfg).await?;
                 let mut snap = SnapshotBuilder::new(&table);
                 let new_id = snap.snapshot_id();
                 snap.add_delete_files(written.added)
@@ -488,7 +502,8 @@ impl RowMutator {
             }
         }
         out.extend(batches.iter().cloned());
-        let new_files = write_data_files(table, out).await?;
+        let parquet_cfg = self.parquet_configs.get(table.identifier());
+        let new_files = write_data_files_with_config(table, out, false, self.target_file_size, parquet_cfg).await?;
         let mut snap = SnapshotBuilder::new(table);
         let new_id = snap.snapshot_id();
         snap.remove_data_files(removed_files)
@@ -522,7 +537,8 @@ impl RowMutator {
         batches: Vec<RecordBatch>,
         rows: u64,
     ) -> std::result::Result<WriteOutcome, AttemptErr> {
-        let mut tap = DataTap::open(table, self.target_file_size)?;
+        let parquet_cfg = self.parquet_configs.get(table.identifier());
+        let mut tap = DataTap::open_with_config(table, self.target_file_size, parquet_cfg)?;
         for batch in batches {
             tap.write(batch).await?;
         }
@@ -615,8 +631,9 @@ impl RowMutator {
         let mut by_file: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
         let mut count = 0u64;
         let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
+        let parquet_cfg = self.parquet_configs.get(table.identifier());
         let mut tap = if transform.is_some() {
-            Some(DataTap::open(&table, self.target_file_size)?)
+            Some(DataTap::open_with_config(&table, self.target_file_size, parquet_cfg)?)
         } else {
             None
         };
@@ -1034,25 +1051,42 @@ async fn commit_changes(committer: &dyn TableCommitter, index_changes: Vec<Table
 }
 
 /// Write rows (table schema) as new data files of `table`.
+#[allow(dead_code)]
 pub(crate) async fn write_data_files(table: &Table, batches: Vec<RecordBatch>) -> Result<Vec<DataFile>> {
-    write_data_files_with(table, batches, false).await
+    write_data_files_with_config(table, batches, false, None, None).await
 }
 
 /// Like [`write_data_files`]. `page_index` writes Parquet offset/column indexes so a later
 /// point read can skip pages (compaction must set this; ingest writers keep the default).
+#[allow(dead_code)]
 pub(crate) async fn write_data_files_with(table: &Table, batches: Vec<RecordBatch>, page_index: bool) -> Result<Vec<DataFile>> {
+    write_data_files_with_config(table, batches, page_index, None, None).await
+}
+
+/// Like [`write_data_files_with`], optionally applying [`ParquetWriterConfig`] overrides/fallbacks.
+pub(crate) async fn write_data_files_with_config(
+    table: &Table,
+    batches: Vec<RecordBatch>,
+    page_index: bool,
+    target_file_size: Option<usize>,
+    config: Option<&ParquetWriterConfig>,
+) -> Result<Vec<DataFile>> {
     let schema = table.metadata().current_schema().clone();
     let spec = table.metadata().default_partition_spec().clone();
-    let mut props = WriterProperties::builder();
-    if page_index {
-        props = props.set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page);
-    }
-    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-        ParquetWriterBuilder::new(props.build(), schema.clone()),
-        table.file_io().clone(),
-        DefaultLocationGenerator::new(table.metadata())?,
-        DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
-    );
+    let props = writer_properties_for_table_with_config(table, config, |mut b| {
+        if page_index {
+            b = b.set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page);
+        }
+        b
+    });
+    let parquet = ParquetWriterBuilder::new(props, schema.clone());
+    let file_io = table.file_io().clone();
+    let location = DefaultLocationGenerator::new(table.metadata())?;
+    let name = DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet);
+    let rolling = match target_file_size {
+        Some(size) => RollingFileWriterBuilder::new(parquet, size, file_io, location, name),
+        None => RollingFileWriterBuilder::new_with_default_file_size(parquet, file_io, location, name),
+    };
     let builder = DataFileWriterBuilder::new(rolling);
     if spec.is_unpartitioned() {
         let mut w = UnpartitionedWriter::new(builder);

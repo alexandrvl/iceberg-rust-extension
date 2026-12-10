@@ -41,12 +41,12 @@ use iceberg::transform::create_transform_function;
 use iceberg::{Catalog, Result, Runtime, TableIdent};
 use roaring::RoaringTreemap;
 
-use crate::arrow_util::{conform, to_string_array};
+use crate::arrow_util::{ParquetWriterConfig, conform, to_string_array};
 use crate::commit::{TableCommitter, is_conflict};
 use crate::deletes::{DeleteResolver, DvCache};
 use crate::error::{ext, feature, invalid, unexpected};
 use crate::manager::{IndexEntryWriter, IndexManager, RefreshOutcome, synced_is_ancestor};
-use crate::mutate::{IndexSync, commit_with_indexes, write_data_files_with};
+use crate::mutate::{IndexSync, commit_with_indexes, write_data_files_with_config};
 use crate::registry::{self, IndexDefinition, PartitionStrategy};
 use crate::schema::{COL_FILE, COL_KEY, COL_POS, COL_SEQ, task_partition_key};
 use crate::snapshot::{DeleteFileKey, MANIFEST_BINPACK_MIN_MANIFESTS, SnapshotBuilder};
@@ -170,6 +170,7 @@ pub struct Maintenance {
     committer: Arc<dyn TableCommitter>,
     max_attempts: u32,
     index_ring_depth: usize,
+    parquet_configs: HashMap<TableIdent, ParquetWriterConfig>,
 }
 
 impl std::fmt::Debug for Maintenance {
@@ -185,6 +186,7 @@ impl Maintenance {
             committer,
             max_attempts: 4,
             index_ring_depth: crate::manager::DEFAULT_INDEX_RING_DEPTH,
+            parquet_configs: HashMap::new(),
         }
     }
 
@@ -197,6 +199,18 @@ impl Maintenance {
     /// compaction. Clamped to `1..=MAX_INDEX_RING_DEPTH`.
     pub fn with_index_ring_depth(mut self, depth: usize) -> Self {
         self.index_ring_depth = crate::manager::clamp_index_ring_depth(depth);
+        self
+    }
+
+    /// Configure base table Parquet writer properties for a specific table.
+    pub fn with_parquet_config(mut self, ident: TableIdent, config: ParquetWriterConfig) -> Self {
+        self.parquet_configs.insert(ident, config);
+        self
+    }
+
+    /// Configure base table Parquet writer properties for multiple tables.
+    pub fn with_parquet_configs(mut self, configs: HashMap<TableIdent, ParquetWriterConfig>) -> Self {
+        self.parquet_configs.extend(configs);
         self
     }
 
@@ -659,7 +673,7 @@ impl Maintenance {
                 });
             }
         }
-        chosen = keep_one_partition(chosen, opts.max_files, !opts.force_paths.is_empty());
+        chosen = keep_one_partition(chosen, opts.max_files, !opts.force_paths.is_empty(), opts.rewrite_order);
         // Removing a file requires reading all of it: refuse split tasks (byte ranges)
         // instead of silently losing the rows outside the planned range.
         if let Some(t) = chosen.iter().find(|t| t.start() != 0 || t.length() != t.file_size_in_bytes()) {
@@ -715,7 +729,8 @@ impl Maintenance {
         let new_files = if batches.is_empty() {
             vec![]
         } else {
-            write_data_files_with(&table, batches, true).await?
+            let parquet_cfg = self.parquet_configs.get(base);
+            write_data_files_with_config(&table, batches, true, None, parquet_cfg).await?
         };
 
         let mut snap = SnapshotBuilder::new(&table);
@@ -841,6 +856,127 @@ impl FileLister for LocalFileLister {
     }
 }
 
+/// Concurrency limit for deleting orphan files from storage.
+const ORPHAN_DELETE_CONCURRENCY: usize = 32;
+
+/// [`FileLister`] powered by OpenDAL, supporting S3, MinIO, SeaweedFS, in-memory, and other storage services.
+#[cfg(any(feature = "server", feature = "opendal-s3"))]
+#[derive(Debug, Clone)]
+pub struct OpendalFileLister {
+    op: opendal::Operator,
+    scheme: String,
+    bucket: Option<String>,
+}
+
+#[cfg(any(feature = "server", feature = "opendal-s3"))]
+impl OpendalFileLister {
+    /// Create a new lister for the given operator and URI scheme (e.g. `"s3"`, `"memory"`).
+    pub fn new(op: opendal::Operator, scheme: impl Into<String>) -> Self {
+        Self {
+            op,
+            scheme: scheme.into(),
+            bucket: None,
+        }
+    }
+
+    /// Constrain the lister to a specific bucket name.
+    pub fn with_bucket(mut self, bucket: impl Into<String>) -> Self {
+        self.bucket = Some(bucket.into());
+        self
+    }
+
+    /// Convenience constructor for S3 storage.
+    pub fn s3(op: opendal::Operator, bucket: impl Into<String>) -> Self {
+        Self::new(op, "s3").with_bucket(bucket)
+    }
+
+    /// Convenience constructor for in-memory testing.
+    pub fn memory(op: opendal::Operator) -> Self {
+        Self::new(op, "memory")
+    }
+}
+
+#[cfg(any(feature = "server", feature = "opendal-s3"))]
+#[async_trait::async_trait]
+impl FileLister for OpendalFileLister {
+    async fn list(&self, location: &str) -> Result<Vec<ListedFile>> {
+        let (location_scheme, authority, rel_path) = if let Some(parts) = crate::pointer_path::split_uri(location) {
+            (parts.scheme, parts.authority, parts.path.trim_start_matches('/'))
+        } else if location.starts_with('/') {
+            ("file", "", location.trim_start_matches('/'))
+        } else {
+            return Err(invalid(format!("OpendalFileLister requires a valid URI or absolute path, got {location}")));
+        };
+
+        let scheme = if self.scheme.is_empty() { location_scheme } else { &self.scheme };
+
+        if let Some(expected_bucket) = &self.bucket
+            && !authority.is_empty()
+            && authority != expected_bucket
+        {
+            return Err(invalid(format!(
+                "location bucket '{authority}' does not match lister bucket '{expected_bucket}'"
+            )));
+        }
+
+        let list_path = if rel_path.is_empty() || rel_path.ends_with('/') {
+            rel_path.to_string()
+        } else {
+            format!("{rel_path}/")
+        };
+
+        let mut lister = self
+            .op
+            .lister_with(&list_path)
+            .recursive(true)
+            .await
+            .map_err(|e| unexpected(format!("failed to list location {location}")).with_source(e))?;
+
+        let is_bare = !location.contains("://");
+        let mut out = Vec::new();
+        while let Some(entry) = lister
+            .try_next()
+            .await
+            .map_err(|e| unexpected(format!("iteration error listing {location}")).with_source(e))?
+        {
+            let path = entry.path();
+            if path.ends_with('/') || entry.metadata().mode().is_dir() {
+                continue;
+            }
+
+            let meta = entry.metadata();
+            let modified_ms = if let Some(t) = meta.last_modified() {
+                std::time::SystemTime::from(t)
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_millis() as i64)
+            } else {
+                match self.op.stat(path).await {
+                    Ok(m) => m
+                        .last_modified()
+                        .map(std::time::SystemTime::from)
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64),
+                    Err(_) => None,
+                }
+            };
+
+            let clean_path = path.trim_start_matches('/');
+            let full_path = if is_bare && (scheme == "file" || scheme.is_empty()) {
+                format!("/{clean_path}")
+            } else if authority.is_empty() {
+                format!("{scheme}:///{clean_path}")
+            } else {
+                format!("{scheme}://{authority}/{clean_path}")
+            };
+
+            out.push(ListedFile { path: full_path, modified_ms });
+        }
+
+        Ok(out)
+    }
+}
+
 /// `(scheme prefix to re-attach, absolute path)` of a local location.
 fn split_local(location: &str) -> Option<(&'static str, &str)> {
     if let Some(p) = location.strip_prefix("file://") {
@@ -852,12 +988,46 @@ fn split_local(location: &str) -> Option<(&'static str, &str)> {
     }
 }
 
-/// Comparable form of a path: local scheme variants collapse to the bare path.
-fn normalize_path(p: &str) -> String {
-    match split_local(p) {
-        Some((_, path)) => path.to_string(),
-        None => p.to_string(),
+/// Comparable form of a path: local scheme variants collapse to the bare path and
+/// redundant slashes are collapsed (matching POSIX filesystem semantics). S3 scheme
+/// variants (`s3`, `s3a`, `s3n`) collapse to `s3` while preserving the exact cloud
+/// object key path so distinct object keys are never masked or conflated.
+pub(crate) fn normalize_path(p: &str) -> String {
+    if let Some((_, path)) = split_local(p) {
+        return collapse_slashes(path);
     }
+    if let Some(parts) = crate::pointer_path::split_uri(p) {
+        let scheme = match parts.scheme {
+            "s3a" | "s3n" => "s3",
+            s => s,
+        };
+        let path = parts.path;
+        if path.is_empty() {
+            return format!("{scheme}://{}", parts.authority);
+        }
+        if !path.starts_with('/') {
+            return format!("{scheme}://{}/{path}", parts.authority);
+        }
+        return format!("{scheme}://{}{path}", parts.authority);
+    }
+    collapse_slashes(p)
+}
+
+fn collapse_slashes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for c in s.chars() {
+        if c == '/' {
+            if !prev_slash {
+                out.push(c);
+                prev_slash = true;
+            }
+        } else {
+            out.push(c);
+            prev_slash = false;
+        }
+    }
+    out
 }
 
 /// Options for [`Maintenance::remove_orphan_files`].
@@ -895,7 +1065,7 @@ pub struct OrphanOutcome {
 
 impl Maintenance {
     /// Delete unreferenced files under the locations of `base` and of every index table.
-    pub async fn remove_orphan_files(&self, base: &TableIdent, lister: &dyn FileLister, opts: OrphanOptions) -> Result<OrphanOutcome> {
+    pub async fn remove_orphan_files(&self, base: &TableIdent, lister: &(impl FileLister + ?Sized), opts: OrphanOptions) -> Result<OrphanOutcome> {
         let table = self.catalog.load_table(base).await?;
         let mut tables = vec![table.clone()];
         for def in registry::list_indexes(table.metadata())?.values() {
@@ -929,10 +1099,15 @@ impl Maintenance {
                 .map(|f| f.path)
                 .collect();
             orphans.sort();
-            if !opts.dry_run {
-                for p in &orphans {
-                    t.file_io().delete(p).await?;
-                }
+            if !opts.dry_run && !orphans.is_empty() {
+                futures::stream::iter(orphans.clone())
+                    .map(|p| {
+                        let io = t.file_io();
+                        async move { io.delete(&p).await }
+                    })
+                    .buffer_unordered(ORPHAN_DELETE_CONCURRENCY)
+                    .try_collect::<Vec<_>>()
+                    .await?;
             }
             out.orphans.extend(orphans);
         }
@@ -979,7 +1154,9 @@ async fn referenced_files(table: &Table) -> Result<HashSet<String>> {
 
 /// When `max_files` caps a pass, rewrite files of one partition only so output stays
 /// partition-aligned. `force` (layout rewrite of a named path) skips grouping.
-fn keep_one_partition(mut chosen: Vec<FileScanTask>, max: Option<usize>, force: bool) -> Vec<FileScanTask> {
+/// When `order` is `DeletesDesc`, a 50/50 quota between files with deletes and pure
+/// small files prevents starvation of pure small files during write storms.
+fn keep_one_partition(mut chosen: Vec<FileScanTask>, max: Option<usize>, force: bool, order: RewriteOrder) -> Vec<FileScanTask> {
     if !force && max.is_some() {
         let mut groups: BTreeMap<String, Vec<FileScanTask>> = BTreeMap::new();
         for t in chosen {
@@ -996,10 +1173,50 @@ fn keep_one_partition(mut chosen: Vec<FileScanTask>, max: Option<usize>, force: 
             })
             .unwrap_or_default();
     }
-    if let Some(n) = max {
+    let Some(n) = max else {
+        return chosen;
+    };
+    if force || order == RewriteOrder::SizeAsc {
         chosen.truncate(n);
+        return chosen;
     }
-    chosen
+
+    // RewriteOrder::DeletesDesc: reserve a 50/50 quota between files with deletes
+    // and pure small files (without deletes) to prevent starvation during write storms.
+    let (mut with_deletes, mut pure_small): (Vec<_>, Vec<_>) = chosen.into_iter().partition(|t| !t.deletes().is_empty());
+
+    with_deletes.sort_by(|a, b| {
+        b.deletes()
+            .len()
+            .cmp(&a.deletes().len())
+            .then(a.file_size_in_bytes().cmp(&b.file_size_in_bytes()))
+    });
+    pure_small.sort_by(|a, b| {
+        a.file_size_in_bytes()
+            .cmp(&b.file_size_in_bytes())
+            .then(b.deletes().len().cmp(&a.deletes().len()))
+    });
+
+    let (take_del, take_small) = quota_split_counts(with_deletes.len(), pure_small.len(), n);
+    if take_del == 0 && take_small == 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(take_del + take_small);
+    out.extend(with_deletes.into_iter().take(take_del));
+    out.extend(pure_small.into_iter().take(take_small));
+    out
+}
+
+/// Calculate how many files with deletes and pure small files to select under `max` budget.
+/// Reserves 50% for files with deletes and 50% for pure small files, with mutual rollover.
+fn quota_split_counts(with_deletes_len: usize, pure_small_len: usize, max: usize) -> (usize, usize) {
+    let half = max / 2;
+    let target_del = max.saturating_sub(half);
+    let take_del = with_deletes_len.min(target_del);
+    let take_small = pure_small_len.min(max.saturating_sub(take_del));
+    let take_del = with_deletes_len.min(max.saturating_sub(take_small));
+    if take_del == 0 && take_small < 2 { (0, 0) } else { (take_del, take_small) }
 }
 
 fn partition_key(task: &FileScanTask) -> String {
@@ -1222,7 +1439,7 @@ async fn live_positions(table: &Table, def: &IndexDefinition) -> Result<LivePosi
 
 #[cfg(test)]
 mod tests {
-    use super::under_rewrite_limit;
+    use super::*;
 
     #[test]
     fn large_compacted_file_is_left_for_the_next_pass() {
@@ -1230,5 +1447,73 @@ mod tests {
         assert!(under_rewrite_limit(31, Some(32)));
         assert!(!under_rewrite_limit(32, Some(32)));
         assert!(!under_rewrite_limit(340_000_000, Some(32 << 20)));
+    }
+
+    #[test]
+    fn quota_split_counts_reserves_half_and_rolls_over() {
+        // Both have plenty: exactly 50/50 split
+        assert_eq!(quota_split_counts(20, 40, 16), (8, 8));
+        assert_eq!(quota_split_counts(4, 4, 4), (2, 2));
+
+        // Delete deficit: pure small files take leftover budget
+        assert_eq!(quota_split_counts(3, 40, 16), (3, 13));
+        assert_eq!(quota_split_counts(0, 20, 16), (0, 16));
+
+        // Small file deficit: files with deletes take leftover budget
+        assert_eq!(quota_split_counts(20, 2, 16), (14, 2));
+        assert_eq!(quota_split_counts(20, 0, 16), (16, 0));
+
+        // Small budgets (1 or 2 files)
+        assert_eq!(quota_split_counts(3, 0, 1), (1, 0));
+        assert_eq!(quota_split_counts(3, 3, 1), (1, 0)); // deletes prioritized for max=1
+        assert_eq!(quota_split_counts(0, 5, 1), (0, 0)); // 1 pure small file is not compacted
+        assert_eq!(quota_split_counts(1, 1, 2), (1, 1));
+        assert_eq!(quota_split_counts(0, 2, 2), (0, 2));
+    }
+
+    #[test]
+    fn normalize_path_handles_local_and_cloud_schemes() {
+        assert_eq!(normalize_path("file:///var/data/t.parquet"), "/var/data/t.parquet");
+        assert_eq!(normalize_path("/var/data/t.parquet"), "/var/data/t.parquet");
+        assert_eq!(normalize_path("file:///var//data///t.parquet"), "/var/data/t.parquet");
+        assert_eq!(normalize_path("/var//data///t.parquet"), "/var/data/t.parquet");
+
+        assert_eq!(normalize_path("s3://bucket/data/t.parquet"), "s3://bucket/data/t.parquet");
+        assert_eq!(normalize_path("s3a://bucket/data/t.parquet"), "s3://bucket/data/t.parquet");
+        assert_eq!(normalize_path("s3n://bucket/data/t.parquet"), "s3://bucket/data/t.parquet");
+        assert_eq!(normalize_path("s3a://bucket//data///t.parquet"), "s3://bucket//data///t.parquet");
+    }
+
+    #[cfg(any(feature = "server", feature = "opendal-s3"))]
+    #[tokio::test]
+    async fn opendal_file_lister_memory() {
+        use opendal::Operator;
+        use opendal::services::Memory;
+
+        let op = Operator::new(Memory::default()).unwrap();
+        op.write("warehouse/db/tbl/data/part1.parquet", bytes::Bytes::from("data1")).await.unwrap();
+        op.write("warehouse/db/tbl/data/part2.parquet", bytes::Bytes::from("data2")).await.unwrap();
+        op.write("warehouse/db/tbl/metadata/snap1.avro", bytes::Bytes::from("snap1")).await.unwrap();
+        // Directory marker created via create_dir
+        op.create_dir("warehouse/db/tbl/data/").await.unwrap();
+
+        let lister = OpendalFileLister::memory(op.clone());
+        let files = lister.list("memory:///warehouse/db/tbl").await.unwrap();
+        assert_eq!(files.len(), 3, "directory marker should be excluded: {files:?}");
+        assert!(files.iter().any(|f| f.path == "memory:///warehouse/db/tbl/data/part1.parquet"));
+        assert!(files.iter().any(|f| f.path == "memory:///warehouse/db/tbl/data/part2.parquet"));
+        assert!(files.iter().any(|f| f.path == "memory:///warehouse/db/tbl/metadata/snap1.avro"));
+    }
+
+    #[cfg(any(feature = "server", feature = "opendal-s3"))]
+    #[tokio::test]
+    async fn opendal_file_lister_bucket_mismatch() {
+        use opendal::Operator;
+        use opendal::services::Memory;
+
+        let op = Operator::new(Memory::default()).unwrap();
+        let lister = OpendalFileLister::s3(op, "my-bucket");
+        let err = lister.list("s3://other-bucket/warehouse/db/tbl").await.unwrap_err();
+        assert!(err.to_string().contains("does not match lister bucket"));
     }
 }

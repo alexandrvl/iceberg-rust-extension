@@ -1,6 +1,6 @@
 //! YAML configuration for the REST server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,9 +9,10 @@ use iceberg::io::{
     S3_SECRET_ACCESS_KEY,
 };
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::{Catalog, CatalogBuilder, Result};
+use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, Result, TableIdent};
 use serde::Deserialize;
 
+use crate::arrow_util::ParquetWriterConfig;
 use crate::commit::{CatalogSwapCommitter, TableCommitter};
 use crate::error::{ext, invalid};
 use crate::manager::{DEFAULT_INDEX_RING_DEPTH, MAX_INDEX_RING_DEPTH};
@@ -220,7 +221,7 @@ pub struct OptimizeSection {
     /// Keep at least this many snapshots. Omit to use table properties.
     #[serde(default)]
     pub expire_retain_last: Option<usize>,
-    /// Delete unreferenced files older than this. `None` or `0` skips orphan listing (needed on S3).
+    /// Delete unreferenced files older than this. `None` or `0` skips orphan listing.
     #[serde(default)]
     pub orphan_max_age_ms: Option<u64>,
 }
@@ -342,6 +343,47 @@ pub struct StorageSection {
     pub warehouse_path: Option<String>,
 }
 
+impl StorageSection {
+    /// Build an S3 [`OpendalFileLister`](crate::OpendalFileLister) suitable for the given table location.
+    pub fn build_s3_lister(&self, location: &str) -> iceberg::Result<crate::OpendalFileLister> {
+        let parts = crate::pointer_path::split_uri(location)
+            .ok_or_else(|| iceberg::Error::new(iceberg::ErrorKind::DataInvalid, format!("Invalid S3 location: {location}")))?;
+        let bucket = parts.authority;
+        if bucket.is_empty() {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::DataInvalid,
+                format!("Missing bucket in S3 location: {location}"),
+            ));
+        }
+
+        let mut cfg = opendal::services::S3Config::default();
+        cfg.bucket = bucket.to_string();
+        cfg.enable_virtual_host_style = !self.path_style_access;
+        if let Some(v) = &self.endpoint {
+            cfg.endpoint = Some(v.clone());
+        }
+        if let Some(v) = &self.access_key_id {
+            cfg.access_key_id = Some(v.clone());
+        }
+        if let Some(v) = &self.secret_access_key {
+            cfg.secret_access_key = Some(v.clone());
+        }
+        if let Some(v) = &self.region {
+            cfg.region = Some(v.clone());
+        }
+        if self.access_key_id.is_some() {
+            cfg.disable_config_load = true;
+            cfg.disable_ec2_metadata = true;
+        }
+
+        use opendal::Configurator;
+        let op = opendal::Operator::new(cfg.into_builder())
+            .map_err(|e| iceberg::Error::new(iceberg::ErrorKind::Unexpected, "failed to build opendal operator").with_source(e))?;
+
+        Ok(crate::OpendalFileLister::s3(op, bucket))
+    }
+}
+
 /// `catalog` section.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -361,6 +403,20 @@ pub struct CatalogSection {
     pub storage: StorageSection,
 }
 
+/// Optional per-table default Parquet settings for secondary indexes.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IndexDefaults {
+    #[serde(default)]
+    pub page_size_bytes: Option<usize>,
+    #[serde(default)]
+    pub page_row_limit: Option<usize>,
+    #[serde(default)]
+    pub row_group_size_bytes: Option<usize>,
+    #[serde(default)]
+    pub row_group_row_limit: Option<usize>,
+}
+
 /// One exposed table, keyed `namespace.table` in the file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -374,6 +430,10 @@ pub struct TableSection {
     pub read_tokens: Vec<String>,
     #[serde(default)]
     pub write_tokens: Vec<String>,
+    #[serde(default)]
+    pub index_defaults: Option<IndexDefaults>,
+    #[serde(default)]
+    pub parquet: Option<ParquetWriterConfig>,
 }
 
 /// Loaded server configuration. Tokens have already been expanded from the environment.
@@ -397,6 +457,20 @@ impl ServerConfig {
     pub fn from_path(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).map_err(ext("read config"))?;
         Self::from_yaml(&text)
+    }
+
+    /// Extract a map of table identifier to configured [`ParquetWriterConfig`] for exposed tables.
+    pub fn table_parquet_configs(&self) -> HashMap<TableIdent, ParquetWriterConfig> {
+        let mut map = HashMap::new();
+        for (key, section) in &self.tables {
+            if let Some(p) = &section.parquet
+                && let Some((ns, tbl)) = key.split_once('.')
+            {
+                let ident = TableIdent::new(NamespaceIdent::new(ns.to_string()), tbl.to_string());
+                map.insert(ident, p.clone());
+            }
+        }
+        map
     }
 
     fn from_yaml_with(text: &str, get: impl Fn(&str) -> Option<String>) -> Result<Self> {
@@ -501,6 +575,23 @@ impl ServerConfig {
                 None if !needs_key => {}
                 Some(_) => return Err(invalid(format!("{key} primary_key must contain exactly one column"))),
                 None => return Err(invalid(format!("{key} primary_key is required for this write mode"))),
+            }
+            if let Some(defaults) = &table.index_defaults {
+                if defaults.page_size_bytes == Some(0) {
+                    return Err(invalid(format!("{key} index_defaults.page_size_bytes must be > 0")));
+                }
+                if defaults.page_row_limit == Some(0) {
+                    return Err(invalid(format!("{key} index_defaults.page_row_limit must be > 0")));
+                }
+                if defaults.row_group_size_bytes == Some(0) {
+                    return Err(invalid(format!("{key} index_defaults.row_group_size_bytes must be > 0")));
+                }
+                if defaults.row_group_row_limit == Some(0) {
+                    return Err(invalid(format!("{key} index_defaults.row_group_row_limit must be > 0")));
+                }
+            }
+            if let Some(parquet) = &table.parquet {
+                parquet.validate().map_err(|e| invalid(format!("{key} parquet: {}", e.message())))?;
             }
         }
         Ok(())
@@ -855,5 +946,68 @@ tables:
         );
         let err = ServerConfig::from_yaml(&text).unwrap_err();
         assert!(err.to_string().contains("a.b.c"), "{err}");
+    }
+
+    #[test]
+    fn parses_index_defaults() {
+        let text = rest_shell(
+            r#"
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    index_defaults:
+      page_size_bytes: 65536
+      page_row_limit: 1000
+      row_group_size_bytes: 8388608
+      row_group_row_limit: 50000
+"#,
+        );
+        let cfg = ServerConfig::from_yaml(&text).unwrap();
+        let table = cfg.tables.get("ns.orders").unwrap();
+        let defaults = table.index_defaults.as_ref().unwrap();
+        assert_eq!(defaults.page_size_bytes, Some(65536));
+        assert_eq!(defaults.page_row_limit, Some(1000));
+        assert_eq!(defaults.row_group_size_bytes, Some(8388608));
+        assert_eq!(defaults.row_group_row_limit, Some(50000));
+
+        let bad_zero = text.replace("page_size_bytes: 65536", "page_size_bytes: 0");
+        assert!(ServerConfig::from_yaml(&bad_zero).is_err());
+    }
+
+    #[test]
+    fn parses_parquet_config() {
+        let text = rest_shell(
+            r#"
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    parquet:
+      page_size_bytes: 65536
+      page_row_limit: 1000
+      row_group_size_bytes: 67108864
+      row_group_row_limit: 100000
+      dict_size_bytes: 2097152
+      compression_codec: zstd
+      compression_level: 3
+      enforce: true
+"#,
+        );
+        let cfg = ServerConfig::from_yaml(&text).unwrap();
+        let table = cfg.tables.get("ns.orders").unwrap();
+        let p = table.parquet.as_ref().unwrap();
+        assert_eq!(p.page_size_bytes, Some(65536));
+        assert_eq!(p.page_row_limit, Some(1000));
+        assert_eq!(p.row_group_size_bytes, Some(67108864));
+        assert_eq!(p.row_group_row_limit, Some(100000));
+        assert_eq!(p.dict_size_bytes, Some(2097152));
+        assert_eq!(p.compression_codec.as_deref(), Some("zstd"));
+        assert_eq!(p.compression_level, Some(3));
+        assert!(p.enforce);
+
+        let bad_zero = text.replace("page_size_bytes: 65536", "page_size_bytes: 0");
+        assert!(ServerConfig::from_yaml(&bad_zero).is_err());
+
+        let bad_codec = text.replace("compression_codec: zstd", "compression_codec: nonexistent_codec");
+        assert!(ServerConfig::from_yaml(&bad_codec).is_err());
     }
 }

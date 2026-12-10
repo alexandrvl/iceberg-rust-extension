@@ -24,6 +24,14 @@ struct CreateIndexBody {
     /// `global` (default) or `aligned`.
     #[serde(default)]
     strategy: Option<String>,
+    #[serde(default)]
+    page_size_bytes: Option<usize>,
+    #[serde(default)]
+    page_row_limit: Option<usize>,
+    #[serde(default)]
+    row_group_size_bytes: Option<usize>,
+    #[serde(default)]
+    row_group_row_limit: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,6 +64,9 @@ pub async fn create(
     if body.name.is_empty() || body.column.is_empty() {
         return Err(invalid("name and column are required").into());
     }
+    if body.page_size_bytes == Some(0) || body.page_row_limit == Some(0) || body.row_group_size_bytes == Some(0) || body.row_group_row_limit == Some(0) {
+        return Err(invalid("page and row group limits must be greater than 0").into());
+    }
     let strategy = match body.strategy.as_deref() {
         None | Some("global") => PartitionStrategy::Global,
         Some("aligned") => PartitionStrategy::Aligned,
@@ -63,6 +74,12 @@ pub async fn create(
     };
     let ident = super::ident(&ns, &table)?;
     let key = format!("{ns}.{table}");
+    let table_defaults = state.config.tables.get(&key).and_then(|t| t.index_defaults.as_ref());
+    let page_size_bytes = body.page_size_bytes.or_else(|| table_defaults.and_then(|d| d.page_size_bytes));
+    let page_row_limit = body.page_row_limit.or_else(|| table_defaults.and_then(|d| d.page_row_limit));
+    let row_group_size_bytes = body.row_group_size_bytes.or_else(|| table_defaults.and_then(|d| d.row_group_size_bytes));
+    let row_group_row_limit = body.row_group_row_limit.or_else(|| table_defaults.and_then(|d| d.row_group_row_limit));
+
     let _gate = state.write_locks.acquire(&key).await;
     let def = state
         .index_manager()
@@ -73,6 +90,10 @@ pub async fn create(
             CreateIndexOptions {
                 buckets: body.buckets.unwrap_or(DEFAULT_BUCKETS),
                 included: body.included,
+                page_size_bytes,
+                page_row_limit,
+                row_group_size_bytes,
+                row_group_row_limit,
                 strategy,
                 ..Default::default()
             },

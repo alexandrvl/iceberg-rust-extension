@@ -22,9 +22,9 @@ use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, 
 use iceberg::table::Table;
 use iceberg::writer::file_writer::location_generator::{DefaultLocationGenerator, LocationGenerator};
 use iceberg::writer::file_writer::{FileWriter, FileWriterBuilder, ParquetWriterBuilder};
-use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
 
+use crate::arrow_util::writer_properties_for_table;
 use crate::deletes::{DvCache, encode_deletion_vector, read_deletion_vector_cached, read_position_deletes};
 use crate::error::{ext, feature, invalid, unexpected};
 use crate::snapshot::DeleteFileKey;
@@ -214,7 +214,7 @@ async fn write_position_delete_files(table: &Table, files: Vec<FileDeletes>) -> 
             .build()?,
     );
     let arrow = Arc::new(schema_to_arrow_schema(&schema)?);
-    let builder = ParquetWriterBuilder::new(WriterProperties::builder().build(), schema.clone());
+    let builder = ParquetWriterBuilder::new(writer_properties_for_table(table, |b| b), schema.clone());
 
     // Group by partition; within a group, rows sorted by (file_path, pos) as the spec requires.
     type Group = (FileScanTask, BTreeMap<String, BTreeSet<i64>>);

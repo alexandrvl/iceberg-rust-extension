@@ -47,7 +47,10 @@ impl AppState {
         let write_locks = TableWriteLocks::default();
         let committer = Arc::new(LockingCommitter::new(committer, write_locks.clone()));
         let query = IndexedQuery::new(catalog.clone());
-        let mutator = RowMutator::new(catalog.clone(), committer.clone()).with_index_ring_depth(config.server.index_ring_depth);
+        let parquet_configs = config.table_parquet_configs();
+        let mutator = RowMutator::new(catalog.clone(), committer.clone())
+            .with_index_ring_depth(config.server.index_ring_depth)
+            .with_parquet_configs(parquet_configs);
         let groups = WriteGroups::new(
             config.server.group_commit_linger_ms,
             config.server.group_commit_max_batch_rows,
@@ -86,7 +89,9 @@ impl AppState {
     }
 
     pub(crate) fn maintenance(&self) -> Maintenance {
-        Maintenance::new(Arc::clone(&self.catalog), Arc::clone(&self.committer)).with_index_ring_depth(self.config.server.index_ring_depth)
+        Maintenance::new(Arc::clone(&self.catalog), Arc::clone(&self.committer))
+            .with_index_ring_depth(self.config.server.index_ring_depth)
+            .with_parquet_configs(self.config.table_parquet_configs())
     }
 }
 
@@ -488,23 +493,24 @@ pub async fn expire_once(state: &Arc<AppState>, ident: &TableIdent) -> Result<()
             .await?
     };
     tracing::info!(table = %ident, base_expired = out.base_expired, index_expired = out.index_expired, "expired snapshots");
-    if let Some(age) = opt.orphan_max_age_ms.filter(|n| *n > 0)
-        && state.config.catalog.storage.kind == super::config::StorageKind::Local
-    {
+    if let Some(age) = opt.orphan_max_age_ms.filter(|n| *n > 0) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let orphans = maint
-            .remove_orphan_files(
-                ident,
-                &crate::LocalFileLister,
-                crate::OrphanOptions {
-                    older_than_ms: now.saturating_sub(age as i64),
-                    dry_run: false,
-                },
-            )
-            .await?;
+        let opts = crate::OrphanOptions {
+            older_than_ms: now.saturating_sub(age as i64),
+            dry_run: false,
+        };
+        let orphans = match state.config.catalog.storage.kind {
+            super::config::StorageKind::Local => maint.remove_orphan_files(ident, &crate::LocalFileLister, opts).await?,
+            super::config::StorageKind::S3 => {
+                let table = state.catalog.load_table(ident).await?;
+                let location = table.metadata().location();
+                let lister = state.config.catalog.storage.build_s3_lister(location)?;
+                maint.remove_orphan_files(ident, &lister, opts).await?
+            }
+        };
         if !orphans.orphans.is_empty() {
             tracing::info!(table = %ident, n = orphans.orphans.len(), "removed orphan files");
         }

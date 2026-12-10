@@ -62,3 +62,17 @@ tables:
     primary_key: ["id"]       # exactly one column
     read_tokens: ["tok-analytics-readonly"]
     write_tokens: ["tok-ingest-pipeline"]
+    # index_defaults:
+    #   page_size_bytes: 65536
+    #   page_row_limit: 1000
+    #   row_group_size_bytes: 8388608
+    #   row_group_row_limit: 50000
+    # parquet:
+    #   page_size_bytes: 65536        # fine-grained data pages (64 KiB) for point lookups
+    #   page_row_limit: 1000          # page flushes after 1,000 rows across all columns
+    #   row_group_size_bytes: 67108864# 64 MiB row groups
+    #   row_group_row_limit: 100000   # cap rows per row group
+    #   dict_size_bytes: 2097152      # 2 MiB dictionary
+    #   compression_codec: zstd       # zstd | snappy | gzip | lz4 | uncompressed
+    #   compression_level: 3
+    #   enforce: false                # true to override table metadata properties; false for fallback

@@ -14,5 +14,6 @@ jobs:
       - run: cargo check --no-default-features --features index-core
       - run: cargo check --no-default-features --features datafusion-sql
       - run: cargo check --no-default-features --features rest-multi-commit
+      - run: cargo check --no-default-features --features opendal-s3
       - run: cargo check --no-default-features --features server
       - run: cargo test --all-features

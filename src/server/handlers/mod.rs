@@ -1,6 +1,7 @@
 mod health;
 mod index;
 mod metrics;
+mod properties;
 mod query;
 mod write;
 
@@ -15,6 +16,7 @@ use crate::error::invalid;
 pub use health::health;
 pub use index::{create as create_index, list as list_indexes, refresh as refresh_indexes};
 pub use metrics::metrics;
+pub use properties::{get_properties, patch_properties};
 pub use query::query;
 pub use write::write;
 
