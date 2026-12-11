@@ -15,8 +15,10 @@ class AccountingOracle:
         self.total_revision_rows = 0
         self.total_deactivation_rows = 0
         
-        # HTTP stats
+        # HTTP stats. total_write_requests is one logical submission.
+        # write_attempts counts each POST, including a retry of the same rows.
         self.total_write_requests = 0
+        self.write_attempts = 0
         self.successful_write_requests = 0
         self.failed_write_requests = 0
         self.total_query_requests = 0
@@ -33,6 +35,10 @@ class AccountingOracle:
         self.sample_states: Dict[str, Dict[str, Any]] = {}
         # surrogate_key -> record dict
         self.sample_surrogates: Dict[str, Dict[str, Any]] = {}
+
+    def record_attempt(self) -> None:
+        with self.lock:
+            self.write_attempts += 1
 
     def record_write(
         self,
@@ -108,6 +114,7 @@ class AccountingOracle:
                 "total_revision_rows": self.total_revision_rows,
                 "total_deactivation_rows": self.total_deactivation_rows,
                 "total_write_requests": self.total_write_requests,
+                "write_attempts": self.write_attempts,
                 "successful_write_requests": self.successful_write_requests,
                 "failed_write_requests": self.failed_write_requests,
                 "total_query_requests": self.total_query_requests,

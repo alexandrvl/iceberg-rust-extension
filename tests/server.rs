@@ -2,8 +2,9 @@
 
 #![cfg(feature = "server")]
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use axum::body::Body;
@@ -14,7 +15,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::expr::Reference;
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::spec::{DataFileFormat, Datum, FormatVersion, NestedField, PrimitiveType, Schema, Type};
+use iceberg::spec::{DataContentType, DataFileFormat, Datum, FormatVersion, NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -28,6 +29,7 @@ use iceberg_index_ext::server::{AppState, ServerConfig, expire_once, optimize_on
 use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexOrigin, IndexUse};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tower::ServiceExt;
 
 struct Env {
@@ -151,6 +153,36 @@ async fn call(env: &Env, method: &str, path: &str, token: Option<&str>, body: Op
     } else {
         serde_json::from_slice(&bytes).unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
     };
+    (status, json)
+}
+
+#[tokio::test]
+async fn write_body_above_two_mebibytes_uses_configured_limit() {
+    let env = setup().await;
+    let padding = " ".repeat(2_097_152);
+    let raw = format!("{padding}{{\"records\":[]}}");
+    assert!(raw.len() > 2_097_152 && raw.len() < 8_388_608, "len {}", raw.len());
+    let (status, body) = post_raw(&env, raw).await;
+    assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let over = " ".repeat(8_388_609);
+    let (status, body) = post_raw(&env, over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+}
+
+async fn post_raw(env: &Env, raw: String) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/tables/ns/orders/write")
+        .header("authorization", "Bearer write-token")
+        .header("content-type", "application/json")
+        .body(Body::from(raw))
+        .unwrap();
+    let res = app(env).oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()));
     (status, json)
 }
 
@@ -1760,4 +1792,890 @@ tables:
     let lister = cfg.catalog.storage.build_s3_lister("s3://my-bucket/warehouse/ns/orders").unwrap();
     let err = lister.list("s3://other-bucket/path").await.unwrap_err();
     assert!(err.to_string().contains("does not match lister bucket"));
+}
+
+/// Counts catalog submissions. `release` starts false to hold the response after submission.
+struct GatedCommitter {
+    inner: CatalogSwapCommitter,
+    events: Arc<Mutex<Vec<CommitLog>>>,
+    release: watch::Receiver<bool>,
+    submitted: watch::Sender<usize>,
+    submitted_count: Arc<AtomicUsize>,
+}
+
+#[derive(Debug, Clone)]
+struct CommitLog {
+    tables: Vec<String>,
+}
+
+impl std::fmt::Debug for GatedCommitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatedCommitter").finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl iceberg_index_ext::TableCommitter for GatedCommitter {
+    async fn commit(&self, changes: Vec<iceberg_index_ext::TableChange>) -> iceberg::Result<()> {
+        let tables = changes.iter().map(|change| ident_key(&change.ident)).collect();
+        self.events.lock().unwrap().push(CommitLog { tables });
+        let now = self.submitted_count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.submitted.send(now).ok();
+        let mut release = self.release.clone();
+        while !*release.borrow() {
+            if release.changed().await.is_err() {
+                break;
+            }
+        }
+        self.inner.commit(changes).await
+    }
+
+    fn atomic_multi_table(&self) -> bool {
+        self.inner.atomic_multi_table()
+    }
+}
+
+fn ident_key(ident: &TableIdent) -> String {
+    let mut parts = ident.namespace().clone().inner();
+    parts.push(ident.name().to_string());
+    parts.join(".")
+}
+
+fn is_base_key(key: &str) -> bool {
+    let name = key.rsplit('.').next().unwrap_or(key);
+    !name.contains("__idx_")
+}
+
+fn base_commit_count(events: &[CommitLog], table: &str) -> usize {
+    events
+        .iter()
+        .filter(|event| event.tables.iter().any(|key| key == table && is_base_key(key)))
+        .count()
+}
+
+struct PairEnv {
+    _dir: tempfile::TempDir,
+    catalog: Arc<dyn Catalog>,
+    orders: TableIdent,
+    alerts: TableIdent,
+}
+
+async fn setup_pair() -> PairEnv {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
+        .load(
+            "mem",
+            HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), dir.path().to_str().unwrap().to_string())]),
+        )
+        .await
+        .unwrap();
+    let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+    let ns = NamespaceIdent::new("ns".into());
+    catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+    let orders_schema = Schema::builder()
+        .with_fields(vec![
+            Arc::new(NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))),
+            Arc::new(NestedField::optional(2, "email", Type::Primitive(PrimitiveType::String))),
+            Arc::new(NestedField::optional(3, "amount", Type::Primitive(PrimitiveType::Long))),
+        ])
+        .build()
+        .unwrap();
+    let alerts_schema = Schema::builder()
+        .with_fields(vec![
+            Arc::new(NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))),
+            Arc::new(NestedField::optional(2, "text", Type::Primitive(PrimitiveType::String))),
+        ])
+        .build()
+        .unwrap();
+    catalog
+        .create_table(
+            &ns,
+            TableCreation::builder()
+                .name("orders".into())
+                .schema(orders_schema)
+                .format_version(FormatVersion::V3)
+                .build(),
+        )
+        .await
+        .unwrap();
+    catalog
+        .create_table(
+            &ns,
+            TableCreation::builder()
+                .name("alerts".into())
+                .schema(alerts_schema)
+                .format_version(FormatVersion::V3)
+                .build(),
+        )
+        .await
+        .unwrap();
+    PairEnv {
+        _dir: dir,
+        catalog,
+        orders: TableIdent::new(ns.clone(), "orders".into()),
+        alerts: TableIdent::new(ns, "alerts".into()),
+    }
+}
+
+fn pair_config(extra_server: &str) -> ServerConfig {
+    ServerConfig::from_yaml(&format!(
+        r#"
+server:
+  listen: "127.0.0.1:8080"
+  request_timeout_secs: 30
+  max_json_bytes: 8388608
+  max_rows: 10000
+  {extra_server}
+catalog:
+  type: rest
+  uri: "http://127.0.0.1:9"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+admin_tokens: ["admin-token"]
+tables:
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    read_tokens: ["orders-read"]
+    write_tokens: ["orders-write"]
+  "ns.alerts":
+    write_mode: append
+    allow_mode_override: false
+    read_tokens: ["alerts-read"]
+    write_tokens: ["alerts-write"]
+"#
+    ))
+    .unwrap()
+}
+
+fn gated_app(
+    catalog: Arc<dyn Catalog>,
+    cfg: ServerConfig,
+    release: watch::Receiver<bool>,
+) -> (axum::Router, Arc<Mutex<Vec<CommitLog>>>, watch::Receiver<usize>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (submitted_tx, submitted_rx) = watch::channel(0usize);
+    let committer = GatedCommitter {
+        inner: CatalogSwapCommitter::new(catalog.clone()),
+        events: Arc::clone(&events),
+        release,
+        submitted: submitted_tx,
+        submitted_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let state = Arc::new(AppState::new(catalog, Arc::new(committer), cfg));
+    (router(state), events, submitted_rx)
+}
+
+async fn base_data_paths(catalog: &dyn Catalog, ident: &TableIdent) -> Vec<String> {
+    let table = catalog.load_table(ident).await.unwrap();
+    if table.metadata().current_snapshot().is_none() {
+        return Vec::new();
+    }
+    let tasks: Vec<iceberg::scan::FileScanTask> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut paths: Vec<String> = tasks.iter().map(|task| task.data_file_path().to_string()).collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+async fn snapshot_ids(catalog: &dyn Catalog, ident: &TableIdent) -> Vec<i64> {
+    let table = catalog.load_table(ident).await.unwrap();
+    let mut ids: Vec<i64> = table.metadata().snapshots().map(|snapshot| snapshot.snapshot_id()).collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn added_paths(before: &[String], after: &[String]) -> Vec<String> {
+    let seen: HashSet<&str> = before.iter().map(String::as_str).collect();
+    after.iter().filter(|path| !seen.contains(path.as_str())).cloned().collect()
+}
+
+async fn scan_id_amount(catalog: &dyn Catalog, ident: &TableIdent, keys: &[i64]) -> Vec<(i64, i64)> {
+    let table = catalog.load_table(ident).await.unwrap();
+    let batches: Vec<RecordBatch> = table
+        .scan()
+        .select(["id", "amount"])
+        .with_filter(Reference::new("id").is_in(keys.iter().copied().map(Datum::long)))
+        .build()
+        .unwrap()
+        .to_arrow()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let id = batch.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        let amount = batch.column_by_name("amount").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        for i in 0..batch.num_rows() {
+            rows.push((id.value(i), amount.value(i)));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+async fn post_to(app: &axum::Router, path: &str, token: &str, body: Value) -> Value {
+    let (status, json) = call_on(app, "POST", path, Some(token), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    json
+}
+
+async fn create_id_index(catalog: Arc<dyn Catalog>, ident: &TableIdent) {
+    IndexManager::new(catalog)
+        .create_index(
+            ident,
+            "idx_id",
+            "id",
+            CreateIndexOptions {
+                buckets: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn baseline_eight_ungrouped_appends_are_eight_base_files() {
+    let env = setup().await;
+    create_id_index(env.catalog.clone(), &env.ident).await;
+    let (release_tx, release_rx) = watch::channel(true);
+    let _release_tx = release_tx;
+    let (app, events, _) = gated_app(
+        env.catalog.clone(),
+        config_with(
+            "group_commit_linger_ms: 0\n  group_commit_max_batch_rows: 50000",
+            "write_mode: append\n    allow_mode_override: false\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+        release_rx,
+    );
+    let before_files = base_data_paths(env.catalog.as_ref(), &env.ident).await;
+    let before_snaps = snapshot_ids(env.catalog.as_ref(), &env.ident).await;
+    let mut responses = Vec::new();
+    for id in 1..=8 {
+        responses.push(
+            post_to(
+                &app,
+                "/v1/tables/ns/orders/write",
+                "write-token",
+                json!({"records":[{"id":id,"email":format!("u{id}@example.com"),"amount":id}]}),
+            )
+            .await,
+        );
+    }
+    let ids: Vec<i64> = responses.iter().map(|body| body["snapshot_id"].as_i64().unwrap()).collect();
+    let unique: HashSet<i64> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), 8, "{ids:?}");
+    assert!(
+        responses
+            .iter()
+            .all(|body| body["rows_affected"] == 1 && body["index_entries_written"].as_u64().unwrap() > 0)
+    );
+    let added = added_paths(&before_files, &base_data_paths(env.catalog.as_ref(), &env.ident).await);
+    assert_eq!(added.len(), 8, "{added:?}");
+    assert!(added.iter().all(|path| !path.contains("__idx_")), "{added:?}");
+    let new_snaps: Vec<i64> = snapshot_ids(env.catalog.as_ref(), &env.ident)
+        .await
+        .into_iter()
+        .filter(|id| !before_snaps.contains(id))
+        .collect();
+    assert_eq!(new_snaps.len(), 8, "{new_snaps:?}");
+    assert_eq!(base_commit_count(&events.lock().unwrap(), "ns.orders"), 8);
+    let keys: Vec<i64> = (1..=8).collect();
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":keys,"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let scanned = scan_id_amount(env.catalog.as_ref(), &env.ident, &keys).await;
+    assert_eq!(query_pairs(&body), scanned);
+    assert_eq!(scanned, keys.iter().map(|id| (*id, *id)).collect::<Vec<_>>());
+    assert_eq!(body["stats"]["used_index"], true);
+}
+
+#[tokio::test]
+async fn baseline_grouped_appends_are_one_base_file() {
+    let env = setup().await;
+    create_id_index(env.catalog.clone(), &env.ident).await;
+    let (release_tx, release_rx) = watch::channel(true);
+    let _release_tx = release_tx;
+    let (app, events, _) = gated_app(
+        env.catalog.clone(),
+        config_with(
+            "group_commit_linger_ms: 1000\n  group_commit_max_batch_rows: 50000",
+            "write_mode: append\n    allow_mode_override: false\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+        release_rx,
+    );
+    let before_files = base_data_paths(env.catalog.as_ref(), &env.ident).await;
+    let before_snaps = snapshot_ids(env.catalog.as_ref(), &env.ident).await;
+    let writes = (1..=8).map(|id| {
+        let app = app.clone();
+        async move {
+            post_to(
+                &app,
+                "/v1/tables/ns/orders/write",
+                "write-token",
+                json!({"records":[{"id":id,"email":format!("u{id}@example.com"),"amount":id}]}),
+            )
+            .await
+        }
+    });
+    let responses = futures::future::join_all(writes).await;
+    let snapshot = responses[0]["snapshot_id"].clone();
+    assert!(
+        responses.iter().all(|body| body["snapshot_id"] == snapshot && body["rows_affected"] == 1),
+        "{responses:?}"
+    );
+    let added = added_paths(&before_files, &base_data_paths(env.catalog.as_ref(), &env.ident).await);
+    assert_eq!(added.len(), 1, "{added:?}");
+    let new_snaps: Vec<i64> = snapshot_ids(env.catalog.as_ref(), &env.ident)
+        .await
+        .into_iter()
+        .filter(|id| !before_snaps.contains(id))
+        .collect();
+    assert_eq!(new_snaps.len(), 1, "{new_snaps:?}");
+    assert_eq!(base_commit_count(&events.lock().unwrap(), "ns.orders"), 1);
+    let keys: Vec<i64> = (1..=8).collect();
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":keys,"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(query_pairs(&body), scan_id_amount(env.catalog.as_ref(), &env.ident, &keys).await);
+    assert_eq!(body["stats"]["used_index"], true);
+}
+
+#[tokio::test]
+async fn baseline_catalog_barrier_hides_rows_until_response() {
+    let env = setup().await;
+    let (release_tx, release_rx) = watch::channel(false);
+    let (app, events, mut submitted) = gated_app(
+        env.catalog.clone(),
+        config_with(
+            "group_commit_linger_ms: 0",
+            "write_mode: append\n    allow_mode_override: false\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+        release_rx,
+    );
+    let before = snapshot_ids(env.catalog.as_ref(), &env.ident).await;
+    let app_for_write = app.clone();
+    let write = tokio::spawn(async move {
+        post_to(
+            &app_for_write,
+            "/v1/tables/ns/orders/write",
+            "write-token",
+            json!({"records":[{"id":7,"email":"held@example.com","amount":70}]}),
+        )
+        .await
+    });
+    while *submitted.borrow() == 0 {
+        submitted.changed().await.unwrap();
+    }
+    assert!(!write.is_finished());
+    assert_eq!(events.lock().unwrap().len(), 1);
+    assert_eq!(base_commit_count(&events.lock().unwrap(), "ns.orders"), 1);
+    assert_eq!(snapshot_ids(env.catalog.as_ref(), &env.ident).await, before);
+    assert!(base_data_paths(env.catalog.as_ref(), &env.ident).await.is_empty());
+    release_tx.send(true).unwrap();
+    let body = write.await.unwrap();
+    assert_eq!(body["rows_affected"], 1);
+    assert!(body["snapshot_id"].as_i64().is_some());
+    assert_eq!(scan_id_amount(env.catalog.as_ref(), &env.ident, &[7]).await, vec![(7, 70)]);
+    let after = snapshot_ids(env.catalog.as_ref(), &env.ident).await;
+    assert_eq!(after.len(), before.len() + 1);
+}
+
+#[tokio::test]
+async fn baseline_two_destinations_commit_separately() {
+    let env = setup_pair().await;
+    create_id_index(env.catalog.clone(), &env.orders).await;
+    create_id_index(env.catalog.clone(), &env.alerts).await;
+    let (release_tx, release_rx) = watch::channel(true);
+    let _release_tx = release_tx;
+    let (app, events, _) = gated_app(env.catalog.clone(), pair_config("group_commit_linger_ms: 0"), release_rx);
+
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/write",
+        Some("alerts-write"),
+        Some(json!({"records":[{"id":1,"email":"a@example.com","amount":1}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/alerts/write",
+        Some("orders-write"),
+        Some(json!({"records":[{"id":1,"text":"high"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/alerts/write",
+        Some("alerts-write"),
+        Some(json!({"records":[{"id":1,"email":"a@example.com","amount":1}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(events.lock().unwrap().is_empty(), "a rejected body must not reach the catalog");
+
+    let orders_before = base_data_paths(env.catalog.as_ref(), &env.orders).await;
+    let alerts_before = base_data_paths(env.catalog.as_ref(), &env.alerts).await;
+    let orders = post_to(
+        &app,
+        "/v1/tables/ns/orders/write",
+        "orders-write",
+        json!({"records":[{"id":7,"email":"m@example.com","amount":230}]}),
+    )
+    .await;
+    let alerts = post_to(&app, "/v1/tables/ns/alerts/write", "alerts-write", json!({"records":[{"id":7,"text":"high"}]})).await;
+    assert_ne!(orders["snapshot_id"], Value::Null);
+    assert_ne!(alerts["snapshot_id"], Value::Null);
+    let logged = events.lock().unwrap().clone();
+    assert_eq!(base_commit_count(&logged, "ns.orders"), 1);
+    assert_eq!(base_commit_count(&logged, "ns.alerts"), 1);
+    assert!(
+        logged.iter().all(|event| {
+            let bases: Vec<&str> = event.tables.iter().map(String::as_str).filter(|key| is_base_key(key)).collect();
+            bases.len() <= 1
+        }),
+        "one catalog call must not commit both destinations: {logged:?}"
+    );
+    assert_eq!(added_paths(&orders_before, &base_data_paths(env.catalog.as_ref(), &env.orders).await).len(), 1);
+    assert_eq!(added_paths(&alerts_before, &base_data_paths(env.catalog.as_ref(), &env.alerts).await).len(), 1);
+
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("orders-read"),
+        Some(json!({"column":"id","keys":[7],"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(query_pairs(&body), scan_id_amount(env.catalog.as_ref(), &env.orders, &[7]).await);
+    assert_eq!(body["stats"]["used_index"], true);
+
+    let (status, alerts_body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/alerts/query",
+        Some("alerts-read"),
+        Some(json!({"column":"id","keys":[7],"select":["id","text"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{alerts_body}");
+    assert_eq!(alerts_body["rows"][0]["text"], "high");
+    assert_eq!(alerts_body["stats"]["used_index"], true);
+    let orders_again = scan_id_amount(env.catalog.as_ref(), &env.orders, &[7]).await;
+    assert_eq!(orders_again, vec![(7, 230)]);
+}
+
+async fn zero_linger_mor_case(version: FormatVersion) {
+    let env = setup_version(version).await;
+    append(&env, &[1, 2]).await;
+    create_id_index(env.catalog.clone(), &env.ident).await;
+    let (release_tx, release_rx) = watch::channel(true);
+    let _release_tx = release_tx;
+    let (app, events, _) = gated_app(
+        env.catalog.clone(),
+        config_with(
+            "group_commit_linger_ms: 0\n  group_commit_max_batch_rows: 50000",
+            "write_mode: merge_on_read\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+        release_rx,
+    );
+    let before_files = base_data_paths(env.catalog.as_ref(), &env.ident).await;
+    let before_snaps = snapshot_ids(env.catalog.as_ref(), &env.ident).await;
+    let first = post_to(
+        &app,
+        "/v1/tables/ns/orders/write",
+        "write-token",
+        json!({"records":[{"id":1,"email":"a@example.com","amount":100}]}),
+    )
+    .await;
+    let second = post_to(
+        &app,
+        "/v1/tables/ns/orders/write",
+        "write-token",
+        json!({"records":[{"id":2,"email":"b@example.com","amount":200}]}),
+    )
+    .await;
+    assert_ne!(first["snapshot_id"], second["snapshot_id"]);
+    let added = added_paths(&before_files, &base_data_paths(env.catalog.as_ref(), &env.ident).await);
+    assert_eq!(added.len(), 2, "{added:?}");
+    assert!(added.iter().all(|path| !path.contains("__idx_")), "{added:?}");
+    let new_snaps: Vec<i64> = snapshot_ids(env.catalog.as_ref(), &env.ident)
+        .await
+        .into_iter()
+        .filter(|id| !before_snaps.contains(id))
+        .collect();
+    assert_eq!(new_snaps.len(), 2, "{new_snaps:?}");
+    assert_eq!(base_commit_count(&events.lock().unwrap(), "ns.orders"), 2);
+
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<iceberg::scan::FileScanTask> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let delete_paths: HashSet<String> = tasks
+        .iter()
+        .flat_map(|task| task.deletes())
+        .filter(|delete| delete.file_type == DataContentType::PositionDeletes)
+        .map(|delete| delete.file_path.clone())
+        .collect();
+    assert!(!delete_paths.is_empty(), "merge-on-read must write a delete file");
+    assert!(added.iter().all(|path| !delete_paths.contains(path)), "{added:?} {delete_paths:?}");
+
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":[1,2],"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let scanned = scan_id_amount(env.catalog.as_ref(), &env.ident, &[1, 2]).await;
+    assert_eq!(scanned, vec![(1, 100), (2, 200)]);
+    assert_eq!(query_pairs(&body), scanned);
+    assert_eq!(body["stats"]["used_index"], true);
+}
+
+#[tokio::test]
+async fn baseline_zero_linger_mor_commits_are_separate_v2() {
+    zero_linger_mor_case(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn baseline_zero_linger_mor_commits_are_separate_v3() {
+    zero_linger_mor_case(FormatVersion::V3).await;
+}
+
+/// Linger 0 commits each awaited append on its own. The second request starts only after the
+/// first window has closed, so a ring window does not merge them either.
+#[tokio::test]
+async fn sequential_zero_linger_appends_stay_separate() {
+    let env = setup().await;
+    let app = shared_app(
+        &env,
+        config_with(
+            "group_commit_linger_ms: 0\n  ingest_buffer:\n    enabled: true\n    window_ms: 30",
+            "write_mode: append\n    allow_mode_override: false\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    );
+    let before = snapshots(&env).await;
+    let first = post(&app, json!({"records":[{"id":1,"email":"a@example.com","amount":1}]})).await;
+    let second = post(&app, json!({"records":[{"id":2,"email":"b@example.com","amount":2}]})).await;
+    assert_ne!(first["snapshot_id"], second["snapshot_id"]);
+    assert_eq!(snapshots(&env).await, before + 2);
+    assert_eq!(scan_ids(&env, &[1, 2]).await, vec![(1, 1), (2, 2)]);
+}
+
+#[tokio::test]
+async fn ring_appends_share_one_base_file_and_match_scan() {
+    let env = setup().await;
+    create_id_index(env.catalog.clone(), &env.ident).await;
+    let app = shared_app(
+        &env,
+        config_with(
+            "group_commit_linger_ms: 0\n  ingest_buffer:\n    enabled: true\n    window_ms: 400\n    bucket_max_rows: 100",
+            "write_mode: append\n    allow_mode_override: false\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    );
+    let before = base_data_paths(env.catalog.as_ref(), &env.ident).await;
+    let writes = (1..=8).map(|id| {
+        let app = app.clone();
+        async move { post(&app, json!({"records":[{"id":id,"email":format!("u{id}@example.com"),"amount":id}]})).await }
+    });
+    let responses = futures::future::join_all(writes).await;
+    let snapshot = responses[0]["snapshot_id"].clone();
+    assert!(
+        responses.iter().all(|body| body["snapshot_id"] == snapshot && body["rows_affected"] == 1),
+        "{responses:?}"
+    );
+    let added = added_paths(&before, &base_data_paths(env.catalog.as_ref(), &env.ident).await);
+    assert_eq!(added.len(), 1, "{added:?}");
+    let keys: Vec<i64> = (1..=8).collect();
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":keys,"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(query_pairs(&body), scan_id_amount(env.catalog.as_ref(), &env.ident, &keys).await);
+    assert_eq!(body["stats"]["used_index"], true);
+}
+
+/// Overlapping ring admits and flushes, plus a lookup on the same server. Admission holds
+/// the ring mutex and then the scheduler mutex. A driver that locks those in the other
+/// order wedges every worker thread: writes stay in flight, lookups stop, and nothing
+/// returns an error. The stress runs on its own runtime so a wedge fails this test
+/// instead of parking the suite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_ring_writes_and_lookups_do_not_wedge() {
+    let env = setup().await;
+    let ids: Vec<i64> = (1..=24).collect();
+    append(&env, &ids).await;
+    create_id_index(env.catalog.clone(), &env.ident).await;
+    let app = shared_app(
+        &env,
+        config_with(
+            "group_commit_linger_ms: 0\n  ingest_buffer:\n    enabled: true\n    window_ms: 50\n    bucket_max_rows: 32\n    ring_depth: 8\n    max_decoders: 32\n    max_concurrent_flushes: 4",
+            "write_mode: merge_on_read\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stress_app = app.clone();
+    let stress_ids = ids.clone();
+    let stress = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        let result = rt.block_on(async move {
+            let mut waves = Vec::new();
+            for _ in 0..3 {
+                let writes = stress_ids.iter().copied().map(|id| {
+                    let app = stress_app.clone();
+                    async move {
+                        call_on(
+                            &app,
+                            "POST",
+                            "/v1/tables/ns/orders/write",
+                            Some("write-token"),
+                            Some(json!({"records":[{"id":id,"email":format!("user{id}@example.com"),"amount":id * 10 + 1}]})),
+                        )
+                        .await
+                    }
+                });
+                let lookup = call_on(
+                    &stress_app,
+                    "POST",
+                    "/v1/tables/ns/orders/query",
+                    Some("read-token"),
+                    Some(json!({"column":"id","keys":[1,2,3],"select":["id","amount"]})),
+                );
+                let (writes, lookup) = tokio::join!(futures::future::join_all(writes), lookup);
+                waves.push((writes, lookup));
+            }
+            waves
+        });
+        let _ = tx.send(result);
+    });
+    let waves = match rx.recv_timeout(std::time::Duration::from_secs(25)) {
+        Ok(waves) => {
+            stress.join().unwrap();
+            waves
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("ring writes and lookups wedged; scheduler and ring mutexes are locked in opposite orders")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match stress.join() {
+            Err(payload) => std::panic::resume_unwind(payload),
+            Ok(()) => panic!("ring stress exited without a result"),
+        },
+    };
+    for (writes, lookup) in &waves {
+        for (status, body) in writes {
+            assert_eq!(*status, StatusCode::OK, "{body}");
+            assert!(body["snapshot_id"].as_i64().is_some(), "{body}");
+        }
+        assert_eq!(lookup.0, StatusCode::OK, "{}", lookup.1);
+    }
+    let expected: Vec<(i64, i64)> = ids.iter().copied().map(|id| (id, id * 10 + 1)).collect();
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":ids,"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let scanned = scan_ids(&env, &ids).await;
+    assert_eq!(scanned, expected);
+    assert_eq!(query_pairs(&body), scanned);
+    assert_eq!(body["stats"]["used_index"], true);
+}
+
+#[tokio::test]
+async fn strict_off_appends_do_not_share_a_snapshot() {
+    let env = setup().await;
+    let app = shared_app(
+        &env,
+        config_with(
+            "group_commit_linger_ms: 1000\n  ingest_buffer:\n    enabled: false",
+            "write_mode: append\n    allow_mode_override: false\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    );
+    let (first, second) = tokio::join!(
+        post(&app, json!({"records":[{"id":1,"email":"a@example.com","amount":1}]})),
+        post(&app, json!({"records":[{"id":2,"email":"b@example.com","amount":2}]})),
+    );
+    assert_ne!(first["snapshot_id"], second["snapshot_id"], "{first} {second}");
+    assert_eq!(scan_ids(&env, &[1, 2]).await, vec![(1, 1), (2, 2)]);
+}
+
+fn shared_app_catalog(catalog: &Arc<dyn Catalog>, cfg: ServerConfig) -> axum::Router {
+    let state = Arc::new(AppState::new(catalog.clone(), Arc::new(CatalogSwapCommitter::new(catalog.clone())), cfg));
+    router(state)
+}
+
+#[tokio::test]
+async fn shared_ring_writes_one_file_per_table() {
+    let env = setup_pair().await;
+    create_id_index(env.catalog.clone(), &env.orders).await;
+    create_id_index(env.catalog.clone(), &env.alerts).await;
+    let cfg = ServerConfig::from_yaml(
+        r#"
+server:
+  listen: "127.0.0.1:8080"
+  request_timeout_secs: 30
+  max_json_bytes: 8388608
+  max_rows: 10000
+  group_commit_linger_ms: 0
+  ingest_buffer:
+    enabled: true
+    window_ms: 400
+catalog:
+  type: rest
+  uri: "http://127.0.0.1:9"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+admin_tokens: ["admin-token"]
+tables:
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    read_tokens: ["orders-read"]
+    write_tokens: ["orders-write"]
+    ingest_buffer:
+      shared_group: telemetry
+  "ns.alerts":
+    write_mode: append
+    allow_mode_override: false
+    read_tokens: ["alerts-read"]
+    write_tokens: ["alerts-write"]
+    ingest_buffer:
+      shared_group: telemetry
+"#,
+    )
+    .unwrap();
+    let app = shared_app_catalog(&env.catalog, cfg);
+    let orders_before = base_data_paths(env.catalog.as_ref(), &env.orders).await;
+    let alerts_before = base_data_paths(env.catalog.as_ref(), &env.alerts).await;
+    let (orders, alerts) = tokio::join!(
+        post_to(
+            &app,
+            "/v1/tables/ns/orders/write",
+            "orders-write",
+            json!({"records":[{"id":7,"email":"m@example.com","amount":230}]})
+        ),
+        post_to(&app, "/v1/tables/ns/alerts/write", "alerts-write", json!({"records":[{"id":7,"text":"high"}]})),
+    );
+    assert!(orders["snapshot_id"].as_i64().is_some(), "{orders}");
+    assert!(alerts["snapshot_id"].as_i64().is_some(), "{alerts}");
+    assert_eq!(added_paths(&orders_before, &base_data_paths(env.catalog.as_ref(), &env.orders).await).len(), 1);
+    assert_eq!(added_paths(&alerts_before, &base_data_paths(env.catalog.as_ref(), &env.alerts).await).len(), 1);
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("orders-read"),
+        Some(json!({"column":"id","keys":[7],"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(query_pairs(&body), vec![(7, 230)]);
+    assert_eq!(body["stats"]["used_index"], true);
+}
+
+async fn ring_merge_matches_scan(version: FormatVersion) {
+    let env = setup_version(version).await;
+    append(&env, &[1, 2]).await;
+    create_id_index(env.catalog.clone(), &env.ident).await;
+    let app = shared_app(
+        &env,
+        config_with(
+            "group_commit_linger_ms: 0\n  ingest_buffer:\n    enabled: true\n    window_ms: 40",
+            "write_mode: merge_on_read\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    );
+    let body = post(&app, json!({"records":[{"id":1,"email":"a@example.com","amount":100}]})).await;
+    assert!(body["snapshot_id"].as_i64().is_some(), "{body}");
+    let (status, queried) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/query",
+        Some("read-token"),
+        Some(json!({"column":"id","keys":[1,2],"select":["id","amount"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{queried}");
+    let scanned = scan_ids(&env, &[1, 2]).await;
+    assert_eq!(scanned, vec![(1, 100), (2, 20)]);
+    assert_eq!(query_pairs(&queried), scanned);
+    assert_eq!(queried["stats"]["used_index"], true);
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<iceberg::scan::FileScanTask> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    assert!(tasks.iter().any(|task| {
+        task.deletes()
+            .iter()
+            .any(|delete| delete.file_type == iceberg::spec::DataContentType::PositionDeletes)
+    }));
+}
+
+#[tokio::test]
+async fn ring_merge_matches_scan_v2() {
+    ring_merge_matches_scan(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn ring_merge_matches_scan_v3() {
+    ring_merge_matches_scan(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn ring_duplicate_uses_the_existing_error_path() {
+    let env = setup().await;
+    create_id_index(env.catalog.clone(), &env.ident).await;
+    let app = shared_app(
+        &env,
+        config_with(
+            "group_commit_linger_ms: 0\n  ingest_buffer:\n    enabled: true\n    window_ms: 40\n    on_duplicate: reject_request",
+            "write_mode: merge_on_read\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
+        ),
+    );
+    let before = snapshots(&env).await;
+    let (status, body) = call_on(
+        &app,
+        "POST",
+        "/v1/tables/ns/orders/write",
+        Some("write-token"),
+        Some(json!({"records":[{"id":7,"email":"a@example.com","amount":1},{"id":7,"email":"b@example.com","amount":2}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "duplicate_key");
+    assert_eq!(body["scope"], "request");
+    assert_eq!(body["row_index"], 1);
+    assert_eq!(snapshots(&env).await, before);
 }

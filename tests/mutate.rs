@@ -1213,6 +1213,30 @@ async fn write_rows_lagging_index_is_not_advanced(version: FormatVersion) {
     assert_eq!(lookup_ids(&env, &[0, 4]).await, scan_ids(&env, Some(&[0, 4])).await);
 }
 
+/// Merge-on-write with no scratch ceiling rewrites the key and keeps scan equal to lookup.
+async fn i09_char_mow_without_ceiling(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    let m = mutator(&env);
+    let batch = id_batch(&env, &[(1, "replaced@example.com", 999)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::MergeOnWrite, Some("id"), vec![batch]).await.unwrap();
+    assert_eq!(o.attempts, 1, "{o:?}");
+    let expect = vec![(0, 0), (1, 999), (2, 20), (3, 30)];
+    assert_eq!(scan_ids(&env, None).await, expect);
+    assert_eq!(lookup_ids(&env, &[0, 1, 2, 3]).await, scan_ids(&env, Some(&[0, 1, 2, 3])).await);
+}
+
+#[tokio::test]
+async fn i09_char_mow_without_ceiling_v2() {
+    i09_char_mow_without_ceiling(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn i09_char_mow_without_ceiling_v3() {
+    i09_char_mow_without_ceiling(FormatVersion::V3).await;
+}
+
 #[tokio::test]
 async fn write_rows_v2() {
     write_rows_append_matches_scan(FormatVersion::V2).await;
@@ -1297,6 +1321,328 @@ async fn write_rows_conflict_is_retried() {
     let all = scan_ids(&env, None).await;
     assert_eq!(all.iter().filter(|r| r.0 == 20).count(), 1);
     assert_eq!(all.len(), 21);
+}
+
+/// Inserts one more row for `id` into a new data file on the first commit call.
+#[derive(Debug)]
+struct SameKeyInsert {
+    inner: CatalogSwapCommitter,
+    raced: std::sync::atomic::AtomicBool,
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+    id: i64,
+}
+
+#[async_trait::async_trait]
+impl TableCommitter for SameKeyInsert {
+    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+        if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let env_like = Env {
+                _dir: tempfile::tempdir().unwrap(),
+                catalog: self.catalog.clone(),
+                ident: self.ident.clone(),
+            };
+            append(&env_like, self.id..self.id + 1, 1).await;
+        }
+        self.inner.commit(changes).await
+    }
+    fn atomic_multi_table(&self) -> bool {
+        false
+    }
+}
+
+fn same_key_insert(env: &Env, id: i64) -> Arc<SameKeyInsert> {
+    Arc::new(SameKeyInsert {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        raced: false.into(),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+        id,
+    })
+}
+
+/// A same-key insert in another file is file-disjoint, so it must be planned again.
+/// The concurrent row does not stay live, and the index matches the scan.
+async fn i08_char_keyed_file_disjoint(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+
+    let m = RowMutator::new(env.catalog.clone(), same_key_insert(&env, 1));
+    let batch = id_batch(&env, &[(1, "replaced@example.com", 999)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap();
+    assert_eq!(o.attempts, 2, "{o:?}");
+    assert_eq!(scan_ids(&env, None).await, vec![(0, 0), (1, 999), (2, 20), (3, 30)]);
+    assert_eq!(lookup_ids(&env, &[0, 1, 2, 3]).await, scan_ids(&env, Some(&[0, 1, 2, 3])).await);
+
+    let env = setup(version).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    let m = RowMutator::new(env.catalog.clone(), same_key_insert(&env, 9));
+    let batch = id_batch(&env, &[(9, "new@example.com", 90)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap();
+    assert_eq!(o.attempts, 2, "{o:?}");
+    assert_eq!(scan_ids(&env, Some(&[9])).await, vec![(9, 90)]);
+    assert_eq!(lookup_ids(&env, &[9]).await, scan_ids(&env, Some(&[9])).await);
+
+    let env = setup(version).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    let m = RowMutator::new(env.catalog.clone(), same_key_insert(&env, 1));
+    let batch = id_batch(&env, &[(1, "replaced@example.com", 999)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::MergeOnWrite, Some("id"), vec![batch]).await.unwrap();
+    assert_eq!(o.attempts, 2, "{o:?}");
+    assert_eq!(scan_ids(&env, None).await, vec![(0, 0), (1, 999), (2, 20), (3, 30)]);
+    assert_eq!(lookup_ids(&env, &[0, 1, 2, 3]).await, scan_ids(&env, Some(&[0, 1, 2, 3])).await);
+    assert_eq!(delete_count(&env).await, 0);
+}
+
+#[tokio::test]
+async fn i08_char_keyed_file_disjoint_v2() {
+    i08_char_keyed_file_disjoint(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn i08_char_keyed_file_disjoint_v3() {
+    i08_char_keyed_file_disjoint(FormatVersion::V3).await;
+}
+
+/// A snapshot asserts the table uuid, `main`, the current schema id, and the default spec id.
+#[tokio::test]
+async fn i08_char_snapshot_requirements_are_uuid_and_ref() {
+    use iceberg::TableRequirement;
+
+    let env = setup(FormatVersion::V2).await;
+    let table = append(&env, 0..2, 2).await;
+    let schema_id = table.metadata().current_schema_id();
+    let spec_id = table.metadata().default_partition_spec_id();
+    let mut snap = iceberg_index_ext::snapshot::SnapshotBuilder::new(&table);
+    snap.set_summary_property("probe", "1");
+    let change = snap.build().await.unwrap();
+    assert_eq!(change.requirements.len(), 4, "{:?}", change.requirements);
+    assert!(matches!(change.requirements[0], TableRequirement::UuidMatch { .. }));
+    assert!(matches!(change.requirements[1], TableRequirement::RefSnapshotIdMatch { .. }));
+    assert!(matches!(
+        change.requirements[2],
+        TableRequirement::CurrentSchemaIdMatch { current_schema_id } if current_schema_id == schema_id
+    ));
+    assert!(matches!(
+        change.requirements[3],
+        TableRequirement::DefaultSpecIdMatch { default_spec_id } if default_spec_id == spec_id
+    ));
+    let body = serde_json::to_value(&change.requirements).unwrap();
+    assert_eq!(body[2]["type"], "assert-current-schema-id");
+    assert_eq!(body[2]["current-schema-id"], schema_id);
+    assert_eq!(body[3]["type"], "assert-default-spec-id");
+    assert_eq!(body[3]["default-spec-id"], spec_id);
+}
+
+/// Records base-table requirements, and appends unrelated rows on the first commit.
+#[derive(Debug)]
+struct RecordRestage {
+    inner: CatalogSwapCommitter,
+    base: TableIdent,
+    catalog: Arc<dyn Catalog>,
+    raced: std::sync::atomic::AtomicBool,
+    seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+}
+
+#[async_trait::async_trait]
+impl TableCommitter for RecordRestage {
+    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+        if let Some(change) = changes.iter().find(|change| change.ident == self.base) {
+            self.seen.lock().unwrap().push(serde_json::to_value(&change.requirements).unwrap());
+        }
+        if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let env_like = Env {
+                _dir: tempfile::tempdir().unwrap(),
+                catalog: self.catalog.clone(),
+                ident: self.base.clone(),
+            };
+            append(&env_like, 5100..5110, 10).await;
+        }
+        self.inner.commit(changes).await
+    }
+    fn atomic_multi_table(&self) -> bool {
+        false
+    }
+}
+
+/// A file-disjoint append is restaged, and both the failed attempt and the restage
+/// carry the schema and spec ids from the plan.
+#[tokio::test]
+async fn i08_append_restage_keeps_admitted_schema_requirement() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema_id = table.metadata().current_schema_id();
+    let spec_id = table.metadata().default_partition_spec_id();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let racing = RecordRestage {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        base: env.ident.clone(),
+        catalog: env.catalog.clone(),
+        raced: false.into(),
+        seen: seen.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let batch = id_batch(&env, &[(20, "n@example.com", 1)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+    assert_eq!(o.attempts, 2, "{o:?}");
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.len() >= 2, "expected the failed base commit and its restage, got {seen:?}");
+    for body in &seen {
+        let reqs = body.as_array().unwrap();
+        assert!(
+            reqs.iter()
+                .any(|req| req["type"] == "assert-current-schema-id" && req["current-schema-id"] == schema_id),
+            "{body}"
+        );
+        assert!(
+            reqs.iter()
+                .any(|req| req["type"] == "assert-default-spec-id" && req["default-spec-id"] == spec_id),
+            "{body}"
+        );
+    }
+    assert_eq!(scan_ids(&env, Some(&[20])).await, vec![(20, 1)]);
+}
+
+/// Adds an optional column on the first commit, which assigns a new current schema id
+/// without touching data files. The in-flight merge no longer matches its admitted schema.
+#[derive(Debug)]
+struct SchemaChange {
+    inner: CatalogSwapCommitter,
+    raced: std::sync::atomic::AtomicBool,
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+}
+
+#[async_trait::async_trait]
+impl TableCommitter for SchemaChange {
+    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+        if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let table = self.catalog.load_table(&self.ident).await?;
+            let tx = Transaction::new(&table);
+            let tx = tx
+                .update_schema()
+                .add_column(iceberg::transaction::AddColumn::optional("note", Type::Primitive(PrimitiveType::String)))
+                .apply(tx)?;
+            tx.commit(self.catalog.as_ref()).await?;
+        }
+        self.inner.commit(changes).await
+    }
+    fn atomic_multi_table(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn i08_schema_change_is_binding_changed() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    let before = env.catalog.load_table(&env.ident).await.unwrap().metadata().current_schema_id();
+    let racing = SchemaChange {
+        inner: CatalogSwapCommitter::new(env.catalog.clone()),
+        raced: false.into(),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let batch = id_batch(&env, &[(1, "replaced@example.com", 999)]).await;
+    let err = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap_err();
+    assert!(err.to_string().contains("binding_changed"), "{err}");
+    assert!(!iceberg_index_ext::commit::is_conflict(&err), "{err}");
+    assert_eq!(scan_ids(&env, Some(&[1])).await, vec![(1, 10)]);
+    assert_eq!(lookup_ids(&env, &[1]).await, scan_ids(&env, Some(&[1])).await);
+    let after = env.catalog.load_table(&env.ident).await.unwrap().metadata().current_schema_id();
+    assert!(after > before, "schema id {before} -> {after}");
+}
+
+/// Applies every commit, then reports a lost response only for the base table. The index
+/// commit stays a normal success. The base snapshot is already on `main`, so the error is
+/// success and the merge is not planned again.
+#[derive(Debug)]
+struct LostBase {
+    inner: CatalogSwapCommitter,
+    base: TableIdent,
+    conflict: bool,
+}
+
+#[async_trait::async_trait]
+impl TableCommitter for LostBase {
+    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+        let base = changes.iter().any(|change| change.ident == self.base);
+        self.inner.commit(changes).await?;
+        if base {
+            let kind = if self.conflict {
+                ErrorKind::CatalogCommitConflicts
+            } else {
+                ErrorKind::Unexpected
+            };
+            return Err(iceberg::Error::new(kind, "response lost"));
+        }
+        Ok(())
+    }
+    fn atomic_multi_table(&self) -> bool {
+        false
+    }
+}
+
+/// The base commit is applied, then the response is lost. `write_rows` reports that snapshot.
+#[tokio::test]
+async fn i08_char_lost_response_is_not_replanned() {
+    for version in [FormatVersion::V2, FormatVersion::V3] {
+        for conflict in [true, false] {
+            let env = setup(version).await;
+            append(&env, 0..4, 10).await;
+            index_id(&env).await;
+            let m = RowMutator::new(
+                env.catalog.clone(),
+                Arc::new(LostBase {
+                    inner: CatalogSwapCommitter::new(env.catalog.clone()),
+                    base: env.ident.clone(),
+                    conflict,
+                }),
+            );
+            let batch = id_batch(&env, &[(1, "replaced@example.com", 999)]).await;
+            let o = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap();
+            assert_eq!(o.attempts, 1, "{version:?} conflict={conflict} {o:?}");
+            assert_eq!(scan_ids(&env, Some(&[1])).await, vec![(1, 999)]);
+            assert_eq!(lookup_ids(&env, &[1]).await, scan_ids(&env, Some(&[1])).await);
+        }
+    }
+}
+
+/// A 409 whose commit state is unknown is not a definite conflict, so it is not planned again.
+#[derive(Debug)]
+struct UnknownCommit;
+
+#[async_trait::async_trait]
+impl TableCommitter for UnknownCommit {
+    async fn commit(&self, _changes: Vec<TableChange>) -> iceberg::Result<()> {
+        Err(iceberg::Error::new(ErrorKind::CatalogCommitConflicts, "response lost").with_context(iceberg_index_ext::commit::COMMIT_STATE_UNKNOWN, "true"))
+    }
+    fn atomic_multi_table(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn i08_char_unknown_commit_is_not_retried() {
+    let env = setup(FormatVersion::V2).await;
+    append(&env, 0..4, 10).await;
+    index_id(&env).await;
+    let before = env.catalog.load_table(&env.ident).await.unwrap().metadata().current_snapshot_id();
+    let m = RowMutator::new(env.catalog.clone(), Arc::new(UnknownCommit));
+    let batch = id_batch(&env, &[(1, "replaced@example.com", 999)]).await;
+    let err = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap_err();
+    assert!(err.to_string().contains(iceberg_index_ext::commit::COMMIT_STATE_UNKNOWN), "{err}");
+    assert!(!iceberg_index_ext::commit::is_conflict(&err));
+    let after = env.catalog.load_table(&env.ident).await.unwrap().metadata().current_snapshot_id();
+    assert_eq!(after, before);
+    assert_eq!(scan_ids(&env, Some(&[1])).await, vec![(1, 10)]);
 }
 
 async fn index_id_with(env: &Env, buckets: u32) {

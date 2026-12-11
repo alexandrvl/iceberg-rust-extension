@@ -19,7 +19,11 @@
 //!
 //! Commit order with a non-atomic committer: index tables first, base table last. If the
 //! base commit fails, the index tables only hold pointers into files that never became live,
-//! which lookups drop as stale. Conflicts (concurrent commits) are retried from step 1.
+//! which lookups drop as stale. Append conflicts may be restaged when the new snapshots
+//! leave this attempt's files untouched. Keyed merges are planned again from the same
+//! batches: a file-disjoint commit can still insert the same primary key. A commit whose
+//! state is unknown is not planned again. A schema, default spec, uuid, or primary-key
+//! field change since the attempt started fails with `binding_changed`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -47,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use crate::arrow_util::{ParquetWriterConfig, conform, field_id, to_string_array, writer_properties_for_table_with_config};
 use crate::commit::{CommitPhase, TableChange, TableCommitter, is_conflict};
 use crate::delete_writer::{FileDeletes, write_deletes_cached};
-use crate::error::{ext, feature, invalid, unexpected};
+use crate::error::{ext, feature, invalid, unexpected, working_set_too_large};
 use crate::manager::{IndexEntryWriter, WrittenIndex, clamp_index_ring_depth, index_write_budget};
 use crate::query::{CoveredCache, IndexCombine, IndexProbe, OUT_FILE, OUT_POS, lookup_impl, normalize_file_col, pk_index_has_no_hits};
 use crate::rebase::{AttemptErr, CommitSeed, IndexSeed};
@@ -117,6 +121,75 @@ pub struct MutationOutcome {
 }
 
 /// Executes MoR DELETE / UPDATE on tables of one catalog.
+/// Schema, default spec, table uuid, and primary-key field captured for one write.
+/// Retries and restaged commits keep these ids. A later metadata change is `binding_changed`.
+#[derive(Clone, Debug)]
+pub(crate) struct AdmittedBinding {
+    pub uuid: u128,
+    pub schema_id: i32,
+    pub spec_id: i32,
+    pub pk_field_id: Option<i32>,
+    pub pk_type: Option<PrimitiveType>,
+}
+
+impl AdmittedBinding {
+    pub(crate) fn from_metadata(meta: &iceberg::spec::TableMetadata, primary_key: Option<&str>) -> Self {
+        let mut binding = Self {
+            uuid: meta.uuid().as_u128(),
+            schema_id: meta.current_schema_id(),
+            spec_id: meta.default_partition_spec_id(),
+            pk_field_id: None,
+            pk_type: None,
+        };
+        if let Some(name) = primary_key.filter(|name| !name.is_empty())
+            && let Some(field) = meta.current_schema().field_by_name(name)
+        {
+            binding.pk_field_id = Some(field.id);
+            if let Type::Primitive(ty) = field.field_type.as_ref() {
+                binding.pk_type = Some(ty.clone());
+            }
+        }
+        binding
+    }
+
+    pub(crate) fn matches(&self, meta: &iceberg::spec::TableMetadata, primary_key: Option<&str>) -> Result<()> {
+        if meta.uuid().as_u128() != self.uuid {
+            return Err(invalid("binding_changed: table uuid changed"));
+        }
+        if meta.current_schema_id() != self.schema_id || meta.default_partition_spec_id() != self.spec_id {
+            return Err(invalid(format!(
+                "binding_changed: schema {} spec {} does not match admitted schema {} spec {}",
+                meta.current_schema_id(),
+                meta.default_partition_spec_id(),
+                self.schema_id,
+                self.spec_id
+            )));
+        }
+        let Some(pk_id) = self.pk_field_id else {
+            return Ok(());
+        };
+        let Some(name) = primary_key.filter(|name| !name.is_empty()) else {
+            return Err(invalid("binding_changed: primary key is required"));
+        };
+        let Some(field) = meta.current_schema().field_by_name(name) else {
+            return Err(invalid(format!("binding_changed: column {name} not found")));
+        };
+        if field.id != pk_id {
+            return Err(invalid(format!(
+                "binding_changed: primary key field id {} does not match admitted {pk_id}",
+                field.id
+            )));
+        }
+        if let Some(expected) = &self.pk_type {
+            match field.field_type.as_ref() {
+                Type::Primitive(actual) if actual == expected => {}
+                _ => return Err(invalid("binding_changed: primary key type changed")),
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct RowMutator {
     catalog: Arc<dyn Catalog>,
     committer: Arc<dyn TableCommitter>,
@@ -125,6 +198,8 @@ pub struct RowMutator {
     target_file_size: Option<usize>,
     index_ring_depth: usize,
     parquet_configs: HashMap<TableIdent, ParquetWriterConfig>,
+    /// One flush's scratch allowance. `None` does not cap writer allocations.
+    scratch_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for RowMutator {
@@ -146,7 +221,30 @@ impl RowMutator {
             target_file_size: None,
             index_ring_depth: crate::manager::DEFAULT_INDEX_RING_DEPTH,
             parquet_configs: HashMap::new(),
+            scratch_bytes: None,
         }
+    }
+
+    /// Cap deletion-vector reads and merge-on-write decoded rows by this many bytes.
+    /// The shared index Arrow budget is subtracted when a maintained index will be written.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn with_scratch_bytes(mut self, bytes: u64) -> Self {
+        self.scratch_bytes = Some(bytes);
+        self
+    }
+
+    fn row_scratch(&self, indexes: &BTreeMap<String, IndexDefinition>) -> Result<Option<u64>> {
+        let Some(limit) = self.scratch_bytes else {
+            return Ok(None);
+        };
+        if !indexes.values().any(|def| def.is_maintained()) {
+            return Ok(Some(limit));
+        }
+        let index = crate::manager::INDEX_WRITE_BUFFER_BYTES as u64;
+        if index > limit {
+            return Err(working_set_too_large(format!("index write budget {index} exceeds scratch {limit}")));
+        }
+        Ok(Some(limit - index))
     }
 
     /// Index Parquet uploads in flight during a write. Clamped to `1..=MAX_INDEX_RING_DEPTH`.
@@ -286,23 +384,46 @@ impl RowMutator {
     /// hold those keys and appends keys that were not present, without a new delete file.
     ///
     /// Merge modes need one primitive indexed column. An empty batch does not commit.
-    /// Conflicts are re-planned; an uncertain commit that already landed is not applied again.
+    /// Append conflicts may be restaged when they are file-disjoint. Keyed conflicts are
+    /// planned again from the same batches. An uncertain commit that already landed is not
+    /// applied again. The schema and spec are pinned from the first load.
     pub async fn write_rows(&self, ident: &TableIdent, mode: WriteMode, primary_key: Option<&str>, batches: Vec<RecordBatch>) -> Result<WriteOutcome> {
+        self.write_rows_admitted(ident, mode, primary_key, batches, None).await
+    }
+
+    /// [`Self::write_rows`] with a binding captured before this call. Retries keep it.
+    pub(crate) async fn write_rows_admitted(
+        &self,
+        ident: &TableIdent,
+        mode: WriteMode,
+        primary_key: Option<&str>,
+        batches: Vec<RecordBatch>,
+        admitted: Option<AdmittedBinding>,
+    ) -> Result<WriteOutcome> {
         let batches: Vec<RecordBatch> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
         let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
         if rows == 0 {
             return Ok(WriteOutcome::default());
         }
+        let admitted = match admitted {
+            Some(binding) => binding,
+            None => {
+                let table = self.catalog.load_table(ident).await?;
+                AdmittedBinding::from_metadata(table.metadata(), primary_key)
+            }
+        };
+        let keyed = matches!(mode, WriteMode::MergeOnRead | WriteMode::MergeOnWrite);
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.write_attempt(ident, mode, primary_key, batches.clone(), rows).await {
+            match self.write_attempt(ident, mode, primary_key, batches.clone(), rows, &admitted).await {
                 Ok(mut o) => {
                     o.attempts = attempt;
                     return Ok(o);
                 }
                 Err(err) if is_conflict(&err.error) && attempt < self.max_attempts => {
-                    if let Some(out) = self.try_rebase(ident, &mut attempt, rows, err.seed).await? {
+                    // A keyed seed is not file-disjoint restaged. Replan the same batches.
+                    if !keyed && let Some(out) = self.try_rebase(ident, &mut attempt, rows, err.seed).await? {
                         return Ok(out);
                     }
                     if attempt >= self.max_attempts {
@@ -322,16 +443,19 @@ impl RowMutator {
         primary_key: Option<&str>,
         batches: Vec<RecordBatch>,
         rows: u64,
+        admitted: &AdmittedBinding,
     ) -> std::result::Result<WriteOutcome, AttemptErr> {
         let table = self.catalog.load_table(ident).await?;
+        admitted.matches(table.metadata(), primary_key)?;
         let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
         let batches = batches.iter().map(|b| conform(b, &arrow)).collect::<Result<Vec<_>>>()?;
         let indexes = registry::list_indexes(table.metadata())?;
+        let row_scratch = self.row_scratch(&indexes)?;
         let current = table.metadata().current_snapshot().map(|s| s.snapshot_id());
 
         let pk = primary_key.filter(|s| !s.is_empty());
         if mode == WriteMode::Append {
-            return self.commit_appended(&table, current, &indexes, batches, rows).await;
+            return self.commit_appended(&table, current, &indexes, batches, rows, false).await;
         }
         let pk = pk.ok_or_else(|| invalid("primary_key is required"))?;
         let field = table
@@ -348,12 +472,12 @@ impl RowMutator {
         let key_type = field.field_type.as_ref();
         let keys = collect_keys(&batches, pk, key_type)?;
         let Some(current_id) = current else {
-            return self.commit_appended(&table, None, &indexes, batches, rows).await;
+            return self.commit_appended(&table, None, &indexes, batches, rows, true).await;
         };
         // Synced PK index with no pointers: every key is new. Skip the data-file plan and
         // point-read; the index probe already opened only the buckets those keys hash to.
         if pk_index_has_no_hits(self.catalog.as_ref(), &self.cache, &table, &def, &keys, current_id).await? {
-            return self.commit_appended(&table, Some(current_id), &indexes, batches, rows).await;
+            return self.commit_appended(&table, Some(current_id), &indexes, batches, rows, true).await;
         }
 
         let selection = Selection::Keys {
@@ -373,10 +497,10 @@ impl RowMutator {
             Ok(())
         };
         let matched = self
-            .matched_rows(&table, current_id, &selection, &indexes, &[pk.to_string()], &mut sink)
+            .matched_rows(&table, current_id, &selection, &indexes, &[pk.to_string()], row_scratch, &mut sink)
             .await?;
         if by_file.is_empty() {
-            return self.commit_appended(&table, Some(current_id), &indexes, batches, rows).await;
+            return self.commit_appended(&table, Some(current_id), &indexes, batches, rows, true).await;
         }
 
         match mode {
@@ -392,10 +516,11 @@ impl RowMutator {
                         Ok(FileDeletes { task, positions })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let written = write_deletes_cached(&table, deletes, &self.cache.dv).await?;
+                let written = write_deletes_cached(&table, deletes, &self.cache.dv, row_scratch).await?;
                 let parquet_cfg = self.parquet_configs.get(table.identifier());
                 let new_files = write_data_files_with_config(&table, batches, false, self.target_file_size, parquet_cfg).await?;
                 let mut snap = SnapshotBuilder::new(&table);
+                snap.mark_keyed(true);
                 let new_id = snap.snapshot_id();
                 snap.add_delete_files(written.added)
                     .remove_delete_files(written.removed)
@@ -420,10 +545,26 @@ impl RowMutator {
                 })
             }
             WriteMode::MergeOnWrite => {
-                self.merge_on_write(&table, current_id, &indexes, &batches, rows, pk, key_type, &keys, &by_file)
+                self.merge_on_write(&table, current_id, &indexes, &batches, rows, pk, key_type, &keys, &by_file, row_scratch)
                     .await
             }
         }
+    }
+
+    fn decoded_bytes(batch: &RecordBatch) -> u64 {
+        batch.get_array_memory_size() as u64
+    }
+
+    fn charge_decoded(used: u64, add: u64, limit: Option<u64>) -> Result<u64> {
+        let Some(next) = used.checked_add(add) else {
+            return Err(working_set_too_large("decoded row size overflow"));
+        };
+        if let Some(limit) = limit
+            && next > limit
+        {
+            return Err(working_set_too_large(format!("decoded rows {next} exceed scratch {limit}")));
+        }
+        Ok(next)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -438,6 +579,7 @@ impl RowMutator {
         key_type: &iceberg::spec::Type,
         keys: &[Datum],
         by_file: &BTreeMap<String, BTreeSet<i64>>,
+        row_scratch: Option<u64>,
     ) -> std::result::Result<WriteOutcome, AttemptErr> {
         let schema = table.metadata().current_schema();
         let cols: Vec<String> = schema.as_struct().fields().iter().map(|f| f.name.clone()).collect();
@@ -484,12 +626,30 @@ impl RowMutator {
             .collect();
 
         let arrow = Arc::new(schema_to_arrow_schema(schema)?);
-        let live: Vec<RecordBatch> = ArrowReaderBuilder::new(table.file_io().clone(), Runtime::current())
-            .build()
-            .read(futures::stream::iter(chosen.into_iter().map(Ok)).boxed())?
-            .stream()
-            .try_collect()
-            .await?;
+        let mut used = 0u64;
+        for batch in batches {
+            used = Self::charge_decoded(used, Self::decoded_bytes(batch), row_scratch)?;
+        }
+        let live = if row_scratch.is_none() {
+            // No scratch ceiling: the decoded size is not known before this collect.
+            ArrowReaderBuilder::new(table.file_io().clone(), Runtime::current())
+                .build()
+                .read(futures::stream::iter(chosen.into_iter().map(Ok)).boxed())?
+                .stream()
+                .try_collect()
+                .await?
+        } else {
+            let mut stream = ArrowReaderBuilder::new(table.file_io().clone(), Runtime::current())
+                .build()
+                .read(futures::stream::iter(chosen.into_iter().map(Ok)).boxed())?
+                .stream();
+            let mut live = Vec::new();
+            while let Some(batch) = stream.try_next().await? {
+                used = Self::charge_decoded(used, Self::decoded_bytes(&batch), row_scratch)?;
+                live.push(batch);
+            }
+            live
+        };
         let mut out = Vec::new();
         for b in &live {
             if b.num_rows() == 0 {
@@ -505,6 +665,7 @@ impl RowMutator {
         let parquet_cfg = self.parquet_configs.get(table.identifier());
         let new_files = write_data_files_with_config(table, out, false, self.target_file_size, parquet_cfg).await?;
         let mut snap = SnapshotBuilder::new(table);
+        snap.mark_keyed(true);
         let new_id = snap.snapshot_id();
         snap.remove_data_files(removed_files)
             .remove_delete_files(removed_deletes)
@@ -536,6 +697,7 @@ impl RowMutator {
         indexes: &BTreeMap<String, IndexDefinition>,
         batches: Vec<RecordBatch>,
         rows: u64,
+        keyed: bool,
     ) -> std::result::Result<WriteOutcome, AttemptErr> {
         let parquet_cfg = self.parquet_configs.get(table.identifier());
         let mut tap = DataTap::open_with_config(table, self.target_file_size, parquet_cfg)?;
@@ -545,6 +707,7 @@ impl RowMutator {
         let mut closed = tap.close().await?;
         let files = closed.files.clone();
         let mut snap = SnapshotBuilder::new(table);
+        snap.mark_keyed(keyed);
         let new_id = snap.snapshot_id();
         snap.add_data_files(table.metadata().default_partition_spec_id(), files.clone());
         // Indexing `synced_snapshot_id == None` is safe only when this commit creates the
@@ -618,6 +781,7 @@ impl RowMutator {
             return Ok(MutationOutcome::default());
         };
         let indexes = registry::list_indexes(table.metadata())?;
+        let row_scratch = self.row_scratch(&indexes)?;
 
         // 1. Target rows with positions, folded batch by batch; full rows are kept only
         // for UPDATE (they are the input of the transform).
@@ -638,7 +802,9 @@ impl RowMutator {
             None
         };
         let tasks = if transform.is_some() {
-            let (tasks, mut stream) = self.open_match_stream(&table, current.snapshot_id(), selection, &indexes, &read_cols).await?;
+            let (tasks, mut stream) = self
+                .open_match_stream(&table, current.snapshot_id(), selection, &indexes, &read_cols, row_scratch)
+                .await?;
             while let Some(b) = stream.try_next().await? {
                 let b = match filter {
                     None => b,
@@ -673,7 +839,7 @@ impl RowMutator {
                 };
                 record_positions(&b, &mut by_file, &mut count)
             };
-            self.matched_rows(&table, current.snapshot_id(), selection, &indexes, &read_cols, &mut sink)
+            self.matched_rows(&table, current.snapshot_id(), selection, &indexes, &read_cols, row_scratch, &mut sink)
                 .await?
         };
         if count == 0 {
@@ -691,7 +857,7 @@ impl RowMutator {
                 Ok(FileDeletes { task, positions })
             })
             .collect::<Result<Vec<_>>>()?;
-        let written = write_deletes_cached(&table, deletes, &self.cache.dv).await?;
+        let written = write_deletes_cached(&table, deletes, &self.cache.dv, row_scratch).await?;
 
         let mut snap = SnapshotBuilder::new(&table);
         snap.add_delete_files(written.added).remove_delete_files(written.removed);
@@ -742,6 +908,7 @@ impl RowMutator {
         selection: &Selection,
         indexes: &BTreeMap<String, IndexDefinition>,
         cols: &[String],
+        row_scratch: Option<u64>,
     ) -> Result<(HashMap<String, FileScanTask>, futures::stream::BoxStream<'static, Result<RecordBatch>>)> {
         let schema = table.metadata().current_schema();
         let predicate = match_predicate(selection);
@@ -784,6 +951,7 @@ impl RowMutator {
                     true,
                     None,
                     None,
+                    row_scratch,
                 )
                 .await?;
                 Box::pin(futures::stream::iter(r.batches.into_iter().map(Ok)))
@@ -798,6 +966,7 @@ impl RowMutator {
 
     /// Feed rows of the selection (`cols` + `_file` + `_pos`) to `sink`; return the planned
     /// live tasks of the files they may live in.
+    #[allow(clippy::too_many_arguments)]
     async fn matched_rows(
         &self,
         table: &Table,
@@ -805,6 +974,7 @@ impl RowMutator {
         selection: &Selection,
         indexes: &BTreeMap<String, IndexDefinition>,
         cols: &[String],
+        scratch_bytes: Option<u64>,
         sink: &mut (dyn FnMut(RecordBatch) -> Result<()> + Send),
     ) -> Result<HashMap<String, FileScanTask>> {
         let schema = table.metadata().current_schema();
@@ -851,6 +1021,7 @@ impl RowMutator {
                     true,
                     None,
                     None,
+                    scratch_bytes,
                 )
                 .await?;
                 for b in r.batches {
@@ -1000,8 +1171,11 @@ async fn commit_seeded(
     let meta = table.metadata();
     let seed = CommitSeed {
         parent_snapshot_id: meta.current_snapshot_id(),
-        schema_id: meta.current_schema_id(),
+        uuid: snap.asserted_uuid(),
+        schema_id: snap.asserted_schema_id(),
+        default_spec_id: snap.asserted_spec_id(),
         spec_ids: meta.partition_specs_iter().map(|s| s.spec_id()).collect(),
+        keyed: snap.is_keyed(),
         added_data: snap.added_data().to_vec(),
         added_deletes: snap.added_deletes().to_vec(),
         removed_deletes: snap.removed_deletes().iter().cloned().collect(),

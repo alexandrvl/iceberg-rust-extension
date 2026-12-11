@@ -222,6 +222,8 @@ pub struct DeleteResolver {
     pos_deletes: futures::lock::Mutex<HashMap<String, PosDeleteSlot>>,
     eq_deletes: futures::lock::Mutex<HashMap<String, EqDeleteSlot>>,
     dv_cache: Arc<DvCache>,
+    /// Manifest length of every DV this resolver may decode. `None` does not cap the read.
+    scratch_bytes: Option<u64>,
 }
 
 impl DeleteResolver {
@@ -232,7 +234,15 @@ impl DeleteResolver {
             pos_deletes: futures::lock::Mutex::new(HashMap::new()),
             eq_deletes: futures::lock::Mutex::new(HashMap::new()),
             dv_cache,
+            scratch_bytes: None,
         }
+    }
+
+    /// Cap each deletion-vector blob this resolver decodes. The check uses the manifest
+    /// length and runs before the byte read.
+    pub(crate) fn with_scratch_bytes(mut self, scratch_bytes: Option<u64>) -> Self {
+        self.scratch_bytes = scratch_bytes;
+        self
     }
 
     /// The subset of `candidates` deleted for `task`'s data file.
@@ -246,6 +256,7 @@ impl DeleteResolver {
             match (d.file_type, d.file_format) {
                 (DataContentType::PositionDeletes, DataFileFormat::Puffin) => {
                     // One DV maps to one data file. The cache is across lookups, not across files.
+                    ensure_dv_fits(d.content_size_in_bytes, self.scratch_bytes)?;
                     let dv = read_deletion_vector_cached(&self.file_io, d, &self.dv_cache).await?;
                     deleted.extend(candidates.iter().filter(|p| **p >= 0 && dv.contains(**p as u64)));
                 }
@@ -277,6 +288,7 @@ impl DeleteResolver {
         for d in task.deletes() {
             match (d.file_type, d.file_format) {
                 (DataContentType::PositionDeletes, DataFileFormat::Puffin) => {
+                    ensure_dv_fits(d.content_size_in_bytes, self.scratch_bytes)?;
                     out |= read_deletion_vector_cached(&self.file_io, d, &self.dv_cache).await?.as_ref();
                 }
                 (DataContentType::PositionDeletes, DataFileFormat::Parquet) => {
@@ -360,6 +372,22 @@ pub(crate) async fn read_deletion_vector(file_io: &FileIO, d: &FileScanTaskDelet
     let input = file_io.new_input(&d.file_path)?;
     let blob = input.reader().await?.read(off as u64..end).await?;
     decode_deletion_vector(&blob)
+}
+
+/// Refuse a deletion-vector blob whose manifest length exceeds `scratch_bytes`.
+/// `None` keeps the historical read. A missing length cannot be shown to fit, so a set
+/// ceiling refuses it before the read.
+pub(crate) fn ensure_dv_fits(len: Option<i64>, scratch_bytes: Option<u64>) -> Result<()> {
+    let Some(limit) = scratch_bytes else {
+        return Ok(());
+    };
+    let Some(len) = len else {
+        return Err(crate::error::working_set_too_large("deletion vector length is not in the manifest"));
+    };
+    if len < 0 || (len as u64) > limit {
+        return Err(crate::error::working_set_too_large(format!("deletion vector {len} exceeds scratch {limit}")));
+    }
+    Ok(())
 }
 
 /// Validate a DV blob range from manifest metadata; returns the exclusive end offset.
@@ -640,5 +668,27 @@ mod tests {
         assert_eq!(dv_range(90, 20, 100), None);
         assert_eq!(dv_range(i64::MAX - 5, 20, u64::MAX), None);
         assert_eq!(dv_range(0, MAX_DV_BLOB_BYTES + 1, u64::MAX), None);
+    }
+
+    /// A 200 MiB blob is a legal deletion vector and is larger than the 128 MiB default
+    /// scratch reservation. `dv_range` accepts it; the read is not refused.
+    #[test]
+    fn dv_range_accepts_a_blob_above_the_default_scratch() {
+        let len = 200 * 1024 * 1024;
+        assert!(len > 128 * 1024 * 1024);
+        assert!(len <= MAX_DV_BLOB_BYTES);
+        assert_eq!(dv_range(0, len, len as u64), Some(len as u64));
+    }
+
+    #[test]
+    fn ensure_dv_fits_refuses_a_blob_above_the_scratch_allowance() {
+        let len = 200 * 1024 * 1024;
+        let scratch = 128 * 1024 * 1024;
+        assert!(ensure_dv_fits(Some(len), None).is_ok());
+        assert!(ensure_dv_fits(Some(12), Some(scratch)).is_ok());
+        let err = ensure_dv_fits(Some(len), Some(scratch)).unwrap_err();
+        assert!(err.to_string().contains("working_set_too_large"), "{err}");
+        let missing = ensure_dv_fits(None, Some(scratch)).unwrap_err();
+        assert!(missing.to_string().contains("working_set_too_large"), "{missing}");
     }
 }

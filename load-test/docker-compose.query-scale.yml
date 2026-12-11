@@ -1,15 +1,20 @@
-# Overlay used by default `./run.sh`: nginx in front of one writer + N query replicas.
+# Overlay used by default `./run.sh`: nginx in front of one ingest process, N query
+# replicas, and one maintenance process.
 #
 #   ./run.sh
 #   REST_QUERY_REPLICAS=3 ./run.sh
-#   ./run.sh --single   # docker-compose.yml only
+#   ./run.sh --single   # docker-compose.yml only (one process does ingest and maintenance)
 #
-# Writes (POST /write, index create/refresh) stay on iceberg-rest-server. Lookups go to
-# iceberg-rest-query. Requires Docker Compose 2.24+ (`ports: !override`).
+# Writes (POST /write, index create/refresh) stay on iceberg-rest-server (ICEBERG_ROLE=ingest).
+# Lookups go to iceberg-rest-query. iceberg-rest-maint compacts data and indexes, expires
+# snapshots, and removes orphans. It is not on the client path. Requires Docker Compose 2.24+
+# (`ports: !override`).
 
 services:
   iceberg-rest-server:
     ports: !override []
+    environment:
+      ICEBERG_ROLE: ingest
 
   iceberg-rest-query:
     build:
@@ -25,9 +30,8 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:-admin-token-loadtest-999}
       READ_TOKEN: ${READ_TOKEN:-read-token-loadtest-111}
       WRITE_TOKEN: ${WRITE_TOKEN:-write-token-loadtest-222}
-      ICEBERG_OPTIMIZE: "false"
-      ICEBERG_AUTO_INDEX: "false"
-      ICEBERG_EXPIRE: "false"
+      ICEBERG_ROLE: query
+      ICEBERG_WORKERS: "4"
     ulimits:
       nofile:
         soft: 65536
@@ -42,6 +46,59 @@ services:
         export CATALOG_TOKEN=$$(curl --fail -sS -X POST http://polaris:8181/api/catalog/v1/oauth/tokens \
           -d "grant_type=client_credentials&client_id=${ROOT_CLIENT_ID:-root}&client_secret=${ROOT_CLIENT_SECRET:-s3cr3t}&scope=PRINCIPAL_ROLE:ALL" | grep -o '"access_token":"[^"]*' | cut -d'"' -f4)
         echo "Starting iceberg-rest-server (query replica)..."
+        exec iceberg-rest-server --config /etc/iceberg-rest/config.yaml
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  # Compaction, index folding, snapshot expiry, and orphan removal. One replica.
+  # One worker and a 5-minute data check. Index folding is every other check (10 minutes)
+  # and uses 2 upload slots, so it does not run beside a data rewrite or saturate storage.
+  # No small-file binpack of the open day. Delete passes rewrite at most 4 files.
+  # Snapshots older than 2h expire every 30 minutes; the newest 100 are kept. The same
+  # tick removes unreferenced files older than 2h.
+  iceberg-rest-maint:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      init-table:
+        condition: service_completed_successfully
+    environment:
+      CATALOG_NAME: ${CATALOG_NAME:-loadtest}
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-admin}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-secret}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-admin-token-loadtest-999}
+      READ_TOKEN: ${READ_TOKEN:-read-token-loadtest-111}
+      WRITE_TOKEN: ${WRITE_TOKEN:-write-token-loadtest-222}
+      ICEBERG_ROLE: maintain
+      ICEBERG_WORKERS: "1"
+      ICEBERG_INDEX_RING_DEPTH: "2"
+      ICEBERG_OPTIMIZE_INTERVAL_MS: "300000"
+      ICEBERG_OPTIMIZE_COOLDOWN_MS: "300000"
+      ICEBERG_OPTIMIZE_MAX_FILES: "4"
+      ICEBERG_SMALL_FILE_BYTES: "0"
+      ICEBERG_EXPIRE: "1800000"
+      ICEBERG_EXPIRE_MAX_AGE_MS: "7200000"
+      ICEBERG_EXPIRE_RETAIN_LAST: "100"
+      ICEBERG_ORPHAN_MAX_AGE_MS: "7200000"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - ./config/iceberg-rest.yaml:/etc/iceberg-rest/config.yaml:ro
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        echo "Obtaining Polaris bearer token for REST maintenance..."
+        export CATALOG_TOKEN=$$(curl --fail -sS -X POST http://polaris:8181/api/catalog/v1/oauth/tokens \
+          -d "grant_type=client_credentials&client_id=${ROOT_CLIENT_ID:-root}&client_secret=${ROOT_CLIENT_SECRET:-s3cr3t}&scope=PRINCIPAL_ROLE:ALL" | grep -o '"access_token":"[^"]*' | cut -d'"' -f4)
+        echo "Starting iceberg-rest-server (maintenance)..."
         exec iceberg-rest-server --config /etc/iceberg-rest/config.yaml
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
@@ -74,7 +131,10 @@ services:
         condition: service_healthy
       iceberg-rest-server:
         condition: service_healthy
+      iceberg-rest-maint:
+        condition: service_healthy
       trino:
         condition: service_healthy
     environment:
       REST_SERVER_URL: http://nginx:8080
+      MAINT_SERVER_URL: http://iceberg-rest-maint:8080

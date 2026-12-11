@@ -71,7 +71,7 @@ maint.compact_data_files(&ident, DataCompactionOptions::default()).await?;
 maint.rewrite_manifests(&ident).await?;
 // The REST server can run this in the background (`server.optimize.enabled`). Clients do not call it.
 // Optional `optimize.auto_index` may create `auto_<column>` indexes from `/query` history.
-// `expire_interval_ms` expires snapshots (and local orphans) on the writer.
+// `expire_interval_ms` expires snapshots (and local orphans) on the process that runs maintenance.
 maint.compact_index(&ident, "idx_email").await?;
 maint.drop_partition(&ident, "ts", day).await?; // aligned index files for that equality; no Parquet rewrite
 // Unreferenced files older than 3 days, in the base and index tables (local paths; implement
@@ -113,7 +113,7 @@ in a YAML file. It does not create the table. `server.log_level` (default `info`
 is not read. Indexes are created with
 `POST /v1/tables/{ns}/{table}/indexes`, or with `IndexManager` / SQL. Appends and merge-on-read writes to one
 table can share a commit when `group_commit_linger_ms` is non-zero (default 0).
-`group_commit_max_batch_rows` defaults to 50000. `index_ring_depth` (default 4, max 32) is how many
+`group_commit_max_batch_rows` defaults to 50000. `server.ingest_buffer.enabled: true` groups HTTP writes through a time window (one data file per destination when they fit); `enabled: false` commits each request alone; omitting `enabled` keeps the linger grouper. On that managed path a duplicate key is `409 duplicate_key` (`scope`, `row_index`), a changed table binding is `409 binding_changed`, and a plan that cannot fit the scratch allowance is `422 write_working_set_too_large`. A full buffer is `429 buffer_full`. A worker deadline before submission is `504 flush_not_committed`; shutdown before submission is `503 drain_aborted` (new admissions are `503 draining`). A lost commit whose snapshot cannot be found on `main` is `500 commit_unknown`. Old YAML keeps the previous `400 invalid_request` / `409 conflict` mapping. See [docs/DESIGN.md](docs/DESIGN.md) §6, “Windowed HTTP ingestion”. `index_ring_depth` (default 4, max 32) is how many
 index Parquet uploads run at once; slots are reused, so this is not one writer per bucket.
 Merge-on-write stays one request per commit. See
 [docs/REST_SERVICE_GUIDE.md](docs/REST_SERVICE_GUIDE.md) and [config.example.yaml](config.example.yaml).
@@ -130,6 +130,11 @@ docker run --rm -p 8080:8080 \
 curl -s localhost:8080/health
 
 curl -s -H "Authorization: Bearer $ADMIN" localhost:8080/metrics
+# Ingest series on that scrape: iceberg_index_ingest_admissions_total,
+# iceberg_index_ingest_rejections_total, iceberg_index_ingest_seals_total,
+# iceberg_index_ingest_flushes_total, iceberg_index_ingest_catalog_attempts_total,
+# iceberg_index_ingest_flush_rows_total, iceberg_index_ingest_flush_index_entries_total,
+# iceberg_index_ingest_pool_high_water_bytes (ledger peaks, not process RSS).
 
 curl -s -H "Authorization: Bearer $READ" -H 'content-type: application/json' \
   -d '{"column":"id","keys":[1,2],"select":["id","amount"]}' \

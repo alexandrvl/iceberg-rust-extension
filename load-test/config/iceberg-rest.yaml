@@ -1,30 +1,35 @@
 server:
   listen: "0.0.0.0:8080"
   log_level: error             # error | warn | info | debug | trace. ICEBERG_LOG_LEVEL overrides.
-  workers: 2
+  workers: 8
   request_timeout_secs: 120
   max_json_bytes: 33554432
   max_rows: 10000
-  group_commit_linger_ms: 50  # a waiting MoR group also coalesces while the preceding write runs
+  group_commit_linger_ms: 50  # legacy tables only; metering.meter_readings uses the ring below
   group_commit_max_batch_rows: 50000
-  index_ring_depth: 3        # in-flight index Parquet uploads; slots are reused, max 32
+  ingest_buffer:
+    max_decoders: 16            # headroom above soak concurrency; a free decoder is not the limiter
+  index_ring_depth: 16       # one wave for 8 buckets × 2 indexes; slots are reused, max 32
+  # Shared file. ICEBERG_ROLE selects the process:
+  #   (unset / all)  this block runs here — `./run.sh --single`
+  #   ingest         compaction, expiry, and orphans forced off
+  #   query          lookups only
+  #   maintain       compaction forced on; expiry and orphans come from ICEBERG_EXPIRE*
+  #                  and ICEBERG_ORPHAN_MAX_AGE_MS on iceberg-rest-maint
   optimize:
     enabled: true
     interval_ms: 30000
-    cooldown_ms: 3000
-    min_files_with_deletes: 4
-    min_delete_files: 4
-    max_files_per_pass: 64
-    small_file_bytes: 33554432
-    layout_scan_rate: 0.05
+    cooldown_ms: 15000
+    min_files_with_deletes: 32
+    min_delete_files: 32
+    max_files_per_pass: 8      # --single. The maintainer overrides this with ICEBERG_OPTIMIZE_MAX_FILES=4
+    small_file_bytes: 0        # never binpack the open day; the maintainer sets the same via ICEBERG_SMALL_FILE_BYTES=0
+    layout_scan_rate: 0
     backoff_conflicts: 3
-    auto_index: false              # set ICEBERG_AUTO_INDEX=true with DYNAMIC_INDEXES=1
+    auto_index: false              # set ICEBERG_AUTO_INDEX=true with DYNAMIC_INDEXES=1 on the single process
     rewrite_manifests_plan_us: 10000
     max_refresh_files: 64
-    expire_interval_ms: 30000      # query replicas set ICEBERG_EXPIRE=false
-    expire_max_age_ms: 60000
-    expire_retain_last: 5
-    orphan_max_age_ms: 60000
+    expire_interval_ms: 0          # maintainer sets ICEBERG_EXPIRE to a millisecond interval
 
 catalog:
   type: rest
@@ -55,11 +60,22 @@ tables:
       row_group_size_bytes: 8388608
       row_group_row_limit: 50000
     parquet:
-      page_size_bytes: 65536
-      page_row_limit: 1000
+      page_size_bytes: 1048576
+      page_row_limit: 20000
       row_group_size_bytes: 67108864
       row_group_row_limit: 100000
       dict_size_bytes: 2097152
       compression_codec: zstd
-      compression_level: 3
+      compression_level: 1
       enforce: false
+    # Private ring. Depth covers the open 500 ms window plus flushes still committing.
+    # Workers are sharded and each waits for its own response, so a repeated key is a later
+    # window's merge, not an in-window duplicate.
+    ingest_buffer:
+      enabled: true
+      window_ms: 500
+      bucket_max_rows: 50000
+      bucket_max_bytes: 33554432       # max_json_bytes; one accepted body fits an idle bucket
+      ring_depth: 6
+      table_max_retained_bytes: 100663296  # three full buckets; within the 128 MiB retained pool
+      on_duplicate: reject_request

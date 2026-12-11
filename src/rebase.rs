@@ -10,6 +10,7 @@ use iceberg::table::Table;
 use iceberg::{Catalog, Result, TableIdent, TableUpdate};
 
 use crate::commit::{CommitPhase, TableChange, TableCommitter};
+use crate::error::invalid;
 use crate::manager::covered_files;
 use crate::registry::{self, IndexDefinition};
 use crate::snapshot::{DeleteFileKey, SnapshotBuilder};
@@ -18,8 +19,14 @@ use crate::snapshot::{DeleteFileKey, SnapshotBuilder};
 #[derive(Clone)]
 pub(crate) struct CommitSeed {
     pub parent_snapshot_id: Option<i64>,
+    pub uuid: uuid::Uuid,
     pub schema_id: i32,
+    /// Default partition spec id admitted with this plan. Restage asserts this id.
+    pub default_spec_id: i32,
     pub spec_ids: BTreeSet<i32>,
+    /// Keyed plans are not file-disjoint restaged. A concurrent insert of the same key
+    /// can land in a file this attempt never touched.
+    pub keyed: bool,
     pub added_data: Vec<(DataFile, i32)>,
     pub added_deletes: Vec<(DataFile, i32)>,
     pub removed_deletes: Vec<DeleteFileKey>,
@@ -72,12 +79,12 @@ pub(crate) fn touch_set(added: &[DataFile], removed: &[String], deletes: &[(Data
 
 /// Schema, partition spec, and every concurrent snapshot leave `seed`'s data files alone.
 pub(crate) async fn can_rebase(catalog: &dyn Catalog, ident: &TableIdent, seed: &CommitSeed) -> Result<bool> {
-    if crate::mutate::snapshot_landed(catalog, ident, seed.base_snapshot_id).await {
+    if seed.keyed || crate::mutate::snapshot_landed(catalog, ident, seed.base_snapshot_id).await {
         return Ok(false);
     }
     let table = catalog.load_table(ident).await?;
     let meta = table.metadata();
-    if meta.current_schema_id() != seed.schema_id {
+    if meta.uuid() != seed.uuid || meta.current_schema_id() != seed.schema_id || meta.default_partition_spec_id() != seed.default_spec_id {
         return Ok(false);
     }
     let specs: BTreeSet<i32> = meta.partition_specs_iter().map(|s| s.spec_id()).collect();
@@ -94,7 +101,7 @@ pub(crate) async fn can_rebase(catalog: &dyn Catalog, ident: &TableIdent, seed: 
         let Ok(index_table) = catalog.load_table(&index.ident).await else {
             return Ok(false);
         };
-        if index_table.metadata().current_schema_id() != index.schema_id {
+        if index_table.metadata().current_schema_id() != index.schema_id || index_table.metadata().default_partition_spec_id() != index.spec_id {
             return Ok(false);
         }
         let mut paths: BTreeSet<String> = index.files.iter().map(|f| f.file_path().to_string()).collect();
@@ -110,8 +117,13 @@ pub(crate) async fn can_rebase(catalog: &dyn Catalog, ident: &TableIdent, seed: 
 /// `synced_snapshot_id` moves forward only when that index covers the new parent.
 pub(crate) async fn rebase(catalog: &dyn Catalog, committer: &dyn TableCommitter, ident: &TableIdent, seed: &mut CommitSeed) -> Result<(i64, u64)> {
     let table = catalog.load_table(ident).await?;
-    let fresh_indexes = registry::list_indexes(table.metadata())?;
+    let meta = table.metadata();
+    if meta.uuid() != seed.uuid || meta.current_schema_id() != seed.schema_id || meta.default_partition_spec_id() != seed.default_spec_id {
+        return Err(invalid("binding_changed: admitted schema, partition spec, or table uuid no longer matches"));
+    }
+    let fresh_indexes = registry::list_indexes(meta)?;
     let mut snap = SnapshotBuilder::new(&table);
+    snap.with_asserted_binding(seed.schema_id, seed.default_spec_id).with_asserted_uuid(seed.uuid);
     let new_id = snap.snapshot_id();
     let new_seq = snap.sequence_number();
     for (spec, files) in grouped(&seed.added_data) {
@@ -139,7 +151,12 @@ pub(crate) async fn rebase(catalog: &dyn Catalog, committer: &dyn TableCommitter
         }
         if !landed && (!index.files.is_empty() || !index.removed.is_empty()) {
             let index_table = crate::manager::ensure_index_v3(catalog, catalog.load_table(&index.ident).await?).await?;
+            let index_meta = index_table.metadata();
+            if index_meta.current_schema_id() != index.schema_id || index_meta.default_partition_spec_id() != index.spec_id {
+                return Err(invalid("binding_changed: index schema or partition spec changed"));
+            }
             let mut isnap = SnapshotBuilder::new(&index_table);
+            isnap.with_asserted_binding(index.schema_id, index.spec_id);
             let new_idx_id = isnap.snapshot_id();
             if !index.files.is_empty() {
                 isnap.add_data_files(index.spec_id, index.files.clone());

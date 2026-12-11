@@ -190,6 +190,7 @@ impl IndexedQuery {
             false,
             None,
             None,
+            None,
         )
         .await
     }
@@ -229,7 +230,7 @@ impl IndexedQuery {
         projection: Option<&[&str]>,
         limit: Option<usize>,
     ) -> Result<LookupResult> {
-        lookup_impl(self.catalog.as_ref(), &self.cache, table, probes, combine, projection, false, limit, None).await
+        lookup_impl(self.catalog.as_ref(), &self.cache, table, probes, combine, projection, false, limit, None, None).await
     }
 
     /// Like [`Self::get_probes`], reading only files owned by output partition `shard`
@@ -244,7 +245,19 @@ impl IndexedQuery {
         limit: Option<usize>,
         shard: Option<(usize, usize)>,
     ) -> Result<LookupResult> {
-        lookup_impl(self.catalog.as_ref(), &self.cache, table, probes, combine, projection, false, limit, shard).await
+        lookup_impl(
+            self.catalog.as_ref(),
+            &self.cache,
+            table,
+            probes,
+            combine,
+            projection,
+            false,
+            limit,
+            shard,
+            None,
+        )
+        .await
     }
 
     /// Live data files of the current snapshot. Used to cap scan partitions.
@@ -307,7 +320,7 @@ pub async fn lookup(
         def: def.cloned(),
         partition: Vec::new(),
     };
-    lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, None, None).await
+    lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, None, None, None).await
 }
 
 /// [`lookup`] returning at most `limit` rows (any `limit` of them). Point reads stop once
@@ -329,7 +342,7 @@ pub async fn lookup_with_limit(
         def: def.cloned(),
         partition: Vec::new(),
     };
-    lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, limit, None).await
+    lookup_impl(catalog, cache, table, &[probe], IndexCombine::And, projection, false, limit, None, None).await
 }
 
 /// Column resolved for one [`IndexProbe`], plus the definition when it may be read.
@@ -381,6 +394,7 @@ pub(crate) async fn lookup_impl(
     with_positions: bool,
     limit: Option<usize>,
     shard: Option<(usize, usize)>,
+    scratch_bytes: Option<u64>,
 ) -> Result<LookupResult> {
     if probes.is_empty() {
         return Err(invalid("lookup has no probes"));
@@ -640,7 +654,8 @@ pub(crate) async fn lookup_impl(
         table.file_io().clone(),
         point.iter().map(|(t, _)| t.data_file_path().to_string()).collect(),
         Arc::clone(&cache.dv),
-    );
+    )
+    .with_scratch_bytes(scratch_bytes);
     let full_arrow = Arc::new(schema_to_arrow_schema(&schema)?);
     // Routing a file to the scan is only worth it when the whole lookup is not row-limited
     // (a limited lookup stops early and usually reads few pages).

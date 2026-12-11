@@ -6,6 +6,12 @@ pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::DataInvalid, msg.into())
 }
 
+/// The plan cannot fit one scratch reservation. HTTP status mapping is later; this stays
+/// [`ErrorKind::DataInvalid`].
+pub(crate) fn working_set_too_large(detail: impl std::fmt::Display) -> Error {
+    invalid(format!("working_set_too_large: {detail}"))
+}
+
 pub(crate) fn unexpected(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::Unexpected, msg.into())
 }

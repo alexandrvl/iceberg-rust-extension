@@ -148,6 +148,8 @@ pub(crate) struct WriteGroups {
     max_rows: u64,
     tables: std::sync::Mutex<HashMap<(String, WriteMode), Flight>>,
     committer: Arc<LockingCommitter>,
+    /// Set when this process has ingest pools. Reserved after linger and before the table guard.
+    scratch: Option<crate::server::ingest::budget::Budget>,
 }
 
 const MAX_SUPERSEDED_PER_TABLE: usize = 16;
@@ -296,7 +298,14 @@ impl WriteGroups {
             max_rows: max_rows.max(1),
             tables: std::sync::Mutex::new(HashMap::new()),
             committer,
+            scratch: None,
         }
+    }
+
+    /// Share the process scratch ledger. Legacy leaders take one slot before the table guard.
+    pub(crate) fn with_budget(mut self, budget: crate::server::ingest::budget::Budget) -> Self {
+        self.scratch = Some(budget);
+        self
     }
 
     pub(crate) async fn submit<F, Fut>(
@@ -372,11 +381,26 @@ impl WriteGroups {
             tokio::time::sleep(self.linger).await;
         }
         let mutate_started = Instant::now();
+        let _scratch = if let Some(budget) = &self.scratch {
+            match budget.reserve_scratch(0) {
+                Ok(permit) => Some(permit),
+                Err(err) => {
+                    let pieces = flight.take();
+                    let shared = (Err(Arc::new(err)), WriteTiming::default());
+                    for piece in pieces {
+                        let _ = piece.done.send(shared.clone());
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let ((pieces, committed), lock_wait_us) = with_commit_table(table.to_string(), async {
             // Two MoR batches revising different keys can replace the same delete vector.
             // Queue before the lookup, not after producing files that must be discarded.
             let _guard = if mode == WriteMode::MergeOnRead {
-                self.committer.guard(true).await
+                fresh_merge_guard(self.committer.as_ref()).await
             } else {
                 None
             };
@@ -390,6 +414,12 @@ impl WriteGroups {
             let _ = piece.done.send(shared.clone());
         }
     }
+}
+
+/// Fresh table guard taken before a merge-on-read lookup, held through the base commit.
+/// Append does not use this; its commit lock is enough.
+pub(crate) async fn fresh_merge_guard(committer: &dyn TableCommitter) -> Option<CommitGuard> {
+    committer.acquire_commit_guard(CommitPhase::Rebase).await
 }
 
 fn unshare(err: Arc<Error>) -> Error {
@@ -526,5 +556,38 @@ mod tests {
         .await;
         res.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn scratch_refusal_does_not_enter_the_table_guard() {
+        use crate::server::ingest::budget::{Budget, BudgetLimits};
+        use std::collections::BTreeMap;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let committer = Arc::new(LockingCommitter::new(
+            Arc::new(CountingCommitter { calls: Arc::clone(&calls) }),
+            TableWriteLocks::default(),
+        ));
+        let mut table_retained = BTreeMap::new();
+        table_retained.insert("ns.orders".into(), 10);
+        let budget = Budget::from_limits(BudgetLimits {
+            decode_pool_bytes: 10,
+            max_decoders: 1,
+            retained_pool_bytes: 10,
+            flush_pool_bytes: 0,
+            scratch_per_flush_bytes: 40,
+            max_concurrent_flushes: 1,
+            max_json_bytes: 10,
+            table_retained,
+        });
+        let groups = WriteGroups::new(0, 2, committer).with_budget(budget);
+        let (result, _) = groups
+            .submit("ns.orders", WriteMode::Append, 1, vec![], |_| async {
+                panic!("the table guard must not run without a scratch slot");
+            })
+            .await;
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("buffer_full"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

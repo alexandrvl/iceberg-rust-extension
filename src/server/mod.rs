@@ -7,6 +7,7 @@ mod auth;
 mod config;
 mod group;
 mod handlers;
+mod ingest;
 mod json;
 mod metrics;
 mod state;
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -51,6 +52,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(handlers::get_properties).patch(handlers::patch_properties),
         )
         .layer(middleware::from_fn_with_state(state.clone(), authorize_request))
+        // `Bytes` applies Axum's 2 MiB default unless this matches `max_json_bytes`.
+        // The tower layer does not raise that extractor cap, so a larger batch is
+        // rejected before the configured limit and the client sees a closed connection.
+        .layer(DefaultBodyLimit::max(limit))
         .layer(RequestBodyLimitLayer::new(limit))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, timeout))
         .layer(
@@ -69,17 +74,33 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 /// Bind `config.server.listen` and serve until SIGINT.
 pub async fn serve(mut config: ServerConfig) -> iceberg::Result<()> {
-    config.apply_optimize_env();
+    config.apply_process_env()?;
+    tracing::info!(
+        role = config.role.as_str(),
+        optimize = config.server.optimize.enabled,
+        expire_ms = config.server.optimize.expire_interval_ms,
+        orphan_ms = config.server.optimize.orphan_max_age_ms.unwrap_or(0),
+        "process role"
+    );
     let state = AppState::connect(config).await?;
     let listen = state.config.server.listen.clone();
+    let shutdown = Arc::clone(&state);
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&listen).await.map_err(ext("bind"))?;
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown({
+            let shutdown = Arc::clone(&shutdown);
+            async move {
+                wait_for_shutdown().await;
+                shutdown.begin_drain();
+            }
         })
         .await
         .map_err(ext("serve"))?;
+    // Detached flush drivers are not HTTP tasks; wait for them after the listener closes.
+    if let Some(hub) = &shutdown.ingest {
+        hub.join_inflight().await;
+    }
     Ok(())
 }
 
@@ -93,6 +114,28 @@ async fn authorize_request(State(state): State<Arc<AppState>>, req: Request<Body
             let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             (status, axum::Json(failure.body)).into_response()
         }
+    }
+}
+
+async fn wait_for_shutdown() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = async {
+                if let Some(terminate) = terminate.as_mut() {
+                    terminate.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
     }
 }
 

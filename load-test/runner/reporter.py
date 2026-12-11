@@ -69,7 +69,10 @@ def _bottleneck(samples: List[Dict[str, Any]]) -> str:
         f"Last 10s window peak stage: **{top[0]}** ({_fmt_ms(top[1])} ms). "
         f"Optimize runs `{srv.get('optimize_runs', 0):.0f}` / fail `{srv.get('optimize_failures', 0):.0f}`; "
         f"index compact `{srv.get('index_compact_runs', 0):.0f}` / fail `{srv.get('index_compact_failures', 0):.0f}`; "
-        f"layout_scan `{srv.get('layout_scans', 0):.0f}`."
+        f"layout_scan `{srv.get('layout_scans', 0):.0f}`. "
+        f"Ingest admissions `{srv.get('ingest_admissions', 0):.0f}`, "
+        f"successful flushes `{srv.get('ingest_flushes', 0):.0f}`, "
+        f"rejections `{srv.get('ingest_rejections', 0):.0f}`."
     )
 
 
@@ -93,8 +96,10 @@ class ReportGenerator:
         report_path = artifacts.report_md_path if artifacts else os.path.join(self.reports_dir, f"load_test_report_{timestamp}.md")
         samples = artifacts.samples if artifacts else []
 
+        write_path_ok = expected_metrics.get("failed_write_requests", 0) == 0
         all_passed = (
-            index_health.get("pass", False)
+            write_path_ok
+            and index_health.get("pass", False)
             and all(check.get("pass", False) for check in trino_invariants.values())
             and cross_validation.get("pass", False)
         )
@@ -167,7 +172,8 @@ Result files in the run directory: `method.md`, `run.json`, `metrics.jsonl`, `me
 | Duplicate Retransmissions | {expected_metrics['total_duplicate_rows']:,} |
 | Value Revisions (New Values) | {expected_metrics['total_revision_rows']:,} |
 | Superseded Value Deactivations | {expected_metrics['total_deactivation_rows']:,} |
-| **Total HTTP Write Requests** | **{expected_metrics['total_write_requests']:,}** |
+| **Logical write submissions** | **{expected_metrics['total_write_requests']:,}** |
+| HTTP attempts | {expected_metrics.get('write_attempts', 0):,} |
 | Successful Write Requests | {expected_metrics['successful_write_requests']:,} |
 | Failed Write Requests | {expected_metrics['failed_write_requests']:,} |
 | **Average Ingestion Throughput** | **{avg_rows_per_sec:,.1f} rows/sec** ({avg_req_per_sec:,.2f} req/sec) |

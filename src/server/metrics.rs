@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use iceberg::spec::Datum;
-use prometheus::{Encoder, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder};
+use prometheus::{Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder};
 
 use crate::optimize::FlightWindow;
 use crate::query::LookupStats;
@@ -103,6 +103,14 @@ struct Prom {
     index_compact_failures: IntCounterVec,
     index_compact_files_rewritten: IntCounterVec,
     index_compact_files_kept: IntCounterVec,
+    ingest_admissions: IntCounterVec,
+    ingest_rejections: IntCounterVec,
+    ingest_seals: IntCounterVec,
+    ingest_flushes: IntCounterVec,
+    ingest_catalog_attempts: IntCounterVec,
+    ingest_flush_index_entries: IntCounterVec,
+    ingest_flush_rows: IntCounterVec,
+    ingest_pool_high_water: IntGaugeVec,
 }
 
 impl Prom {
@@ -249,9 +257,65 @@ impl Prom {
                 &["table"],
                 &registry,
             ),
+            ingest_admissions: counter(
+                "iceberg_index_ingest_admissions_total",
+                "Requests admitted to a ring. One event per request, not per waiter.",
+                &["table", "group", "mode"],
+                &registry,
+            ),
+            ingest_rejections: counter(
+                "iceberg_index_ingest_rejections_total",
+                "Requests refused before or instead of a base submission.",
+                &["table", "group", "mode", "reason"],
+                &registry,
+            ),
+            ingest_seals: counter(
+                "iceberg_index_ingest_seals_total",
+                "Physical buckets sealed. One event per slot generation.",
+                &["group", "reason"],
+                &registry,
+            ),
+            ingest_flushes: counter(
+                "iceberg_index_ingest_flushes_total",
+                "Terminal outcomes of one destination batch. Not multiplied by waiters.",
+                &["table", "group", "mode", "outcome"],
+                &registry,
+            ),
+            ingest_catalog_attempts: counter(
+                "iceberg_index_ingest_catalog_attempts_total",
+                "Sink calls for a destination flush, including conflict retries.",
+                &["table"],
+                &registry,
+            ),
+            ingest_flush_index_entries: counter(
+                "iceberg_index_ingest_flush_index_entries_total",
+                "Index entries from one successful destination flush, counted once.",
+                &["table"],
+                &registry,
+            ),
+            ingest_flush_rows: counter(
+                "iceberg_index_ingest_flush_rows_total",
+                "Rows written by one successful destination flush, counted once.",
+                &["table"],
+                &registry,
+            ),
+            ingest_pool_high_water: gauge(
+                "iceberg_index_ingest_pool_high_water_bytes",
+                "Peak bytes held in an ingestion ledger pool. This is the ledger, not process RSS.",
+                &["pool"],
+                &registry,
+            ),
             registry,
         }
     }
+}
+
+fn gauge(name: &'static str, help: &'static str, labels: &[&str], registry: &Registry) -> IntGaugeVec {
+    let v = IntGaugeVec::new(Opts::new(name, help), labels).unwrap_or_else(|e| panic!("prometheus {name}: {e}"));
+    registry
+        .register(Box::new(v.clone()))
+        .unwrap_or_else(|e| panic!("prometheus register {name}: {e}"));
+    v
 }
 
 fn hist(name: &'static str, help: &'static str, labels: &[&str], buckets: &[f64], registry: &Registry) -> HistogramVec {
@@ -384,6 +448,39 @@ impl FlightRing {
             p.index_compact_failures.with_label_values(t).inc();
         }
         p.index_compact_duration.with_label_values(t).observe(ms_to_s(duration_ms as f64));
+    }
+
+    pub(crate) fn record_ingest_admission(&self, table: &str, group: &str, mode: &str) {
+        self.prom.ingest_admissions.with_label_values(&[table, group, mode]).inc();
+    }
+
+    pub(crate) fn record_ingest_rejection(&self, table: &str, group: &str, mode: &str, reason: &str) {
+        self.prom.ingest_rejections.with_label_values(&[table, group, mode, reason]).inc();
+    }
+
+    pub(crate) fn record_ingest_seal(&self, group: &str, reason: &str) {
+        self.prom.ingest_seals.with_label_values(&[group, reason]).inc();
+    }
+
+    /// One destination batch. `index_entries` and `rows` are counted once, not once per waiter.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_ingest_flush(&self, table: &str, group: &str, mode: &str, outcome: &str, attempts: u32, index_entries: u64, rows: u64) {
+        self.prom.ingest_flushes.with_label_values(&[table, group, mode, outcome]).inc();
+        if attempts > 0 {
+            self.prom.ingest_catalog_attempts.with_label_values(&[table]).inc_by(u64::from(attempts));
+        }
+        if outcome == "success" {
+            self.prom.ingest_flush_index_entries.with_label_values(&[table]).inc_by(index_entries);
+            self.prom.ingest_flush_rows.with_label_values(&[table]).inc_by(rows);
+        }
+    }
+
+    /// Ledger peaks. `flush` is the scratch pool's peak `flush_used`, not process RSS.
+    pub(crate) fn set_pool_high_water(&self, decode: u64, retained: u64, flush: u64) {
+        let g = &self.prom.ingest_pool_high_water;
+        g.with_label_values(&["decode"]).set(i64::try_from(decode).unwrap_or(i64::MAX));
+        g.with_label_values(&["retained"]).set(i64::try_from(retained).unwrap_or(i64::MAX));
+        g.with_label_values(&["flush"]).set(i64::try_from(flush).unwrap_or(i64::MAX));
     }
 
     pub(crate) fn record_index_compact_files(&self, table: &str, rewritten: u64, kept: u64) {
@@ -603,5 +700,62 @@ mod tests {
         assert!(text.contains("iceberg_index_write_conflicts_total{table=\"ns.b\"} 1"), "{text}");
         assert!(text.contains("stage=\"lock_wait\""), "{text}");
         assert!(text.contains("iceberg_index_query_layout_scans_total{table=\"ns.a\"}"), "{text}");
+        assert!(!sample_line(&text, "iceberg_index_ingest_admissions_total"), "{text}");
+        assert!(!sample_line(&text, "iceberg_index_ingest_seals_total"), "{text}");
+        assert!(!sample_line(&text, "iceberg_index_ingest_flushes_total"), "{text}");
+        assert!(!sample_line(&text, "iceberg_index_ingest_pool_high_water_bytes"), "{text}");
+    }
+
+    #[test]
+    fn replay_counts_four_admissions_one_seal_two_flushes() {
+        let ring = FlightRing::default();
+        let group = "shared:telemetry";
+        ring.record_ingest_admission("ns.meter_readings", group, "merge_on_read");
+        ring.record_ingest_admission("ns.alerts", group, "append");
+        ring.record_ingest_admission("ns.meter_readings", group, "merge_on_read");
+        ring.record_ingest_admission("ns.alerts", group, "append");
+        ring.record_ingest_seal(group, "deadline");
+        ring.record_ingest_flush("ns.meter_readings", group, "merge_on_read", "success", 1, 2, 2);
+        ring.record_ingest_flush("ns.alerts", group, "append", "success", 1, 2, 2);
+        ring.set_pool_high_water(10, 20, 40);
+        let (body, _) = ring.encode_prometheus().unwrap();
+        let text = String::from_utf8(body).unwrap();
+        assert!(
+            text.contains("iceberg_index_ingest_admissions_total{group=\"shared:telemetry\",mode=\"merge_on_read\",table=\"ns.meter_readings\"} 2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("iceberg_index_ingest_admissions_total{group=\"shared:telemetry\",mode=\"append\",table=\"ns.alerts\"} 2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("iceberg_index_ingest_seals_total{group=\"shared:telemetry\",reason=\"deadline\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "iceberg_index_ingest_flushes_total{group=\"shared:telemetry\",mode=\"merge_on_read\",outcome=\"success\",table=\"ns.meter_readings\"} 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("iceberg_index_ingest_flushes_total{group=\"shared:telemetry\",mode=\"append\",outcome=\"success\",table=\"ns.alerts\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("iceberg_index_ingest_flush_index_entries_total{table=\"ns.meter_readings\"} 2"),
+            "{text}"
+        );
+        assert!(text.contains("iceberg_index_ingest_flush_rows_total{table=\"ns.alerts\"} 2"), "{text}");
+        assert!(
+            text.contains("iceberg_index_ingest_catalog_attempts_total{table=\"ns.meter_readings\"} 1"),
+            "{text}"
+        );
+        assert!(text.contains("iceberg_index_ingest_pool_high_water_bytes{pool=\"flush\"} 40"), "{text}");
+        assert!(!text.contains("rss"), "{text}");
+    }
+
+    fn sample_line(text: &str, name: &str) -> bool {
+        text.lines().any(|line| !line.starts_with('#') && line.starts_with(name))
     }
 }

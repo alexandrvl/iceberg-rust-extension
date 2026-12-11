@@ -23,9 +23,9 @@ table:
   properties:
     write.target-file-size-bytes: "134217728"
     write.parquet.compression-codec: "zstd"
-    write.parquet.compression-level: "3"
-    write.parquet.page-size-bytes: "65536"
-    write.parquet.page-row-limit: "1000"
+    write.parquet.compression-level: "1"
+    write.parquet.page-size-bytes: "1048576"
+    write.parquet.page-row-limit: "20000"
     write.parquet.row-group-size-bytes: "67108864"
     write.parquet.row-group-row-limit: "100000"
     write.parquet.dict-size-bytes: "2097152"
@@ -37,11 +37,11 @@ table:
 indexes:
   - name: idx_surrogate_key
     column: surrogate_key
-    buckets: 32
+    buckets: 8
     strategy: aligned
   - name: idx_interval_id
     column: interval_id
-    buckets: 32
+    buckets: 8
     strategy: aligned
     included: [surrogate_key, value, status, active]
     skip_if_dynamic: true
@@ -49,8 +49,10 @@ indexes:
 soak:
   duration: 3h
   customers: 1000000
-  concurrency: 16
-  min_batch_size: 250
-  max_batch_size: 4000
-  duplicate_rate: 0.05
-  revision_rate: 0.03
+  concurrency: 8
+  min_batch_size: 4000
+  max_batch_size: 8000
+  duplicate_rate: 0
+  revision_rate: 0
+  # Writer config enables ingest_buffer on this table. Retry only conflict and buffer_full.
+  managed_ingest: true

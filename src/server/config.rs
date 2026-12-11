@@ -83,6 +83,88 @@ fn default_group_rows() -> u64 {
     50_000
 }
 
+/// Proposed windowed-ingestion defaults. Byte values are retained input, not compressed file size.
+pub(crate) const DEFAULT_INGEST_WINDOW_MS: u64 = 20;
+pub(crate) const DEFAULT_BUCKET_MAX_ROWS: u64 = 50_000;
+pub(crate) const DEFAULT_BUCKET_MAX_BYTES: u64 = 8_388_608;
+pub(crate) const DEFAULT_BUCKET_MAX_REQUESTS: u64 = 256;
+pub(crate) const DEFAULT_INGEST_RING_DEPTH: u64 = 3;
+pub(crate) const DEFAULT_BUCKET_MAX_TABLES: u64 = 8;
+pub(crate) const DEFAULT_TABLE_MAX_RETAINED_BYTES: u64 = 25_165_824;
+pub(crate) const DEFAULT_DECODE_POOL_BYTES: u64 = 67_108_864;
+pub(crate) const DEFAULT_RETAINED_POOL_BYTES: u64 = 134_217_728;
+pub(crate) const DEFAULT_FLUSH_POOL_BYTES: u64 = 268_435_456;
+pub(crate) const DEFAULT_SCRATCH_PER_FLUSH_BYTES: u64 = 134_217_728;
+pub(crate) const DEFAULT_MAX_DECODERS: u64 = 8;
+pub(crate) const DEFAULT_MAX_CONCURRENT_FLUSHES: u64 = 2;
+pub(crate) const DEFAULT_FLUSH_TIMEOUT_MS: u64 = 60_000;
+pub(crate) const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 30_000;
+
+fn default_ingest_window_ms() -> u64 {
+    DEFAULT_INGEST_WINDOW_MS
+}
+fn default_bucket_max_rows() -> u64 {
+    DEFAULT_BUCKET_MAX_ROWS
+}
+fn default_bucket_max_bytes() -> u64 {
+    DEFAULT_BUCKET_MAX_BYTES
+}
+fn default_bucket_max_requests() -> u64 {
+    DEFAULT_BUCKET_MAX_REQUESTS
+}
+fn default_ingest_ring_depth() -> u64 {
+    DEFAULT_INGEST_RING_DEPTH
+}
+fn default_bucket_max_tables() -> u64 {
+    DEFAULT_BUCKET_MAX_TABLES
+}
+fn default_table_max_retained_bytes() -> u64 {
+    DEFAULT_TABLE_MAX_RETAINED_BYTES
+}
+fn default_decode_pool_bytes() -> u64 {
+    DEFAULT_DECODE_POOL_BYTES
+}
+fn default_retained_pool_bytes() -> u64 {
+    DEFAULT_RETAINED_POOL_BYTES
+}
+fn default_flush_pool_bytes() -> u64 {
+    DEFAULT_FLUSH_POOL_BYTES
+}
+fn default_scratch_per_flush_bytes() -> u64 {
+    DEFAULT_SCRATCH_PER_FLUSH_BYTES
+}
+fn default_max_decoders() -> u64 {
+    DEFAULT_MAX_DECODERS
+}
+fn default_max_concurrent_flushes() -> u64 {
+    DEFAULT_MAX_CONCURRENT_FLUSHES
+}
+fn default_flush_timeout_ms() -> u64 {
+    DEFAULT_FLUSH_TIMEOUT_MS
+}
+fn default_drain_timeout_ms() -> u64 {
+    DEFAULT_DRAIN_TIMEOUT_MS
+}
+fn default_buffer_modes() -> Vec<WriteMode> {
+    vec![WriteMode::Append, WriteMode::MergeOnRead]
+}
+
+/// What a buffered merge does with a repeated incoming primary key.
+/// Appends ignore this. It is not a uniqueness check against stored rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnDuplicate {
+    /// Reject the whole incoming request when any key repeats inside it or the open batch.
+    #[default]
+    RejectRequest,
+    /// Coalesce identical full rows. Reject the whole request if any repeated key differs.
+    RejectConflictingValues,
+    /// Keep the earliest admitted full row for each key.
+    FirstWins,
+    /// Keep the latest admitted full row for each key.
+    LastWins,
+}
+
 fn default_ring_depth() -> usize {
     DEFAULT_INDEX_RING_DEPTH
 }
@@ -159,7 +241,8 @@ fn default_small_file_bytes() -> Option<u64> {
     Some(32 << 20)
 }
 
-/// Background data compaction. Off unless `enabled` is true. Query replicas must leave it off.
+/// Background data compaction. Off unless `enabled` is true.
+/// Ingest and query roles force it off. The maintain role forces it on.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptimizeSection {
@@ -272,6 +355,49 @@ impl OptimizeSection {
     }
 }
 
+/// Which work this process accepts. Unset `ICEBERG_ROLE` is [`ProcessRole::All`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessRole {
+    /// Writes, queries, and whatever `server.optimize` says. Single-process deployments.
+    #[default]
+    All,
+    /// Windowed ingest. No background compaction, expiry, or orphan cleanup.
+    Ingest,
+    /// Lookups only. No writes and no maintenance loop.
+    Query,
+    /// Data compaction, index compaction, snapshot expiry, and orphan removal.
+    /// No client writes and no ingest ring.
+    Maintain,
+}
+
+impl ProcessRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProcessRole::All => "all",
+            ProcessRole::Ingest => "ingest",
+            ProcessRole::Query => "query",
+            ProcessRole::Maintain => "maintain",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        let value = value.trim();
+        if value.is_empty() || value.eq_ignore_ascii_case("all") {
+            return Ok(ProcessRole::All);
+        }
+        if value.eq_ignore_ascii_case("ingest") {
+            return Ok(ProcessRole::Ingest);
+        }
+        if value.eq_ignore_ascii_case("query") {
+            return Ok(ProcessRole::Query);
+        }
+        if value.eq_ignore_ascii_case("maintain") || value.eq_ignore_ascii_case("maintenance") {
+            return Ok(ProcessRole::Maintain);
+        }
+        Err(invalid(format!("ICEBERG_ROLE must be all, ingest, query, or maintain, got {value:?}")))
+    }
+}
+
 /// `server` section.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -301,9 +427,115 @@ pub struct ServerSection {
     /// writer per bucket. `1` is serial. The maximum is [`MAX_INDEX_RING_DEPTH`].
     #[serde(default = "default_ring_depth")]
     pub index_ring_depth: usize,
-    /// Writer-only background compaction. Default off. Query replicas must keep this off.
+    /// Background compaction. Default off. The maintain role turns it on; ingest and query turn it off.
     #[serde(default)]
     pub optimize: OptimizeSection,
+    /// Windowed ingestion settings. Omitted `enabled` does not select a route.
+    /// The write path does not read this yet; linger still groups every table.
+    #[serde(default)]
+    pub ingest_buffer: IngestBufferSection,
+}
+
+/// Process-wide windowed ingestion settings. `shared_group` is table-only.
+///
+/// Missing `enabled` is not `false`: the table inherits, and if the server omits it too the
+/// route stays legacy. Pool fields cannot be set per table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestBufferSection {
+    /// `None` means unset. `Some(false)` is strict single-request writes. `Some(true)` is the ring.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default = "default_ingest_window_ms")]
+    pub window_ms: u64,
+    #[serde(default = "default_bucket_max_rows")]
+    pub bucket_max_rows: u64,
+    #[serde(default = "default_bucket_max_bytes")]
+    pub bucket_max_bytes: u64,
+    #[serde(default = "default_bucket_max_requests")]
+    pub bucket_max_requests: u64,
+    /// Reusable bucket slots for one private table or one named group. Not [`ServerSection::index_ring_depth`].
+    #[serde(default = "default_ingest_ring_depth")]
+    pub ring_depth: u64,
+    #[serde(default = "default_bucket_max_tables")]
+    pub bucket_max_tables: u64,
+    #[serde(default = "default_table_max_retained_bytes")]
+    pub table_max_retained_bytes: u64,
+    #[serde(default = "default_buffer_modes")]
+    pub buffer_modes: Vec<WriteMode>,
+    #[serde(default)]
+    pub on_duplicate: OnDuplicate,
+    #[serde(default = "default_decode_pool_bytes")]
+    pub decode_pool_bytes: u64,
+    #[serde(default = "default_retained_pool_bytes")]
+    pub retained_pool_bytes: u64,
+    #[serde(default = "default_flush_pool_bytes")]
+    pub flush_pool_bytes: u64,
+    #[serde(default = "default_scratch_per_flush_bytes")]
+    pub scratch_per_flush_bytes: u64,
+    #[serde(default = "default_max_decoders")]
+    pub max_decoders: u64,
+    #[serde(default = "default_max_concurrent_flushes")]
+    pub max_concurrent_flushes: u64,
+    #[serde(default = "default_flush_timeout_ms")]
+    pub flush_timeout_ms: u64,
+    #[serde(default = "default_drain_timeout_ms")]
+    pub drain_timeout_ms: u64,
+}
+
+impl Default for IngestBufferSection {
+    fn default() -> Self {
+        Self {
+            enabled: None,
+            window_ms: default_ingest_window_ms(),
+            bucket_max_rows: default_bucket_max_rows(),
+            bucket_max_bytes: default_bucket_max_bytes(),
+            bucket_max_requests: default_bucket_max_requests(),
+            ring_depth: default_ingest_ring_depth(),
+            bucket_max_tables: default_bucket_max_tables(),
+            table_max_retained_bytes: default_table_max_retained_bytes(),
+            buffer_modes: default_buffer_modes(),
+            on_duplicate: OnDuplicate::RejectRequest,
+            decode_pool_bytes: default_decode_pool_bytes(),
+            retained_pool_bytes: default_retained_pool_bytes(),
+            flush_pool_bytes: default_flush_pool_bytes(),
+            scratch_per_flush_bytes: default_scratch_per_flush_bytes(),
+            max_decoders: default_max_decoders(),
+            max_concurrent_flushes: default_max_concurrent_flushes(),
+            flush_timeout_ms: default_flush_timeout_ms(),
+            drain_timeout_ms: default_drain_timeout_ms(),
+        }
+    }
+}
+
+/// Per-table windowed ingestion overrides. Process pool fields are rejected here.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableIngestSection {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Nonempty table-only ring name. Absent means a private ring when this table is enabled.
+    #[serde(default)]
+    pub shared_group: Option<String>,
+    #[serde(default)]
+    pub window_ms: Option<u64>,
+    #[serde(default)]
+    pub bucket_max_rows: Option<u64>,
+    #[serde(default)]
+    pub bucket_max_bytes: Option<u64>,
+    #[serde(default)]
+    pub bucket_max_requests: Option<u64>,
+    #[serde(default)]
+    pub ring_depth: Option<u64>,
+    #[serde(default)]
+    pub bucket_max_tables: Option<u64>,
+    #[serde(default)]
+    pub table_max_retained_bytes: Option<u64>,
+    /// Replaces the server list. It is not appended to it.
+    #[serde(default)]
+    pub buffer_modes: Option<Vec<WriteMode>>,
+    #[serde(default)]
+    pub on_duplicate: Option<OnDuplicate>,
 }
 
 /// `rest` or `memory`.
@@ -434,6 +666,9 @@ pub struct TableSection {
     pub index_defaults: Option<IndexDefaults>,
     #[serde(default)]
     pub parquet: Option<ParquetWriterConfig>,
+    /// Table route and ring overrides. Omitted `enabled` inherits the server value.
+    #[serde(default)]
+    pub ingest_buffer: TableIngestSection,
 }
 
 /// Loaded server configuration. Tokens have already been expanded from the environment.
@@ -445,6 +680,9 @@ pub struct ServerConfig {
     #[serde(default)]
     pub admin_tokens: Vec<String>,
     pub tables: BTreeMap<String, TableSection>,
+    /// Set from `ICEBERG_ROLE` in [`Self::apply_process_env`]. Not a YAML field.
+    #[serde(skip, default)]
+    pub role: ProcessRole,
 }
 
 impl ServerConfig {
@@ -594,7 +832,15 @@ impl ServerConfig {
                 parquet.validate().map_err(|e| invalid(format!("{key} parquet: {}", e.message())))?;
             }
         }
+        // Route resolution is part of startup. The write handler does not read the plan yet.
+        self.resolve_ingest()?;
         Ok(())
+    }
+
+    /// One route per table and one physical ring per enabled private table or shared name.
+    /// Behavior is described in `docs/DESIGN.md` (windowed HTTP ingestion).
+    pub(crate) fn resolve_ingest(&self) -> Result<super::ingest::IngestPlan> {
+        super::ingest::resolve(self)
     }
 
     /// Install the process logger from [`ServerSection::log_level`].
@@ -620,9 +866,10 @@ impl ServerConfig {
         Ok(())
     }
 
-    /// `ICEBERG_OPTIMIZE=0|false` forces the loop off (query replicas). `1|true` forces it on.
+    /// `ICEBERG_OPTIMIZE=0|false` forces the loop off. `1|true` forces it on.
     /// `ICEBERG_AUTO_INDEX` likewise forces `optimize.auto_index`.
     /// `ICEBERG_EXPIRE=0|false` forces `optimize.expire_interval_ms = 0`.
+    /// A millisecond count belongs to [`Self::apply_process_env`].
     pub fn apply_optimize_env(&mut self) {
         match std::env::var("ICEBERG_OPTIMIZE") {
             Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.enabled = false,
@@ -638,6 +885,110 @@ impl ServerConfig {
             Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.expire_interval_ms = 0,
             _ => {}
         }
+    }
+
+    /// Apply `ICEBERG_ROLE` and the maintenance overrides, then lock the role.
+    ///
+    /// `ingest` keeps the YAML ingest ring and refuses compaction and expiry.
+    /// `query` serves lookups only. `maintain` runs compaction, index compaction,
+    /// expiry, and orphan removal, and does not accept client writes.
+    /// Explicit `ICEBERG_OPTIMIZE` / `ICEBERG_AUTO_INDEX` apply before the role lock,
+    /// so a split role cannot be talked out of its job by the shared YAML.
+    pub fn apply_process_env(&mut self) -> Result<()> {
+        let role = match std::env::var("ICEBERG_ROLE") {
+            Err(_) => ProcessRole::All,
+            Ok(value) => ProcessRole::parse(&value)?,
+        };
+        self.apply_role(role);
+        self.apply_optimize_env();
+        self.apply_maintenance_numbers()?;
+        if let Some(workers) = env_u64("ICEBERG_WORKERS")? {
+            if workers == 0 {
+                return Err(invalid("ICEBERG_WORKERS must be >= 1"));
+            }
+            self.server.workers = Some(workers as usize);
+        }
+        // Role wins over the shared file and over ICEBERG_OPTIMIZE on the split roles.
+        self.apply_role(self.role);
+        Ok(())
+    }
+
+    /// Install `role` without reading the environment. The second call from
+    /// [`Self::apply_process_env`] does not clear expiry numbers on `maintain`.
+    pub fn apply_role(&mut self, role: ProcessRole) {
+        self.role = role;
+        match role {
+            ProcessRole::All => {}
+            ProcessRole::Ingest => self.clear_maintenance(),
+            ProcessRole::Query => {
+                self.clear_maintenance();
+                self.disable_ingest();
+            }
+            ProcessRole::Maintain => {
+                self.server.optimize.enabled = true;
+                self.server.optimize.auto_index = false;
+                self.disable_ingest();
+            }
+        }
+    }
+
+    /// Drop every switch that starts a compact, expire, or orphan loop.
+    fn clear_maintenance(&mut self) {
+        let opt = &mut self.server.optimize;
+        opt.enabled = false;
+        opt.auto_index = false;
+        opt.expire_interval_ms = 0;
+        opt.expire_max_age_ms = None;
+        opt.expire_retain_last = None;
+        opt.orphan_max_age_ms = None;
+        opt.small_file_bytes = Some(0);
+    }
+
+    fn disable_ingest(&mut self) {
+        self.server.ingest_buffer.enabled = Some(false);
+        for table in self.tables.values_mut() {
+            table.ingest_buffer.enabled = Some(false);
+        }
+    }
+
+    fn apply_maintenance_numbers(&mut self) -> Result<()> {
+        if let Some(ms) = env_u64("ICEBERG_EXPIRE")? {
+            self.server.optimize.expire_interval_ms = ms;
+        }
+        if let Some(ms) = env_u64("ICEBERG_EXPIRE_MAX_AGE_MS")? {
+            self.server.optimize.expire_max_age_ms = Some(ms);
+        }
+        if let Some(n) = env_u64("ICEBERG_EXPIRE_RETAIN_LAST")? {
+            self.server.optimize.expire_retain_last = Some(n as usize);
+        }
+        if let Some(ms) = env_u64("ICEBERG_ORPHAN_MAX_AGE_MS")? {
+            self.server.optimize.orphan_max_age_ms = Some(ms);
+        }
+        if let Some(bytes) = env_u64("ICEBERG_SMALL_FILE_BYTES")? {
+            self.server.optimize.small_file_bytes = Some(bytes);
+        }
+        if let Some(ms) = env_u64("ICEBERG_OPTIMIZE_INTERVAL_MS")? {
+            if ms < 1000 {
+                return Err(invalid("ICEBERG_OPTIMIZE_INTERVAL_MS must be >= 1000"));
+            }
+            self.server.optimize.interval_ms = ms;
+        }
+        if let Some(ms) = env_u64("ICEBERG_OPTIMIZE_COOLDOWN_MS")? {
+            self.server.optimize.cooldown_ms = ms;
+        }
+        if let Some(n) = env_u64("ICEBERG_OPTIMIZE_MAX_FILES")? {
+            if n == 0 {
+                return Err(invalid("ICEBERG_OPTIMIZE_MAX_FILES must be >= 1"));
+            }
+            self.server.optimize.max_files_per_pass = n as usize;
+        }
+        if let Some(depth) = env_u64("ICEBERG_INDEX_RING_DEPTH")? {
+            if depth == 0 || depth > MAX_INDEX_RING_DEPTH as u64 {
+                return Err(invalid(format!("ICEBERG_INDEX_RING_DEPTH must be between 1 and {MAX_INDEX_RING_DEPTH}")));
+            }
+            self.server.index_ring_depth = depth as usize;
+        }
+        Ok(())
     }
 
     /// Open the catalog and the committer described by this file.
@@ -710,6 +1061,22 @@ impl ServerConfig {
     }
 }
 
+/// Integer environment values. Empty, `true`, and `false` are ignored so boolean
+/// forms of `ICEBERG_EXPIRE` stay with [`ServerConfig::apply_optimize_env`].
+fn env_u64(name: &str) -> Result<Option<u64>> {
+    let Ok(raw) = std::env::var(name) else {
+        return Ok(None);
+    };
+    let value = raw.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
+        return Ok(None);
+    }
+    value
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| invalid(format!("{name} must be an integer, got {value:?}")))
+}
+
 fn reject_empty_tokens(what: &str, tokens: &[String]) -> Result<()> {
     if tokens.iter().any(|t| t.is_empty()) {
         return Err(invalid(format!("{what} contains an empty token")));
@@ -755,6 +1122,43 @@ fn expand_with(input: &str, get: &impl Fn(&str) -> Option<String>) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Restore process environment after a test. `set_var` is process-wide.
+    struct EnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    fn env_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        &LOCK
+    }
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            let lock = env_lock().lock().unwrap();
+            let saved = pairs.iter().map(|(key, _)| (*key, std::env::var(key).ok())).collect();
+            for (key, value) in pairs {
+                // Edition 2024 makes set_var unsafe because it races other threads.
+                // The mutex above is the only caller in this module.
+                unsafe { std::env::set_var(key, value) };
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, previous) in &self.saved {
+                unsafe {
+                    match previous {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
 
     fn rest_shell(tables: &str) -> String {
         format!(
@@ -877,6 +1281,168 @@ tables:
         assert_eq!(cfg.server.optimize.rewrite_manifests_plan_us, 10_000);
         assert_eq!(cfg.server.optimize.expire_interval_ms, 0);
         assert_eq!(cfg.server.index_ring_depth, DEFAULT_INDEX_RING_DEPTH);
+        assert_eq!(cfg.role, ProcessRole::All);
+    }
+
+    #[test]
+    fn process_role_splits_ingest_query_and_maintenance() {
+        let yaml = r#"
+server:
+  listen: "127.0.0.1:8080"
+  optimize:
+    enabled: true
+    auto_index: true
+    expire_interval_ms: 15000
+  ingest_buffer:
+    enabled: true
+catalog:
+  type: rest
+  uri: "http://localhost:8181"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+tables:
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    ingest_buffer:
+      enabled: true
+"#;
+        let mut ingest = ServerConfig::from_yaml(yaml).unwrap();
+        ingest.apply_role(ProcessRole::Ingest);
+        assert_eq!(ingest.role, ProcessRole::Ingest);
+        assert!(!ingest.server.optimize.enabled);
+        assert!(!ingest.server.optimize.auto_index);
+        assert_eq!(ingest.server.optimize.expire_interval_ms, 0);
+        assert_eq!(ingest.server.optimize.orphan_max_age_ms, None);
+        assert_eq!(ingest.server.optimize.small_file_bytes, Some(0));
+        assert_eq!(ingest.tables["ns.orders"].ingest_buffer.enabled, Some(true));
+
+        let mut query = ServerConfig::from_yaml(yaml).unwrap();
+        query.apply_role(ProcessRole::Query);
+        assert!(!query.server.optimize.enabled);
+        assert_eq!(query.server.ingest_buffer.enabled, Some(false));
+        assert_eq!(query.tables["ns.orders"].ingest_buffer.enabled, Some(false));
+
+        let mut maintain = ServerConfig::from_yaml(yaml).unwrap();
+        maintain.server.optimize.enabled = false;
+        maintain.server.optimize.expire_interval_ms = 300_000;
+        maintain.server.optimize.orphan_max_age_ms = Some(3_600_000);
+        maintain.apply_role(ProcessRole::Maintain);
+        assert!(maintain.server.optimize.enabled);
+        assert!(!maintain.server.optimize.auto_index);
+        assert_eq!(maintain.server.optimize.expire_interval_ms, 300_000);
+        assert_eq!(maintain.server.optimize.orphan_max_age_ms, Some(3_600_000));
+        assert_eq!(maintain.tables["ns.orders"].ingest_buffer.enabled, Some(false));
+
+        assert_eq!(ProcessRole::parse("maintenance").unwrap(), ProcessRole::Maintain);
+        assert!(ProcessRole::parse("writer").is_err());
+    }
+
+    /// The load-test file leaves `optimize.enabled` true for `--single`. The ingest
+    /// container must still end with every maintenance switch off, even if the
+    /// maintainer's environment variables are present in the process.
+    #[test]
+    fn ingest_role_ignores_shared_optimize_and_maintainer_env() {
+        let yaml = r#"
+server:
+  listen: "127.0.0.1:8080"
+  optimize:
+    enabled: true
+    auto_index: true
+    expire_interval_ms: 15000
+    small_file_bytes: 33554432
+catalog:
+  type: rest
+  uri: "http://localhost:8181"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+tables:
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    ingest_buffer:
+      enabled: true
+"#;
+        let _env = EnvGuard::set(&[
+            ("ICEBERG_ROLE", "ingest"),
+            ("ICEBERG_OPTIMIZE", "true"),
+            ("ICEBERG_AUTO_INDEX", "1"),
+            ("ICEBERG_EXPIRE", "300000"),
+            ("ICEBERG_EXPIRE_MAX_AGE_MS", "3600000"),
+            ("ICEBERG_EXPIRE_RETAIN_LAST", "20"),
+            ("ICEBERG_ORPHAN_MAX_AGE_MS", "3600000"),
+            ("ICEBERG_SMALL_FILE_BYTES", "33554432"),
+        ]);
+        let mut cfg = ServerConfig::from_yaml(yaml).unwrap();
+        assert!(cfg.server.optimize.enabled);
+        cfg.apply_process_env().unwrap();
+        assert_eq!(cfg.role, ProcessRole::Ingest);
+        assert!(!cfg.server.optimize.enabled);
+        assert!(!cfg.server.optimize.auto_index);
+        assert_eq!(cfg.server.optimize.expire_interval_ms, 0);
+        assert_eq!(cfg.server.optimize.expire_max_age_ms, None);
+        assert_eq!(cfg.server.optimize.expire_retain_last, None);
+        assert_eq!(cfg.server.optimize.orphan_max_age_ms, None);
+        assert_eq!(cfg.server.optimize.small_file_bytes, Some(0));
+        assert_eq!(cfg.tables["ns.orders"].ingest_buffer.enabled, Some(true));
+    }
+
+    #[test]
+    fn maintain_role_keeps_a_slow_compaction_cadence() {
+        let yaml = r#"
+server:
+  listen: "127.0.0.1:8080"
+  index_ring_depth: 16
+  optimize:
+    enabled: true
+    interval_ms: 30000
+    cooldown_ms: 15000
+    max_files_per_pass: 8
+catalog:
+  type: rest
+  uri: "http://localhost:8181"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+tables:
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    ingest_buffer:
+      enabled: true
+"#;
+        let _env = EnvGuard::set(&[
+            ("ICEBERG_ROLE", "maintain"),
+            ("ICEBERG_OPTIMIZE_INTERVAL_MS", "300000"),
+            ("ICEBERG_OPTIMIZE_COOLDOWN_MS", "300000"),
+            ("ICEBERG_OPTIMIZE_MAX_FILES", "4"),
+            ("ICEBERG_INDEX_RING_DEPTH", "2"),
+            ("ICEBERG_SMALL_FILE_BYTES", "0"),
+            ("ICEBERG_EXPIRE", "1800000"),
+            ("ICEBERG_EXPIRE_MAX_AGE_MS", "7200000"),
+            ("ICEBERG_EXPIRE_RETAIN_LAST", "100"),
+            ("ICEBERG_ORPHAN_MAX_AGE_MS", "7200000"),
+        ]);
+        let mut cfg = ServerConfig::from_yaml(yaml).unwrap();
+        cfg.apply_process_env().unwrap();
+        assert_eq!(cfg.role, ProcessRole::Maintain);
+        assert!(cfg.server.optimize.enabled);
+        assert!(!cfg.server.optimize.auto_index);
+        assert_eq!(cfg.server.optimize.interval_ms, 300_000);
+        assert_eq!(cfg.server.optimize.cooldown_ms, 300_000);
+        assert_eq!(cfg.server.optimize.max_files_per_pass, 4);
+        assert_eq!(cfg.server.optimize.small_file_bytes, Some(0));
+        assert_eq!(cfg.server.optimize.expire_interval_ms, 1_800_000);
+        assert_eq!(cfg.server.optimize.expire_max_age_ms, Some(7_200_000));
+        assert_eq!(cfg.server.optimize.expire_retain_last, Some(100));
+        assert_eq!(cfg.server.optimize.orphan_max_age_ms, Some(7_200_000));
+        assert_eq!(cfg.server.index_ring_depth, 2);
+        assert_eq!(cfg.server.ingest_buffer.enabled, Some(false));
     }
 
     #[test]

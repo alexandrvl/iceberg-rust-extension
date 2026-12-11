@@ -10,6 +10,14 @@ OPTIMIZE_STAGE = "iceberg_index_optimize_stage_duration_seconds"
 INDEX_COMPACT = "iceberg_index_index_compact_duration_seconds"
 
 
+def merge_prom_samples(base: dict[str, float], extra: dict[str, float]) -> dict[str, float]:
+    """Add `extra` into `base`. Split processes export disjoint work, so summing is the union."""
+    out = dict(base)
+    for key, value in extra.items():
+        out[key] = out.get(key, 0.0) + value
+    return out
+
+
 def parse_prom_samples(text: str) -> dict[str, float]:
     out: dict[str, float] = {}
     for line in text.splitlines():
@@ -47,6 +55,30 @@ def hist_avg_ms(samples: dict[str, float], family: str, table: str, stage: Optio
 
 def counter(samples: dict[str, float], name: str, table: str) -> float:
     return samples.get(f'{name}{{table="{table}"}}', 0.0)
+
+
+def _labels(metric: str) -> dict[str, str]:
+    start = metric.find("{")
+    if start < 0 or not metric.endswith("}"):
+        return {}
+    out: dict[str, str] = {}
+    for part in metric[start + 1 : -1].split(","):
+        key, _, value = part.partition("=")
+        out[key] = value.strip().strip('"')
+    return out
+
+
+def labeled_sum(samples: dict[str, float], name: str, **need: str) -> float:
+    """Sum series of `name` whose labels contain every required pair."""
+    prefix = name + "{"
+    total = 0.0
+    for metric, value in samples.items():
+        if not metric.startswith(prefix):
+            continue
+        labels = _labels(metric)
+        if all(labels.get(key) == wanted for key, wanted in need.items()):
+            total += value
+    return total
 
 
 def _round(v: Optional[float]) -> Optional[float]:
@@ -102,6 +134,10 @@ def server_snapshot(samples: dict[str, float], table: str) -> dict[str, Any]:
         "optimize_skips": counter(samples, "iceberg_index_optimize_skips_total", table),
         "index_compact_runs": counter(samples, "iceberg_index_index_compact_runs_total", table),
         "index_compact_failures": counter(samples, "iceberg_index_index_compact_failures_total", table),
+        "ingest_admissions": labeled_sum(samples, "iceberg_index_ingest_admissions_total", table=table),
+        "ingest_flushes": labeled_sum(samples, "iceberg_index_ingest_flushes_total", table=table, outcome="success"),
+        "ingest_rejections": labeled_sum(samples, "iceberg_index_ingest_rejections_total", table=table),
+        "ingest_retained_high_water": samples.get('iceberg_index_ingest_pool_high_water_bytes{pool="retained"}', 0.0),
         "_raw": {
             "write_sum": write_sum,
             "write_count": write_count,

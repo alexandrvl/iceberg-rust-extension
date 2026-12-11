@@ -4,8 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Query-scale (nginx + query replicas) is the default. QUERY_SCALE=0 or --single
-# is the one-process REST server from docker-compose.yml alone.
+# Split roles (nginx + query replicas + one maintenance process) are the default.
+# QUERY_SCALE=0 or --single is the one-process REST server from docker-compose.yml alone.
 QUERY_SCALE="${QUERY_SCALE:-1}"
 ENV_FILE=""
 PASS=()
@@ -37,7 +37,7 @@ FILES=(-f docker-compose.yml)
 if [ "$QUERY_SCALE" = "1" ]; then
     FILES+=(-f docker-compose.query-scale.yml)
     REPLICAS="${REST_QUERY_REPLICAS:-3}"
-    echo "Query-scale: 1 writer (iceberg-rest-server), ${REPLICAS} query replica(s), nginx on REST_PORT."
+    echo "Split roles: 1 ingest (iceberg-rest-server), 1 maintenance (iceberg-rest-maint), ${REPLICAS} query replica(s), nginx on REST_PORT."
     echo "Teardown: docker compose --env-file ${ENV_FILE} -f docker-compose.yml -f docker-compose.query-scale.yml down -v"
 else
     echo "Single REST server (no nginx). Teardown: docker compose --env-file ${ENV_FILE} -f docker-compose.yml down -v"

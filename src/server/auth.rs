@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use super::config::ServerConfig;
+use super::config::{ProcessRole, ServerConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -53,6 +53,12 @@ pub fn authorize(config: &ServerConfig, method: &str, path: &str, token: Option<
         return Err(AuthFailure {
             status: 401,
             body: json!({"error": "invalid_token"}),
+        });
+    }
+    if matches!(config.role, ProcessRole::Query | ProcessRole::Maintain) && action == Action::Write {
+        return Err(AuthFailure {
+            status: 403,
+            body: json!({"error": "role_does_not_accept_writes", "role": config.role.as_str(), "table": table}),
         });
     }
     if token_in(token, &config.admin_tokens) {
@@ -210,6 +216,16 @@ tables:
         assert_eq!(metrics_missing.body["error"], "missing_bearer_token");
         assert!(authorize(&cfg, "GET", "/metrics", Some("read-token")).is_ok());
         assert!(authorize(&cfg, "GET", "/v1/metrics", Some("admin-token")).is_ok());
+        let mut query = cfg.clone();
+        query.apply_role(ProcessRole::Query);
+        let blocked = authorize(&query, "POST", "/v1/tables/ns/orders/write", Some("admin-token")).unwrap_err();
+        assert_eq!(blocked.status, 403);
+        assert_eq!(blocked.body["error"], "role_does_not_accept_writes");
+        assert!(authorize(&query, "POST", "/v1/tables/ns/orders/query", Some("read-token")).is_ok());
+        let mut maintain = cfg.clone();
+        maintain.apply_role(ProcessRole::Maintain);
+        let maint_write = authorize(&maintain, "POST", "/v1/tables/ns/orders/indexes", Some("write-token")).unwrap_err();
+        assert_eq!(maint_write.body["error"], "role_does_not_accept_writes");
         let metrics_bad = authorize(&cfg, "GET", "/metrics", Some("nope")).unwrap_err();
         assert_eq!(metrics_bad.body["error"], "invalid_token");
     }

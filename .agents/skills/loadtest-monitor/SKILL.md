@@ -11,7 +11,7 @@ Automated procedure for monitoring, error diagnosis, remediation, and report val
 
 1. **Docker Compose Stack (Host Machine):**
    - The test containers (`seaweedfs`, `polaris`, `trino`, `iceberg-rest-server`, and `load-test-runner`) run directly on the **host**.
-   - Default `./run.sh` uses the query-scale overlay (`-f load-test/docker-compose.query-scale.yml`): `nginx` plus `iceberg-rest-query` (N replicas). Writes stay on `iceberg-rest-server`; lookups go through nginx. Use both compose files for `ps` / `logs` / `up` / `down` unless the run was `./run.sh --single`.
+   - Default `./run.sh` uses the query-scale overlay (`-f load-test/docker-compose.query-scale.yml`): `nginx`, `iceberg-rest-query` (N replicas), and `iceberg-rest-maint`. Writes stay on `iceberg-rest-server` (`ICEBERG_ROLE=ingest`); lookups go through nginx; compaction, index folding, snapshot expiry, and orphan removal run on `iceberg-rest-maint`. Use both compose files for `ps` / `logs` / `up` / `down` unless the run was `./run.sh --single`.
    - Container inspection (`docker compose ps`, `docker compose logs`, `docker stats`) and container lifecycle actions (`docker compose up`, `docker compose restart`, `docker compose down`) run on the **host**.
 
 2. **Remediation & Issue Fixing Sandbox (Multipass VM):**
@@ -49,7 +49,7 @@ Automated procedure for monitoring, error diagnosis, remediation, and report val
 docker compose -f load-test/docker-compose.yml ps
 ```
 - Ensure `seaweedfs`, `polaris`, `trino`, and `iceberg-rest-server` are healthy.
-- If nginx is present, it must be healthy too, and `iceberg-rest-query` replicas must be healthy. Writes must not be load-balanced onto query replicas.
+- If nginx is present, it must be healthy too. `iceberg-rest-query` replicas and `iceberg-rest-maint` must be healthy. Writes must not be load-balanced onto query replicas or the maintenance process.
 - If any service exited (e.g. exit 137 OOM or crash), check host container logs immediately:
   ```sh
   docker compose -f load-test/docker-compose.yml logs --tail 100 <service-name>
@@ -67,7 +67,7 @@ docker compose -f load-test/docker-compose.yml logs --tail 40 load-test-runner
 ```
 - Verify:
   - Throughput (rows/s, req/s).
-  - Error counts (must be 0 or transient 409s handled by backoff).
+  - Error counts (must be 0, or a transient managed `conflict` / `buffer_full` handled by backoff). `duplicate_key` is terminal and is not replayed.
   - Latencies (p50, p95).
 
 ---

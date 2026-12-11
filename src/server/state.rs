@@ -16,8 +16,10 @@ use crate::query::IndexedQuery;
 use crate::registry::{self, IndexDefinition, IndexOrigin, IndexUse};
 use crate::schema;
 
-use super::config::ServerConfig;
+use super::config::{ProcessRole, ServerConfig};
 use super::group::{COMMIT_SCOPE, LockingCommitter, TableWriteLocks, WriteGroups, with_commit_table};
+use super::ingest::IngestPlan;
+use super::ingest::hub::IngestHub;
 use super::metrics::FlightRing;
 
 /// Catalog, committer, and the allowlist for one process.
@@ -25,11 +27,13 @@ pub struct AppState {
     pub catalog: Arc<dyn Catalog>,
     pub committer: Arc<dyn TableCommitter>,
     pub query: IndexedQuery,
-    pub mutator: RowMutator,
+    pub mutator: Arc<RowMutator>,
     pub config: ServerConfig,
+    pub(crate) plan: IngestPlan,
+    pub(crate) ingest: Option<Arc<IngestHub>>,
     pub(crate) groups: WriteGroups,
     pub(crate) write_locks: TableWriteLocks,
-    pub(crate) metrics: FlightRing,
+    pub(crate) metrics: Arc<FlightRing>,
     compactor: IndexCompactor,
     optimizer: IndexCompactor,
     last_optimize: Mutex<HashMap<String, Instant>>,
@@ -48,23 +52,52 @@ impl AppState {
         let committer = Arc::new(LockingCommitter::new(committer, write_locks.clone()));
         let query = IndexedQuery::new(catalog.clone());
         let parquet_configs = config.table_parquet_configs();
-        let mutator = RowMutator::new(catalog.clone(), committer.clone())
+        let plan = config.resolve_ingest().unwrap_or(IngestPlan {
+            pools: None,
+            tables: std::collections::BTreeMap::new(),
+            rings: std::collections::BTreeMap::new(),
+        });
+        let mut built = RowMutator::new(catalog.clone(), committer.clone())
             .with_index_ring_depth(config.server.index_ring_depth)
             .with_parquet_configs(parquet_configs);
-        let groups = WriteGroups::new(
+        if let Some(pools) = plan.pools.as_ref() {
+            built = built.with_scratch_bytes(pools.scratch_per_flush_bytes);
+        }
+        let mutator = Arc::new(built);
+        let committer_dyn: Arc<dyn crate::commit::TableCommitter> = committer.clone();
+        let metrics = Arc::new(FlightRing::default());
+        let ingest = plan.pools.as_ref().map(|_| {
+            Arc::new(
+                IngestHub::new(
+                    &plan,
+                    config.server.max_json_bytes as u64,
+                    catalog.clone(),
+                    Arc::clone(&mutator),
+                    committer_dyn.clone(),
+                    Arc::clone(&metrics),
+                )
+                .expect("validated ingest plan builds a ring hub"),
+            )
+        });
+        let mut groups = WriteGroups::new(
             config.server.group_commit_linger_ms,
             config.server.group_commit_max_batch_rows,
             committer.clone(),
         );
+        if let Some(hub) = ingest.as_ref() {
+            groups = groups.with_budget(hub.budget.clone());
+        }
         Self {
             catalog,
             committer,
             query,
             mutator,
+            plan,
+            ingest,
             groups,
             write_locks,
             config,
-            metrics: FlightRing::default(),
+            metrics,
             compactor: IndexCompactor::default(),
             optimizer: IndexCompactor::default(),
             last_optimize: Mutex::new(HashMap::new()),
@@ -76,6 +109,13 @@ impl AppState {
     }
 
     /// Open the catalog named in `config`. Starts the optimizer loop when it is enabled.
+    /// Stop new ring admissions. An in-flight commit is not cancelled.
+    pub fn begin_drain(&self) {
+        if let Some(hub) = &self.ingest {
+            hub.begin_drain();
+        }
+    }
+
     pub async fn connect(config: ServerConfig) -> iceberg::Result<Arc<Self>> {
         let (catalog, committer) = config.connect().await?;
         let state = Arc::new(Self::new(catalog, committer, config));
@@ -157,12 +197,32 @@ const STALE_SWEEP_RATE: f64 = 0.5;
 /// shows a bucket over [`INDEX_BUCKET_FILE_LIMIT`]. Does not plan files and does not wait.
 /// At most once per [`INDEX_COMPACT_COOLDOWN`]. Holds the table lock for plan + rewrite +
 /// commit so a concurrent MoR write cannot invalidate the snapshot mid-pass.
+/// Ingest and query roles skip this. The maintain role plans on its own interval instead,
+/// because it never sees the writer's file cache.
 pub(crate) fn schedule_index_compaction(state: &Arc<AppState>, table: &Table, ident: &TableIdent) {
+    // Role `all` keeps the write-triggered fold even when the data-optimize loop is off.
+    // Split roles do not: ingest stays on the commit lane, and maintain plans on its interval.
+    if matches!(state.config.role, ProcessRole::Ingest | ProcessRole::Query | ProcessRole::Maintain) {
+        return;
+    }
     let uuid = table.metadata().uuid().to_string();
     let over = state.query.cached_index_bucket_over(&uuid, INDEX_BUCKET_FILE_LIMIT) || state.mutator.cached_index_bucket_over(&uuid, INDEX_BUCKET_FILE_LIMIT);
     if !over {
         return;
     }
+    spawn_index_compaction(state, ident);
+}
+
+/// Maintain role: plan every index on the optimizer interval. `compact_indexes` commits
+/// only buckets over [`INDEX_BUCKET_FILE_LIMIT`].
+fn schedule_planned_index_compaction(state: &Arc<AppState>, ident: &TableIdent) {
+    if state.config.role != ProcessRole::Maintain || !state.config.server.optimize.enabled {
+        return;
+    }
+    spawn_index_compaction(state, ident);
+}
+
+fn spawn_index_compaction(state: &Arc<AppState>, ident: &TableIdent) {
     let key = ident.to_string();
     if state
         .last_index_compact
@@ -242,12 +302,19 @@ pub(crate) fn spawn_optimizer(state: Arc<AppState>) {
         let ms = state.config.server.optimize.interval_ms.max(100);
         let mut iv = tokio::time::interval(Duration::from_millis(ms));
         iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Data health on every tick. Index folding on every other tick so the two
+        // rewrites do not read and upload at the same time.
+        let mut tick_n = 0u64;
         loop {
             iv.tick().await;
+            tick_n = tick_n.saturating_add(1);
             let keys: Vec<String> = state.config.tables.keys().cloned().collect();
             for key in keys {
                 if let Some(ident) = table_ident(&key) {
                     schedule_optimize(&state, &ident);
+                    if tick_n.is_multiple_of(2) {
+                        schedule_planned_index_compaction(&state, &ident);
+                    }
                 }
             }
         }

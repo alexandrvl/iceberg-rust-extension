@@ -6,8 +6,11 @@
 //! most one DV per data file). Manifests containing removed delete files are rewritten with
 //! the entry marked `DELETED`; all other manifests are carried over unchanged.
 //!
-//! The result is a [`TableChange`] with `assert-table-uuid` + `assert-ref-snapshot-id(main)`
-//! requirements, so any concurrent commit to `main` makes it fail with a conflict.
+//! The result is a [`TableChange`] with `assert-table-uuid`, `assert-ref-snapshot-id(main)`,
+//! `assert-current-schema-id`, and `assert-default-spec-id`. The schema and spec ids are the
+//! ones this builder was opened with. Restage overrides them with the binding admitted
+//! before planning. A concurrent commit to `main`, or a schema or default-spec change,
+//! fails the commit with a conflict.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -43,10 +46,15 @@ pub struct SnapshotBuilder<'a> {
     manifest_counter: usize,
     binpack: bool,
     read_counter: Option<Arc<AtomicU64>>,
+    asserted_schema_id: i32,
+    asserted_spec_id: i32,
+    asserted_uuid: uuid::Uuid,
+    keyed: bool,
 }
 
 impl<'a> SnapshotBuilder<'a> {
     pub fn new(table: &'a Table) -> Self {
+        let meta = table.metadata();
         Self {
             table,
             snapshot_id: new_snapshot_id(table),
@@ -60,7 +68,46 @@ impl<'a> SnapshotBuilder<'a> {
             manifest_counter: 0,
             binpack: false,
             read_counter: None,
+            asserted_schema_id: meta.current_schema_id(),
+            asserted_spec_id: meta.default_partition_spec_id(),
+            asserted_uuid: meta.uuid(),
+            keyed: false,
         }
+    }
+
+    /// Assert these ids instead of the metadata this builder was opened on.
+    /// Restage uses the binding captured when the change was planned.
+    pub(crate) fn with_asserted_binding(&mut self, schema_id: i32, spec_id: i32) -> &mut Self {
+        self.asserted_schema_id = schema_id;
+        self.asserted_spec_id = spec_id;
+        self
+    }
+
+    pub(crate) fn with_asserted_uuid(&mut self, uuid: uuid::Uuid) -> &mut Self {
+        self.asserted_uuid = uuid;
+        self
+    }
+
+    /// File-disjoint restage does not prove a primary key is untouched.
+    pub(crate) fn mark_keyed(&mut self, keyed: bool) -> &mut Self {
+        self.keyed = keyed;
+        self
+    }
+
+    pub(crate) fn asserted_schema_id(&self) -> i32 {
+        self.asserted_schema_id
+    }
+
+    pub(crate) fn asserted_spec_id(&self) -> i32 {
+        self.asserted_spec_id
+    }
+
+    pub(crate) fn asserted_uuid(&self) -> uuid::Uuid {
+        self.asserted_uuid
+    }
+
+    pub(crate) fn is_keyed(&self) -> bool {
+        self.keyed
     }
 
     /// Merge small manifests that share content type and partition spec. Off by default:
@@ -286,7 +333,7 @@ impl<'a> SnapshotBuilder<'a> {
                 operation,
                 additional_properties: props,
             })
-            .with_schema_id(meta.current_schema_id())
+            .with_schema_id(self.asserted_schema_id)
             .with_timestamp_ms(chrono_now_ms());
         let snapshot = match next_row_id {
             Some(next) => builder.with_row_range(first_row_id, next - first_row_id).build(),
@@ -304,10 +351,16 @@ impl<'a> SnapshotBuilder<'a> {
         Ok(TableChange {
             ident: self.table.identifier().clone(),
             requirements: vec![
-                TableRequirement::UuidMatch { uuid: meta.uuid() },
+                TableRequirement::UuidMatch { uuid: self.asserted_uuid },
                 TableRequirement::RefSnapshotIdMatch {
                     r#ref: MAIN_BRANCH.to_string(),
                     snapshot_id: parent_id,
+                },
+                TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: self.asserted_schema_id,
+                },
+                TableRequirement::DefaultSpecIdMatch {
+                    default_spec_id: self.asserted_spec_id,
                 },
             ],
             updates,

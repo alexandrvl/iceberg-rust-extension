@@ -1,4 +1,5 @@
 import asyncio
+import os
 import random
 import sys
 import time
@@ -13,7 +14,8 @@ from config import load_spec, soak_settings
 from generator import SmartMeterDataGenerator
 from indexes import ensure_indexes
 from oracle import AccountingOracle
-from prom import interval_stages, parse_prom_samples, server_snapshot, without_raw
+from prom import interval_stages, merge_prom_samples, parse_prom_samples, server_snapshot, without_raw
+from replay import accepted_batch, write_action
 from reporter import ReportGenerator
 from verifier import TestVerifier
 
@@ -66,6 +68,7 @@ async def worker_loop(
     read_token = config["read_token"]
     min_batch = config["min_batch_size"]
     max_batch = config["max_batch_size"]
+    managed = bool(config.get("managed_ingest", True))
 
     write_url = f"{rest_url}/v1/tables/{table_ns}/{table_name}/write"
     headers = {
@@ -102,7 +105,9 @@ async def worker_loop(
 
         max_retries = 6
         committed = False
+        latency_ms = 0.0
         for attempt in range(max_retries):
+            oracle.record_attempt()
             t0 = time.time()
             try:
                 async with session.post(
@@ -111,32 +116,45 @@ async def worker_loop(
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=90)
                 ) as resp:
-                    lat_ms = (time.time() - t0) * 1000.0
+                    latency_ms = (time.time() - t0) * 1000.0
                     if resp.status == 200:
+                        body = await resp.json(content_type=None)
+                        applied = body.get("rows_applied") if isinstance(body, dict) else None
+                        superseded = body.get("rows_superseded") if isinstance(body, dict) else None
+                        if not accepted_batch(applied, superseded, len(records)):
+                            print(
+                                f"[Worker {worker_id}] Write committed a different batch: "
+                                f"applied={applied} superseded={superseded} submitted={len(records)}"
+                            )
+                            break
                         oracle.record_write(
                             batch_size=len(records),
                             fresh=fresh,
                             duplicates=dups,
                             revisions=revs,
                             deactivations=deacts,
-                            latency_ms=lat_ms,
+                            latency_ms=latency_ms,
                             success=True,
                             samples=samples,
                         )
                         committed = True
                         break
-                    elif resp.status == 409:
+                    body = await resp.text()
+                    action = write_action(resp.status, body, managed)
+                    if action == "retry" and attempt + 1 < max_retries:
                         backoff = random.uniform(0.15, 0.35) * (1.8 ** attempt)
-                        print(f"[Worker {worker_id}] Catalog commit conflict (409). Retrying attempt {attempt+1}/{max_retries} in {backoff:.2f}s...")
+                        print(
+                            f"[Worker {worker_id}] Retryable write {resp.status}. "
+                            f"Attempt {attempt+1}/{max_retries} in {backoff:.2f}s..."
+                        )
                         await asyncio.sleep(backoff)
                         continue
-                    else:
-                        body = await resp.text()
-                        print(f"[Worker {worker_id}] Write failed: {resp.status} - {body[:200]}")
-                        break
+                    print(f"[Worker {worker_id}] Write failed: {resp.status} - {body[:200]}")
+                    break
             except Exception as e:
-                print(f"[Worker {worker_id}] Request exception on attempt {attempt+1}: {e}")
-                await asyncio.sleep(0.5)
+                # A lost response may already have been admitted. Do not send it again.
+                print(f"[Worker {worker_id}] Request exception on attempt {attempt+1} (not replayed): {e}")
+                break
 
         if not committed:
             oracle.record_write(
@@ -152,10 +170,10 @@ async def worker_loop(
         # Brief yield to event loop
         await asyncio.sleep(0.01)
 
-async def scrape_server_metrics(session: aiohttp.ClientSession, rest_url: str, token: str) -> tuple[int, str, dict]:
+async def _get_metrics(session: aiohttp.ClientSession, url: str, token: str) -> tuple[int, str, dict]:
     try:
         async with session.get(
-            f"{rest_url}/metrics",
+            url,
             headers={"Authorization": f"Bearer {token}"},
             timeout=aiohttp.ClientTimeout(total=5),
         ) as resp:
@@ -165,6 +183,17 @@ async def scrape_server_metrics(session: aiohttp.ClientSession, rest_url: str, t
             return resp.status, text, parse_prom_samples(text)
     except Exception as e:
         return 0, str(e), {}
+
+
+async def scrape_server_metrics(session: aiohttp.ClientSession, rest_url: str, token: str) -> tuple[int, str, dict]:
+    status, text, samples = await _get_metrics(session, f"{rest_url}/metrics", token)
+    maint = os.environ.get("MAINT_SERVER_URL", "").strip().rstrip("/")
+    if status == 200 and maint:
+        mstatus, mtext, msamples = await _get_metrics(session, f"{maint}/metrics", token)
+        if mstatus == 200:
+            samples = merge_prom_samples(samples, msamples)
+            text = text + "\n# iceberg-rest-maint\n" + mtext
+    return status, text, samples
 
 
 def build_tick(
@@ -197,6 +226,7 @@ def build_tick(
             "rows_per_sec": round(rows_per_sec, 1),
             "write_ok": metrics["successful_write_requests"],
             "write_err": metrics["failed_write_requests"],
+            "write_attempts": metrics["write_attempts"],
             "query_ok": metrics["successful_query_requests"],
             "write_p50_ms": round(latencies["write"]["p50"], 2),
             "write_p95_ms": round(latencies["write"]["p95"], 2),
@@ -230,12 +260,15 @@ def print_tick(sample: dict, duration_sec: float) -> None:
             f" query={fmt(query_ms)} layout_scan={srv.get('layout_scans', 0):.0f}"
             f" optimize={srv.get('optimize_runs', 0):.0f}/{srv.get('optimize_failures', 0):.0f}"
             f" idx_compact={srv.get('index_compact_runs', 0):.0f}/{srv.get('index_compact_failures', 0):.0f}"
+            f" ingest admit={srv.get('ingest_admissions', 0):.0f}"
+            f" flush={srv.get('ingest_flushes', 0):.0f}"
+            f" reject={srv.get('ingest_rejections', 0):.0f}"
         )
     print(
         f"[{elapsed:.0f}s / {duration_sec:.0f}s ({pct:.1f}%)] "
         f"Total Rows: {c['rows_total']:,} | "
         f"Rate: {c['rows_per_sec']:,.0f} rows/s | "
-        f"Reqs: {c['write_ok']:,} OK, {c['write_err']} Err | "
+        f"Reqs: {c['write_ok']:,} OK, {c['write_err']} Err, {c.get('write_attempts', 0)} attempts | "
         f"Lookups: {c['query_ok']:,} | "
         f"Write Latency: p50={c['write_p50_ms']:.1f}ms, p95={c['write_p95_ms']:.1f}ms, p99={c['write_p99_ms']:.1f}ms"
         f"{server_bit}"
@@ -322,6 +355,10 @@ async def main_async():
     print(f"Workers (Concurrency): {concurrency}")
     print(f"Batch Range: [{min_batch}, {max_batch}] rows")
     print(f"Duplicate Rate: {duplicate_rate * 100:.1f}%, Revision Rate: {revision_rate * 100:.1f}%")
+    if config["managed_ingest"]:
+        print("Ingest: windowed ring (retry conflict and buffer_full only; do not replay a lost response)")
+    else:
+        print("Ingest: legacy responses (a 409 is recorded, not replayed)")
     print(f"Dynamic indexes: {'ON (no idx_interval_id; wait for auto_interval_id)' if dynamic_indexes else 'OFF (operator covering index)'}")
     print("==========================================\n")
 
@@ -444,8 +481,17 @@ async def main_async():
         # 6. Generate Markdown Report
         reporter = ReportGenerator(reports_dir)
         latency_stats = oracle.get_latency_stats()
+        # Terminal write failures (duplicate_key, commit_unknown, lost response, etc.) must
+        # fail the soak even when Trino row counts happen to look right.
+        write_path_ok = expected_metrics.get("failed_write_requests", 0) == 0
+        if not write_path_ok:
+            print(
+                f"❌ Terminal write failures: failed_write_requests="
+                f"{expected_metrics.get('failed_write_requests')}"
+            )
         all_passed = (
-            index_health.get("pass", False)
+            write_path_ok
+            and index_health.get("pass", False)
             and all(check.get("pass", False) for check in trino_invariants.values())
             and cross_validation.get("pass", False)
         )

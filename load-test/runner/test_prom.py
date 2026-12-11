@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime, timezone
 
 from artifacts import RunArtifacts, public_config
-from prom import hist_avg_ms, interval_stages, parse_prom_samples, server_snapshot
+from prom import hist_avg_ms, interval_stages, merge_prom_samples, parse_prom_samples, server_snapshot
 
 
 PROM = """
@@ -24,12 +24,23 @@ iceberg_index_write_stage_duration_seconds_count{stage="total",table="metering.m
 iceberg_index_write_conflicts_total{table="metering.meter_readings"} 2
 # TYPE iceberg_index_optimize_runs_total counter
 iceberg_index_optimize_runs_total{table="metering.meter_readings"} 4
+iceberg_index_ingest_admissions_total{group="private:metering.meter_readings",mode="merge_on_read",table="metering.meter_readings"} 5
+iceberg_index_ingest_flushes_total{group="private:metering.meter_readings",mode="merge_on_read",outcome="success",table="metering.meter_readings"} 2
+iceberg_index_ingest_rejections_total{group="private:metering.meter_readings",mode="merge_on_read",reason="buffer_full",table="metering.meter_readings"} 1
+iceberg_index_ingest_pool_high_water_bytes{pool="retained"} 40
 """
 
 PROM2 = PROM.replace("0.6", "1.0").replace("count{stage=\"lock_wait\",table=\"metering.meter_readings\"} 3", "count{stage=\"lock_wait\",table=\"metering.meter_readings\"} 5")
 
 
 class TestProm(unittest.TestCase):
+    def test_merges_maintenance_counters_into_the_ingest_scrape(self):
+        ingest = parse_prom_samples(PROM)
+        maint = parse_prom_samples('iceberg_index_optimize_runs_total{table="metering.meter_readings"} 7\n')
+        merged = merge_prom_samples(ingest, maint)
+        self.assertEqual(merged['iceberg_index_optimize_runs_total{table="metering.meter_readings"}'], 11.0)
+        self.assertEqual(merged['iceberg_index_write_conflicts_total{table="metering.meter_readings"}'], 2.0)
+
     def test_parses_histogram_average_ms(self):
         samples = parse_prom_samples(PROM)
         table = "metering.meter_readings"
@@ -39,6 +50,10 @@ class TestProm(unittest.TestCase):
         self.assertEqual(snap["write_lock_wait_avg_ms"], 200.0)
         self.assertEqual(snap["write_conflicts"], 2)
         self.assertEqual(snap["optimize_runs"], 4)
+        self.assertEqual(snap["ingest_admissions"], 5)
+        self.assertEqual(snap["ingest_flushes"], 2)
+        self.assertEqual(snap["ingest_rejections"], 1)
+        self.assertEqual(snap["ingest_retained_high_water"], 40)
 
     def test_interval_average_uses_delta(self):
         table = "metering.meter_readings"

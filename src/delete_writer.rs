@@ -49,10 +49,10 @@ const PUFFIN_HEADER_LEN: i64 = 4;
 pub const PARENT_DV_FETCH_CONCURRENCY: usize = 16;
 
 pub async fn write_deletes(table: &Table, files: Vec<FileDeletes>) -> Result<DeleteWrite> {
-    write_deletes_cached(table, files, &DvCache::with_budget(0)).await
+    write_deletes_cached(table, files, &DvCache::with_budget(0), None).await
 }
 
-pub(crate) async fn write_deletes_cached(table: &Table, files: Vec<FileDeletes>, cache: &DvCache) -> Result<DeleteWrite> {
+pub(crate) async fn write_deletes_cached(table: &Table, files: Vec<FileDeletes>, cache: &DvCache, scratch_bytes: Option<u64>) -> Result<DeleteWrite> {
     let files: Vec<FileDeletes> = files.into_iter().filter(|f| !f.positions.is_empty()).collect();
     if files.is_empty() {
         return Ok(DeleteWrite::default());
@@ -66,7 +66,7 @@ pub(crate) async fn write_deletes_cached(table: &Table, files: Vec<FileDeletes>,
     match table.metadata().format_version() {
         FormatVersion::V1 => Err(feature("row-level deletes need format version 2 or 3")),
         FormatVersion::V2 => write_position_delete_files(table, files).await,
-        FormatVersion::V3 => write_deletion_vectors(table, files, cache).await,
+        FormatVersion::V3 => write_deletion_vectors(table, files, cache, scratch_bytes).await,
     }
 }
 
@@ -94,7 +94,29 @@ enum ParentFetch {
     Pos(BTreeSet<i64>),
 }
 
-async fn write_deletion_vectors(table: &Table, files: Vec<FileDeletes>, cache: &DvCache) -> Result<DeleteWrite> {
+async fn write_deletion_vectors(table: &Table, files: Vec<FileDeletes>, cache: &DvCache, scratch_bytes: Option<u64>) -> Result<DeleteWrite> {
+    // Parent blobs are fetched together, so their manifest lengths have to fit the allowance
+    // before any of them is read. A compressed file length is not used as a decoded bound.
+    if scratch_bytes.is_some() {
+        let mut total = 0u64;
+        for file in &files {
+            for delete in file.task.deletes() {
+                if delete.file_type != DataContentType::PositionDeletes || delete.file_format != DataFileFormat::Puffin {
+                    continue;
+                }
+                crate::deletes::ensure_dv_fits(delete.content_size_in_bytes, scratch_bytes)?;
+                let len = delete.content_size_in_bytes.unwrap_or(0) as u64;
+                total = total
+                    .checked_add(len)
+                    .ok_or_else(|| crate::error::working_set_too_large("deletion vector sizes overflow"))?;
+            }
+        }
+        if let Some(limit) = scratch_bytes
+            && total > limit
+        {
+            return Err(crate::error::working_set_too_large(format!("deletion vectors {total} exceed scratch {limit}")));
+        }
+    }
     let file_io = table.file_io().clone();
     let name = format!("{}-deletes.puffin", uuid::Uuid::new_v4());
     // One Puffin file for all DVs; partitioned tables still get a single file (the DV entries

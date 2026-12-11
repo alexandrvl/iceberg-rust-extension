@@ -15,6 +15,7 @@ CSV_COLUMNS = [
     "rows_per_sec",
     "write_ok",
     "write_err",
+    "write_attempts",
     "query_ok",
     "client_write_p50_ms",
     "client_write_p95_ms",
@@ -45,6 +46,9 @@ CSV_COLUMNS = [
     "optimize_skips",
     "index_compact_runs",
     "index_compact_failures",
+    "ingest_admissions",
+    "ingest_flushes",
+    "ingest_rejections",
 ]
 
 
@@ -84,7 +88,7 @@ def method_doc(config: dict[str, Any], heading: bool = True) -> str:
 2. Fresh rows get a new `surrogate_key` (sha256 of eic, interval, type, value, status).
 3. Exact duplicates reuse that key so MoR suppresses them.
 4. A value or ESTIMATED↔VALIDATED change is a new surrogate key. The worker looks up `interval_id` with `POST .../query`, deactivates the previous key (`active=false`), then inserts the successor.
-5. Writes retry on HTTP 409 (catalog conflict).
+5. The writer table has `ingest_buffer.enabled: true` (private ring, `on_duplicate: reject_request`). A managed `409 conflict` or `429 buffer_full` is retried. `duplicate_key`, `binding_changed`, `commit_unknown`, and a lost response are not sent again. HTTP attempts are counted separately from logical writes.
 
 ## Metrics collection
 
@@ -192,6 +196,7 @@ def _csv_row(sample: dict[str, Any]) -> dict[str, Any]:
         "rows_per_sec": client.get("rows_per_sec"),
         "write_ok": client.get("write_ok"),
         "write_err": client.get("write_err"),
+        "write_attempts": client.get("write_attempts"),
         "query_ok": client.get("query_ok"),
         "client_write_p50_ms": client.get("write_p50_ms"),
         "client_write_p95_ms": client.get("write_p95_ms"),
@@ -222,4 +227,7 @@ def _csv_row(sample: dict[str, Any]) -> dict[str, Any]:
         "optimize_skips": server.get("optimize_skips"),
         "index_compact_runs": server.get("index_compact_runs"),
         "index_compact_failures": server.get("index_compact_failures"),
+        "ingest_admissions": server.get("ingest_admissions"),
+        "ingest_flushes": server.get("ingest_flushes"),
+        "ingest_rejections": server.get("ingest_rejections"),
     }
