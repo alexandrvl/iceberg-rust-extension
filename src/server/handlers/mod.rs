@@ -75,51 +75,36 @@ fn json_error(status: StatusCode, code: &str, message: &str, extra: Option<serde
 /// catalog conflict kind so a lost response is not a retryable `409`.
 fn managed_write_response(err: &iceberg::Error, message: &str) -> Option<Response> {
     // Prefer the typed context bit. Display/message alone can miss a cloned unknown.
-    if crate::commit::is_state_unknown(err)
-        || err.to_string().contains(crate::commit::COMMIT_STATE_UNKNOWN)
-        || message.contains(crate::commit::COMMIT_STATE_UNKNOWN)
-    {
-        return Some(json_error(StatusCode::INTERNAL_SERVER_ERROR, "commit_unknown", message, None));
-    }
-    if message.contains("flush_not_committed") {
-        return Some(json_error(StatusCode::GATEWAY_TIMEOUT, "flush_not_committed", message, None));
-    }
-    if message.contains("drain_aborted") {
-        return Some(json_error(StatusCode::SERVICE_UNAVAILABLE, "drain_aborted", message, None));
-    }
-    if message.contains("working_set_too_large") {
-        return Some(json_error(StatusCode::UNPROCESSABLE_ENTITY, "write_working_set_too_large", message, None));
-    }
-    if message.contains("binding_changed") {
-        return Some(json_error(StatusCode::CONFLICT, "binding_changed", message, None));
-    }
-    if let Some(rest) = message.split("ingest_refuse:").nth(1) {
-        let mut parts = rest.split(':');
-        let tag = parts.next().unwrap_or("").trim();
-        let mapped = match tag {
-            "duplicate_key" => {
-                let scope = parts.next().unwrap_or("request").trim();
-                let row_index = parts.next().unwrap_or("0").trim().parse::<u64>().unwrap_or(0);
-                Some(json_error(
-                    StatusCode::CONFLICT,
-                    "duplicate_key",
-                    "duplicate primary key",
-                    Some(json!({"scope": scope, "row_index": row_index})),
-                ))
-            }
-            "buffer_full" => Some(json_error(StatusCode::TOO_MANY_REQUESTS, "buffer_full", message, None)),
-            "request_too_large" => Some(json_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", message, None)),
-            "draining" => Some(json_error(StatusCode::SERVICE_UNAVAILABLE, "draining", message, None)),
-            _ => None,
-        };
-        if mapped.is_some() {
-            return mapped;
+    let classified = if crate::commit::is_state_unknown(err) || message.contains(crate::commit::COMMIT_STATE_UNKNOWN) {
+        Some(crate::failure::WriteFailure::CommitUnknown)
+    } else {
+        crate::failure::classify_write_failure(err).or_else(|| {
+            let synthetic = iceberg::Error::new(err.kind(), message.to_string());
+            crate::failure::classify_write_failure(&synthetic)
+        })
+    };
+    let failure = classified?;
+    let status = match &failure {
+        crate::failure::WriteFailure::CommitUnknown => StatusCode::INTERNAL_SERVER_ERROR,
+        crate::failure::WriteFailure::FlushNotCommitted => StatusCode::GATEWAY_TIMEOUT,
+        crate::failure::WriteFailure::DrainAborted | crate::failure::WriteFailure::Draining => StatusCode::SERVICE_UNAVAILABLE,
+        crate::failure::WriteFailure::WorkingSetTooLarge => StatusCode::UNPROCESSABLE_ENTITY,
+        crate::failure::WriteFailure::BindingChanged | crate::failure::WriteFailure::Conflict | crate::failure::WriteFailure::DuplicateKey { .. } => {
+            StatusCode::CONFLICT
         }
-    }
-    if err.kind() == ErrorKind::CatalogCommitConflicts {
-        return Some(json_error(StatusCode::CONFLICT, "conflict", message, None));
-    }
-    None
+        crate::failure::WriteFailure::BufferFull => StatusCode::TOO_MANY_REQUESTS,
+        crate::failure::WriteFailure::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+    };
+    let extra = match &failure {
+        crate::failure::WriteFailure::DuplicateKey { scope, row_index } => Some(json!({"scope": scope, "row_index": row_index})),
+        _ => None,
+    };
+    let body = if matches!(failure, crate::failure::WriteFailure::DuplicateKey { .. }) {
+        "duplicate primary key"
+    } else {
+        message
+    };
+    Some(json_error(status, failure.code(), body, extra))
 }
 
 fn ident(ns: &str, table: &str) -> iceberg::Result<TableIdent> {

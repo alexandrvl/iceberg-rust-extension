@@ -5,143 +5,20 @@
 //!
 //! A merge-on-read flight stays open until it has the table's commit lock. It then plans
 //! and writes against the current snapshot. Append flights need the lock only to commit.
+//! The lock itself lives in [`crate::write_lock`] so the Postgres frontend can use it too.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
-use async_trait::async_trait;
-use iceberg::spec::MAIN_BRANCH;
-use iceberg::{Error, ErrorKind, Result, TableIdent, TableRequirement, TableUpdate};
+use iceberg::{Error, Result};
 use tokio::sync::{oneshot, watch};
 
-use crate::commit::{CommitGuard, CommitPhase, TableChange, TableCommitter};
 use crate::mutate::{WriteMode, WriteOutcome};
 
-/// Table name plus the commit-lock wait and re-entrant guard depth on this task.
-#[derive(Clone)]
-pub(crate) struct CommitScope {
-    pub table: String,
-    pub wait_us: Arc<AtomicU64>,
-    pub held: Arc<AtomicUsize>,
-    fresh_depth: Arc<AtomicUsize>,
-}
-
-tokio::task_local! {
-    pub(crate) static COMMIT_SCOPE: CommitScope;
-}
-
-/// Run `fut` as a commit for `table`. Catalog commits on this task take the per-table lock.
-/// The returned wait is how long those commits blocked on the lock.
-pub(crate) async fn with_commit_table<F: Future>(table: String, fut: F) -> (F::Output, u64) {
-    let wait_us = Arc::new(AtomicU64::new(0));
-    let scope = CommitScope {
-        table,
-        wait_us: Arc::clone(&wait_us),
-        held: Arc::new(AtomicUsize::new(0)),
-        fresh_depth: Arc::new(AtomicUsize::new(0)),
-    };
-    let out = COMMIT_SCOPE.scope(scope, fut).await;
-    (out, wait_us.load(Ordering::Relaxed))
-}
-
-struct ScopedLockGuard {
-    _lock: Option<tokio::sync::OwnedMutexGuard<()>>,
-    held: Arc<AtomicUsize>,
-    fresh_depth: Option<Arc<AtomicUsize>>,
-}
-
-impl Drop for ScopedLockGuard {
-    fn drop(&mut self) {
-        if let Some(depth) = &self.fresh_depth {
-            depth.fetch_sub(1, Ordering::AcqRel);
-        }
-        self.held.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// Holds [`TableWriteLocks`] only while `inner` commits (or while a caller holds a
-/// [`CommitGuard`] from [`TableCommitter::acquire_commit_guard`]), and only on a task that
-/// set [`COMMIT_SCOPE`].
-pub(crate) struct LockingCommitter {
-    inner: Arc<dyn TableCommitter>,
-    locks: TableWriteLocks,
-}
-
-impl LockingCommitter {
-    pub(crate) fn new(inner: Arc<dyn TableCommitter>, locks: TableWriteLocks) -> Self {
-        Self { inner, locks }
-    }
-
-    /// Skip the superseded-snapshot hint if metadata will be loaded *after* taking the lock.
-    /// In particular, an external rollback can legitimately restore a superseded snapshot.
-    async fn guard(&self, fresh: bool) -> Option<CommitGuard> {
-        let scope = COMMIT_SCOPE.try_with(|scope| scope.clone()).ok()?;
-        let lock = if scope.held.load(Ordering::Acquire) == 0 {
-            let (guard, waited) = self.locks.acquire_timed(&scope.table).await;
-            scope.wait_us.fetch_add(waited, Ordering::Relaxed);
-            Some(guard)
-        } else {
-            None
-        };
-        scope.held.fetch_add(1, Ordering::AcqRel);
-        let fresh_depth = fresh.then(|| {
-            scope.fresh_depth.fetch_add(1, Ordering::AcqRel);
-            Arc::clone(&scope.fresh_depth)
-        });
-        Some(CommitGuard::new(ScopedLockGuard {
-            _lock: lock,
-            held: scope.held,
-            fresh_depth,
-        }))
-    }
-}
-
-impl std::fmt::Debug for LockingCommitter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LockingCommitter").field("inner", &self.inner).finish_non_exhaustive()
-    }
-}
-
-#[async_trait]
-impl TableCommitter for LockingCommitter {
-    async fn commit(&self, changes: Vec<TableChange>) -> Result<()> {
-        let scope = COMMIT_SCOPE.try_with(|scope| scope.clone()).ok();
-        let fresh = scope.as_ref().is_some_and(|s| s.fresh_depth.load(Ordering::Acquire) > 0);
-        let _guard = match scope {
-            Some(ref scope) if scope.held.load(Ordering::Acquire) == 0 => {
-                let (guard, waited) = self.locks.acquire_timed(&scope.table).await;
-                scope.wait_us.fetch_add(waited, Ordering::Relaxed);
-                Some(guard)
-            }
-            _ => None,
-        };
-        if !fresh && self.locks.has_superseded(&changes) {
-            return Err(Error::new(
-                ErrorKind::CatalogCommitConflicts,
-                "commit conflict: expected snapshot was superseded by a local commit",
-            )
-            .with_retryable(true));
-        }
-        let transitions = extract_main_transitions(&changes);
-        let out = self.inner.commit(changes).await;
-        if out.is_ok() {
-            self.locks.record_transitions(&transitions);
-        }
-        out
-    }
-
-    fn atomic_multi_table(&self) -> bool {
-        self.inner.atomic_multi_table()
-    }
-
-    async fn acquire_commit_guard(&self, phase: CommitPhase) -> Option<CommitGuard> {
-        self.guard(phase == CommitPhase::Rebase).await
-    }
-}
+pub(crate) use crate::write_lock::{COMMIT_SCOPE, LockingCommitter, TableWriteLocks, fresh_merge_guard, with_commit_table};
 
 pub(crate) struct WriteGroups {
     linger: Duration,
@@ -150,93 +27,6 @@ pub(crate) struct WriteGroups {
     committer: Arc<LockingCommitter>,
     /// Set when this process has ingest pools. Reserved after linger and before the table guard.
     scratch: Option<crate::server::ingest::budget::Budget>,
-}
-
-const MAX_SUPERSEDED_PER_TABLE: usize = 16;
-
-/// Per-table mutex held by [`LockingCommitter`] for catalog commits and rebases, plus a
-/// bounded ring of recently superseded `main` snapshot IDs so a concurrent local writer
-/// planned against an already-replaced snapshot enters rebase without a doomed 409 round-trip.
-#[derive(Clone, Default)]
-pub(crate) struct TableWriteLocks {
-    inner: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
-    superseded: Arc<std::sync::Mutex<HashMap<TableIdent, VecDeque<i64>>>>,
-}
-
-impl TableWriteLocks {
-    pub(crate) async fn acquire(&self, table: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        self.acquire_timed(table).await.0
-    }
-
-    pub(crate) async fn acquire_timed(&self, table: &str) -> (tokio::sync::OwnedMutexGuard<()>, u64) {
-        let lock = {
-            let mut map = self.inner.lock().unwrap();
-            map.entry(table.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
-        };
-        let started = Instant::now();
-        let guard = lock.lock_owned().await;
-        (guard, started.elapsed().as_micros() as u64)
-    }
-
-    fn has_superseded(&self, changes: &[TableChange]) -> bool {
-        let map = self.superseded.lock().unwrap();
-        for change in changes {
-            let Some(ring) = map.get(&change.ident) else {
-                continue;
-            };
-            for req in &change.requirements {
-                if let TableRequirement::RefSnapshotIdMatch {
-                    r#ref,
-                    snapshot_id: Some(expected),
-                } = req
-                    && r#ref == MAIN_BRANCH
-                    && ring.contains(expected)
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn record_transitions(&self, transitions: &[(TableIdent, Option<i64>, i64)]) {
-        if transitions.is_empty() {
-            return;
-        }
-        let mut map = self.superseded.lock().unwrap();
-        for (ident, old_id, new_id) in transitions {
-            let ring = map.entry(ident.clone()).or_default();
-            ring.retain(|id| id != new_id);
-            if let Some(old) = old_id
-                && old != new_id
-                && !ring.contains(old)
-            {
-                if ring.len() >= MAX_SUPERSEDED_PER_TABLE {
-                    ring.pop_front();
-                }
-                ring.push_back(*old);
-            }
-        }
-    }
-}
-
-fn extract_main_transitions(changes: &[TableChange]) -> Vec<(TableIdent, Option<i64>, i64)> {
-    let mut out = Vec::new();
-    for change in changes {
-        let new_id = change.updates.iter().find_map(|u| match u {
-            TableUpdate::SetSnapshotRef { ref_name, reference } if ref_name == MAIN_BRANCH => Some(reference.snapshot_id),
-            _ => None,
-        });
-        let Some(new_id) = new_id else {
-            continue;
-        };
-        let old_id = change.requirements.iter().find_map(|r| match r {
-            TableRequirement::RefSnapshotIdMatch { r#ref, snapshot_id } if r#ref == MAIN_BRANCH => *snapshot_id,
-            _ => None,
-        });
-        out.push((change.ident.clone(), old_id, new_id));
-    }
-    out
 }
 
 struct Flight {
@@ -416,12 +206,6 @@ impl WriteGroups {
     }
 }
 
-/// Fresh table guard taken before a merge-on-read lookup, held through the base commit.
-/// Append does not use this; its commit lock is enough.
-pub(crate) async fn fresh_merge_guard(committer: &dyn TableCommitter) -> Option<CommitGuard> {
-    committer.acquire_commit_guard(CommitPhase::Rebase).await
-}
-
 fn unshare(err: Arc<Error>) -> Error {
     match Arc::try_unwrap(err) {
         Ok(err) => err,
@@ -431,9 +215,14 @@ fn unshare(err: Arc<Error>) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
-    use iceberg::NamespaceIdent;
-    use iceberg::spec::{SnapshotReference, SnapshotRetention};
+    use async_trait::async_trait;
+    use iceberg::spec::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
+    use iceberg::{ErrorKind, NamespaceIdent, TableIdent, TableRequirement, TableUpdate};
+
+    use crate::commit::{CommitPhase, TableChange, TableCommitter};
 
     #[derive(Debug)]
     struct CountingCommitter {

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::arrow_util::{
     DEFAULT_ZSTD_LEVEL, PROP_PARQUET_COMPRESSION_CODEC, PROP_PARQUET_COMPRESSION_LEVEL, PROP_PARQUET_DICT_SIZE_BYTES, PROP_PARQUET_PAGE_ROW_LIMIT,
-    PROP_PARQUET_PAGE_SIZE_BYTES, PROP_PARQUET_ROW_GROUP_ROW_LIMIT, PROP_PARQUET_ROW_GROUP_SIZE_BYTES, parse_compression_codec, parse_property_usize,
+    PROP_PARQUET_PAGE_SIZE_BYTES, PROP_PARQUET_ROW_GROUP_ROW_LIMIT, PROP_PARQUET_ROW_GROUP_SIZE_BYTES, parse_property_usize,
 };
 use crate::error::invalid;
 
@@ -36,24 +36,7 @@ struct EffectiveWriterProperties {
 }
 
 fn validate_property(key: &str, val: &str) -> iceberg::Result<()> {
-    match key {
-        PROP_PARQUET_PAGE_SIZE_BYTES
-        | PROP_PARQUET_PAGE_ROW_LIMIT
-        | PROP_PARQUET_ROW_GROUP_SIZE_BYTES
-        | PROP_PARQUET_ROW_GROUP_ROW_LIMIT
-        | PROP_PARQUET_DICT_SIZE_BYTES
-        | PROP_PARQUET_COMPRESSION_LEVEL => {
-            let n = val.trim().parse::<usize>().map_err(|_| invalid(format!("invalid {key} {val:?}")))?;
-            if n == 0 {
-                return Err(invalid(format!("{key} must be greater than 0")));
-            }
-        }
-        PROP_PARQUET_COMPRESSION_CODEC if parse_compression_codec(val, None).is_none() => {
-            return Err(invalid(format!("unsupported compression codec {val:?}")));
-        }
-        _ => {}
-    }
-    Ok(())
+    crate::arrow_util::validate_table_property(&crate::arrow_util::normalize_property_key(key), val)
 }
 
 pub async fn get_properties(State(state): State<Arc<AppState>>, Path((ns, table)): Path<(String, String)>) -> std::result::Result<Json<Value>, ApiError> {

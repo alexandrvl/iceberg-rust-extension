@@ -59,6 +59,8 @@ def public_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def method_doc(config: dict[str, Any], heading: bool = True) -> str:
+    if config.get("transport") == "pg":
+        return pg_method_doc(config, heading=heading)
     table = f"{config['table_ns']}.{config['table_name']}"
     rest = config["rest_url"]
     indexes = ", ".join(f"`{i.get('name')}` on `{i.get('column')}`" for i in config.get("indexes") or []) or "(none in YAML)"
@@ -107,6 +109,50 @@ Compaction during ingest is the writer's `server.optimize` loop. The runner does
 """
 
 
+def pg_method_doc(config: dict[str, Any], heading: bool = True) -> str:
+    table = f"{config['table_ns']}.{config['table_name']}"
+    indexes = ", ".join(f"`{i.get('name')}` on `{i.get('column')}`" for i in config.get("indexes") or []) or "(none in YAML)"
+    title = "# How this load test was run\n\n" if heading else ""
+    host = config.get("pg_host", "iceberg-pg-server")
+    port = config.get("pg_port", 5432)
+    database = config.get("pg_database", "ice")
+    return f"""{title}Black-box Postgres soak against `iceberg-pg-server`. The runner never writes Iceberg files itself. This stack does not start `iceberg-rest-server`.
+
+## Target
+
+| Item | Value |
+|---|---|
+| Postgres | `{host}:{port}` database `{database}` |
+| Table | `{table}` |
+| Duration | `{config.get('duration_str')}` ({config.get('duration_sec'):.0f}s) |
+| Workers | `{config.get('concurrency')}` (one connection each) |
+| Batch size | random [{config.get('min_batch_size')}, {config.get('max_batch_size')}] rows, one `INSERT`; peers in the linger window share a snapshot |
+| Customers | `{config.get('simulated_customers'):,}` |
+| Duplicate rate | `{float(config.get('duplicate_rate', 0)) * 100:.1f}%` |
+| Revision rate | `{float(config.get('revision_rate', 0)) * 100:.1f}%` |
+| Maintenance | every `{config.get('maint_interval_sec', 60):.0f}s` (`iceberg_compact_data`, `iceberg_compact_index`, `iceberg_expire_snapshots`) |
+| YAML indexes | {indexes} |
+| Spec file | `{config.get('config_path')}` |
+
+## Traffic
+
+1. `ALTER TABLE` sets `ext.write-mode=merge_on_read` and `ext.primary-key=surrogate_key`.
+2. `CREATE INDEX` builds the YAML indexes. The primary-key index is created before the first `INSERT`.
+3. Each worker sends one multi-row `INSERT`. The server groups those that arrive in the linger window into one snapshot. A SQLSTATE `40001` conflict is retried. `23505`, `binding_changed`, `commit_unknown`, and a lost connection are not sent again.
+4. A revision looks up `interval_id` with `SELECT ... WHERE interval_id IN (...)`, deactivates the previous surrogate key, then inserts the successor.
+5. A side connection runs `iceberg_compact_data`, `iceberg_compact_index`, and `iceberg_expire_snapshots`. The server has no `/metrics` scrape.
+
+## Verification (after the soak)
+
+1. `REFRESH INDEX` for each YAML index.
+2. `iceberg_indexes` must list those indexes with a synced snapshot.
+3. One Trino statement (`sql/invariants.sql`) vs the accounting oracle.
+4. Point-lookup parity: one `SELECT` on the read login and one Trino query over the sampled `interval_id` list.
+
+The runner does not run Trino `EXECUTE optimize`.
+"""
+
+
 class RunArtifacts:
     def __init__(self, reports_dir: str, started_at: Optional[datetime] = None):
         self.started_at = started_at or datetime.now(timezone.utc)
@@ -126,11 +172,21 @@ class RunArtifacts:
 
     def write_manifest(self, config: dict[str, Any]) -> None:
         public = public_config(config)
-        payload = {
-            "started_at": self.started_at.isoformat(),
-            "run_id": self.timestamp,
-            "config": public,
-            "method": {
+        if config.get("transport") == "pg":
+            method = {
+                "kind": "black-box Postgres soak",
+                "write": f"INSERT INTO {config['table_ns']}.{config['table_name']} (one statement, one snapshot)",
+                "query": f"SELECT ... FROM {config['table_ns']}.{config['table_name']} WHERE interval_id IN (...)",
+                "metrics": "client timings every 10s; iceberg-pg-server has no /metrics",
+                "verification": [
+                    "REFRESH INDEX",
+                    "iceberg_indexes synced snapshot",
+                    "Trino invariants vs oracle",
+                    "Postgres vs Trino point-lookup samples",
+                ],
+            }
+        else:
+            method = {
                 "kind": "black-box HTTP soak",
                 "write": f"POST /v1/tables/{config['table_ns']}/{config['table_name']}/write mode=merge_on_read",
                 "query": f"POST /v1/tables/{config['table_ns']}/{config['table_name']}/query column=interval_id",
@@ -141,7 +197,12 @@ class RunArtifacts:
                     "Trino invariants vs oracle",
                     "REST vs Trino point-lookup samples",
                 ],
-            },
+            }
+        payload = {
+            "started_at": self.started_at.isoformat(),
+            "run_id": self.timestamp,
+            "config": public,
+            "method": method,
         }
         with open(self.run_json_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)

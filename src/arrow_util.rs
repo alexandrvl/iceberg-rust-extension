@@ -448,6 +448,44 @@ pub fn key_mask(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Dat
     Ok(lits.iter().map(|l| Some(l.as_ref().is_some_and(|l| wanted.contains(l)))).collect())
 }
 
+/// Map a SQL shorthand (`page_size_bytes`) onto the Iceberg writer property key.
+pub fn normalize_property_key(key: &str) -> String {
+    let unquoted = key.trim_matches('\'').trim_matches('"');
+    match unquoted {
+        "page_size_bytes" => PROP_PARQUET_PAGE_SIZE_BYTES.to_string(),
+        "page_row_limit" => PROP_PARQUET_PAGE_ROW_LIMIT.to_string(),
+        "row_group_size_bytes" => PROP_PARQUET_ROW_GROUP_SIZE_BYTES.to_string(),
+        "row_group_row_limit" => PROP_PARQUET_ROW_GROUP_ROW_LIMIT.to_string(),
+        "dict_size_bytes" => PROP_PARQUET_DICT_SIZE_BYTES.to_string(),
+        "compression_codec" => PROP_PARQUET_COMPRESSION_CODEC.to_string(),
+        "compression_level" => PROP_PARQUET_COMPRESSION_LEVEL.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Reject a zero or an unknown codec for the known Parquet writer properties.
+/// Other keys are stored as given.
+pub fn validate_table_property(key: &str, val: &str) -> Result<()> {
+    match key {
+        PROP_PARQUET_PAGE_SIZE_BYTES
+        | PROP_PARQUET_PAGE_ROW_LIMIT
+        | PROP_PARQUET_ROW_GROUP_SIZE_BYTES
+        | PROP_PARQUET_ROW_GROUP_ROW_LIMIT
+        | PROP_PARQUET_DICT_SIZE_BYTES
+        | PROP_PARQUET_COMPRESSION_LEVEL => {
+            let n = val.trim().parse::<usize>().map_err(|_| invalid(format!("invalid {key} {val:?}")))?;
+            if n == 0 {
+                return Err(invalid(format!("{key} must be greater than 0")));
+            }
+        }
+        PROP_PARQUET_COMPRESSION_CODEC if parse_compression_codec(val, None).is_none() => {
+            return Err(invalid(format!("unsupported compression codec {val:?}")));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Keep rows whose `key_col` value equals one of `keys` (exact re-check of index hits).
 pub fn filter_by_keys(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Datum]) -> Result<RecordBatch> {
     let mask = key_mask(batch, key_col, key_type, keys)?;

@@ -225,6 +225,12 @@ impl RowMutator {
         }
     }
 
+    /// Committer this mutator uses. The Postgres frontend takes its table guard from here.
+    #[cfg(feature = "pg")]
+    pub(crate) fn committer(&self) -> &dyn TableCommitter {
+        self.committer.as_ref()
+    }
+
     /// Cap deletion-vector reads and merge-on-write decoded rows by this many bytes.
     /// The shared index Arrow budget is subtracted when a maintained index will be written.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]

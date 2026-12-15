@@ -167,6 +167,34 @@ cd load-test
 LOAD_TEST_DURATION=1m SIMULATED_CUSTOMERS=10000 ./run.sh
 ```
 
+### Postgres wire soak (independent)
+
+`./run-pg.sh` starts a second compose project, `iceberg-pg-loadtest`. It does not start
+`iceberg-rest-server`. SeaweedFS, Polaris, Trino, and the runner use different host ports
+(`pg.env.example`), so this can run while the REST soak is up. Reports go to `reports-pg/`.
+
+The runner speaks Postgres: `ALTER TABLE` sets `ext.write-mode` and `ext.primary-key`,
+`CREATE INDEX` builds the YAML indexes, and each batch is one `INSERT` (one Iceberg snapshot).
+Revisions use `SELECT ... WHERE interval_id IN (...)`. A side connection calls
+`iceberg_compact_data`, `iceberg_compact_index`, and `iceberg_expire_snapshots`.
+`iceberg-pg-server` has no `/metrics`. Verification is still Trino plus a read-login `SELECT`.
+
+```bash
+cd load-test
+./run-pg.sh
+# smoke:
+LOAD_TEST_DURATION=1m SIMULATED_CUSTOMERS=10000 MIN_BATCH_SIZE=200 MAX_BATCH_SIZE=500 ./run-pg.sh
+```
+
+Teardown:
+
+```bash
+cd load-test
+docker compose --env-file pg.env.example -f docker-compose.pg.yml down -v
+```
+
+`DYNAMIC_INDEXES` is refused here. Auto-index reads the HTTP query history, which this server does not have.
+
 ### Teardown
 ```bash
 cd load-test

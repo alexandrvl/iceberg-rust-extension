@@ -128,6 +128,20 @@ class ReportGenerator:
             index_rows_md += f"| `{idx.get('name')}` | `{idx.get('column')}` | `{idx.get('synced_snapshot_id')}` | `{idx.get('current_snapshot_id')}` | {synced_badge} `synced={idx.get('synced')}` |\n"
 
         interval_gaps_res = trino_invariants.get("interval_gaps", {"expected": 0, "actual": 0, "pass": True})
+        pg = config.get("transport") == "pg"
+        client_desc = "One Postgres connection per worker" if pg else "Parallel asynchronous HTTP ingestion clients"
+        batch_desc = "Rows per INSERT (one Iceberg snapshot)" if pg else "Dynamic payload size per HTTP write request"
+        table_desc = "Target table exposed by `iceberg-pg-server`" if pg else "Target table exposed by `iceberg-rest-server`"
+        attempt_label = "Statement attempts" if pg else "HTTP attempts"
+        sample_note = "every 10s from the client oracle" if pg else "every 10s from `GET /metrics`"
+        write_latency_title = "Write Latency (INSERT)" if pg else "Write Latency (POST /write)"
+        lookup_latency_title = "Lookup Latency (SELECT interval_id)" if pg else "Lookup Latency (POST /query on `interval_id`)"
+        compact_note = (
+            "Compaction is `iceberg_compact_data` / `iceberg_compact_index` on a side connection."
+            if pg
+            else "Compaction is the writer's `server.optimize` loop (not Trino `EXECUTE optimize`)."
+        )
+        timeline_title = "Client timeline (no server /metrics)" if pg else "Server bottleneck timeline (`GET /metrics` every 10s)"
 
         md = f"""# {badge} Black-Box Load Test Report: Smart Meter Ingestion ({verdict})
 
@@ -135,7 +149,7 @@ class ReportGenerator:
 **Overall Verdict:** **{verdict}**  
 **Execution Duration:** {duration_sec:.1f}s ({duration_sec / 3600.0:.2f}h)  
 **Run directory:** `{artifacts.dir if artifacts else self.reports_dir}`  
-**Periodic samples:** `{len(samples)}` (every 10s from `GET /metrics`)
+**Periodic samples:** `{len(samples)}` ({sample_note})
 
 ---
 
@@ -153,13 +167,13 @@ Result files in the run directory: `method.md`, `run.json`, `metrics.jsonl`, `me
 |---|---|---|
 | Target Customers | `{simulated_customers:,}` | Simulated smart meter population pool |
 | Test Duration Target | `{config.get('duration_str', '3h')}` | Configured test time |
-| Concurrency (Workers) | `{config.get('concurrency', 4)}` | Parallel asynchronous HTTP ingestion clients |
-| Ingestion Batch Size | Random `[{config.get('min_batch_size', 1)}, {config.get('max_batch_size', 5000)}]` | Dynamic payload size per HTTP write request |
+| Concurrency (Workers) | `{config.get('concurrency', 4)}` | {client_desc} |
+| Ingestion Batch Size | Random `[{config.get('min_batch_size', 1)}, {config.get('max_batch_size', 5000)}]` | {batch_desc} |
 | Duplicate Interval Rate | `{config.get('duplicate_rate', 0.05) * 100:.1f}%` | Rate of exact interval retransmissions |
 | Value Revision Rate | `{config.get('revision_rate', 0.03) * 100:.1f}%` | Rate of successors (value and/or ESTIMATED ↔ VALIDATED) |
 | Iceberg Format Version | `Format V{int(config.get('format_version', 3))}` | Uses deletion vectors for Merge-on-Read on v3, position deletes on v2 |
 | Dynamic indexes | `{'ON' if config.get('dynamic_indexes') else 'OFF'}` | When ON, no `idx_interval_id`; writer must create `auto_interval_id` |
-| Table Name | `{config.get('table_name', 'metering.meter_readings')}` | Target table exposed by `iceberg-rest-server` |
+| Table Name | `{config.get('table_name', 'metering.meter_readings')}` | {table_desc} |
 
 ---
 
@@ -173,7 +187,7 @@ Result files in the run directory: `method.md`, `run.json`, `metrics.jsonl`, `me
 | Value Revisions (New Values) | {expected_metrics['total_revision_rows']:,} |
 | Superseded Value Deactivations | {expected_metrics['total_deactivation_rows']:,} |
 | **Logical write submissions** | **{expected_metrics['total_write_requests']:,}** |
-| HTTP attempts | {expected_metrics.get('write_attempts', 0):,} |
+| {attempt_label} | {expected_metrics.get('write_attempts', 0):,} |
 | Successful Write Requests | {expected_metrics['successful_write_requests']:,} |
 | Failed Write Requests | {expected_metrics['failed_write_requests']:,} |
 | **Average Ingestion Throughput** | **{avg_rows_per_sec:,.1f} rows/sec** ({avg_req_per_sec:,.2f} req/sec) |
@@ -195,7 +209,7 @@ The smart meter network specification requires ingesting one measurement per cus
 
 ## 4. Latency Distribution (ms)
 
-### Write Latency (POST /write)
+### {write_latency_title}
 | Metric | Value (ms) |
 |---|---|
 | Avg Latency | {latency_stats['write']['avg']:.2f} ms |
@@ -205,7 +219,7 @@ The smart meter network specification requires ingesting one measurement per cus
 | p99 | {latency_stats['write']['p99']:.2f} ms |
 | Max Latency | {latency_stats['write']['max']:.2f} ms |
 
-### Lookup Latency (POST /query on `interval_id`)
+### {lookup_latency_title}
 | Metric | Value (ms) |
 |---|---|
 | Avg Latency | {latency_stats['query']['avg']:.2f} ms |
@@ -218,7 +232,7 @@ The smart meter network specification requires ingesting one measurement per cus
 
 ## 5. Secondary Index Health
 
-Compaction is the writer's `server.optimize` loop (not Trino `EXECUTE optimize`).
+{compact_note}
 
 * **Index Revalidation Status:** `{'✅ ALL INDEXES SYNCED & HEALTHY' if index_health.get('pass') else '❌ INDEX SYNC ISSUE'}`
 
@@ -249,7 +263,7 @@ Compaction is the writer's `server.optimize` loop (not Trino `EXECUTE optimize`)
 
 ---
 
-## 8. Server bottleneck timeline (`GET /metrics` every 10s)
+## 8. {timeline_title}
 
 {_bottleneck(samples)}
 

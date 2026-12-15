@@ -368,14 +368,24 @@ SQL / API Request: `WHERE email = 'alice@x.com'` (Optional `LIMIT N`)
   `OR`) is applied by a `FilterExec` that `scan` adds itself, with the limit above it. `EXPLAIN`
   shows `IndexedIcebergScanExec` (`combine=And` or `combine=Or`), together with lookup metrics
   including `indexes_probed`.
-- **DDL.** DataFusion doesn't plan index DDL for external tables, so `IndexedSession::sql` parses
-  the statement first and handles these itself:
-  - `CREATE INDEX [IF NOT EXISTS] i ON t (c) WITH (buckets = N)`
+- **DDL.** DataFusion doesn't plan index DDL for external tables, and its own `CREATE TABLE` /
+  `CREATE SCHEMA` / `DROP TABLE` miss the Iceberg catalog (or leave `__idx_*` siblings behind).
+  `IndexedSession::sql` parses the statement first and handles these itself:
+  - `CREATE SCHEMA` / `DROP SCHEMA` (one namespace identifier; the live catalog provider is reloaded)
+  - `CREATE TABLE ns.t (cols) WITH (format_version, partition_by, primary_key, write_mode, write.parquet.*)`
+  - `DROP TABLE` (drops every index, then the base table)
+  - `CREATE INDEX [IF NOT EXISTS] i ON t (c) WITH (buckets = N, strategy = global|aligned, ...)`
   - `DROP INDEX [IF EXISTS] i ON t`
   - `REFRESH INDEX i ON t`
+  - `ALTER TABLE ... SET TBLPROPERTIES`
 
-  Everything else is passed through. The table function `iceberg_indexes('ns.t')` lists indexes
-  and their sync state.
+  `INSERT` is not `iceberg-datafusion`'s `insert_into`. `IcebergInsertExec` collects the input and
+  calls `RowMutator::write_rows`, so indexes advance in that commit. Mode and key come from
+  `ext.write-mode` (default `append`) and `ext.primary-key`. A connection can override the mode
+  with `SET iceberg.write_mode`. `ON CONFLICT` and overwrite are rejected.
+- **Maintenance functions.** Next to `iceberg_indexes('ns.t')`: `iceberg_compact_data`,
+  `iceberg_compact_index`, `iceberg_expire_snapshots`, `iceberg_drop_partition`, and
+  `iceberg_set_index_state`. Each returns one row when scanned.
 - **DML.** DataFusion 54 routes `DELETE` and `UPDATE` to `TableProvider::delete_from` and
   `TableProvider::update`, so no custom `QueryPlanner` is needed:
   - The work runs in `IcebergDmlExec::execute`, so `EXPLAIN` has no side effects.
@@ -990,12 +1000,13 @@ All four phases, the REST server with on-the-fly table optimization, and end-to-
 | Phase / Component | Scope | Primary Tests / Harness |
 |---|---|---|
 | **1. `index-core`** | Secondary index registry, schema definition, `IndexManager` (create, refresh, rebuild, drop), point lookups with catch-up and fallback, Parquet point reader, deletion vector decoding. | `tests/index_core.rs` |
-| **2. `datafusion-sql`** | Table and catalog providers, `IndexedIcebergScanExec` with multi-partition support, `Exact` filter and early-exit `LIMIT` pushdown, DDL statements, `iceberg_indexes()` function, DML (`DELETE` / `UPDATE`). | `tests/sql.rs` |
+| **2. `datafusion-sql`** | Table and catalog providers, `IndexedIcebergScanExec` with multi-partition support, `Exact` filter and early-exit `LIMIT` pushdown, schema/table/index DDL, `iceberg_indexes()` and maintenance functions, DML (`INSERT` / `DELETE` / `UPDATE`). | `tests/sql.rs`, `tests/pg.rs` |
 | **3. MoR & Commits** | `SnapshotBuilder` (v2/v3 snapshot creation), Puffin deletion vector (DV) writer, v2 position delete writer, `CatalogSwapCommitter`, `RestCommitter`, `RowMutator`, conflict rebase. | `tests/mutate.rs`, `tests/sql.rs` |
 | **4. Maintenance** | Grouped data compaction with pointer remapping, index bucket compaction (`compact_index`, `compact_index_dead`), snapshot expiry across sibling indexes, partition drops without rewrite, orphan-file cleanup. | `tests/maintenance.rs` |
 | **REST Commits** | Atomic multi-table commits against real Iceberg REST catalogs via `POST /v1/{prefix}/transactions/commit` with idempotency keys and conflict retries. | `tests/rest_catalog.rs` (with `ICEBERG_REST_URI`) |
 | **HTTP Server (`iceberg-rest-server`)** | Point query lookups, full-row writes (append, merge-on-read, merge-on-write), index management, bearer token authentication, Prometheus metrics, and autonomous background optimization (`server.optimize`). | `tests/server.rs`, `src/bin/server.rs` |
-| **Verification & Soak** | End-to-end multi-engine validation (SeaweedFS + Polaris REST + Trino 484) and black-box 1M smart meter scale soak harness. | `tests/e2e_trino.rs`, `load-test/` |
+| **Postgres wire (`iceberg-pg-server`)** | `psql` / JDBC-style sessions over `IndexedSession`. Catalog connect, table policy, and write-failure tags are shared with the HTTP process (`CatalogRuntime`, `catalog_io`). The per-table write lock is always on. Append and merge-on-read `INSERT`s inside `group_commit_linger_ms` share a snapshot; `BEGIN` / `COMMIT` still only change the protocol status. An uncertain commit is `XX000`, not `40001`. | `tests/pg.rs`, `src/bin/pg.rs`, [docs/PG_WIRE.md](PG_WIRE.md) |
+| **Verification & Soak** | End-to-end multi-engine validation (SeaweedFS + Polaris REST + Trino 484) and black-box 1M smart meter scale soak harness. The Postgres soak is a separate compose project (`load-test/run-pg.sh`) and does not start the HTTP server. | `tests/e2e_trino.rs`, `load-test/`, `load-test/run-pg.sh` |
 
 ---
 
@@ -1084,3 +1095,4 @@ The following tasks and architectural enhancements remain open:
    - **#2678 / #2203:** Upstream `RowDelta` and official Puffin deletion vector writing APIs.
    - **#2784:** Upstream multi-table transactional commits.
 9. **Frequent-write follow-ups:** The file-layout work is implemented (§4.6). Still deferred until a profile shows the cost: index buckets above 8, smaller base pages on `meter_readings`, a sort or Z-order pass, a bloom on `eic_code`, `ClusteredWriter`, and dictionary-encoding changes. A partition overwrite for a full-slice replace is not implemented. The soak gate in §4.6 is a load-test report line, and the stock soak still sets `small_file_bytes: 0`.
+10. **Postgres frontend follow-ups:** A decimal column can be indexed, but a decimal SQL literal does not become an index probe (`scalar_to_datum`); equality on that column scans and still has to match a full scan. `ON CONFLICT`, `INSERT` overwrite, `COPY`, and `ADD COLUMN` are not implemented. `BEGIN` does not group statements into one Iceberg snapshot. Untyped extended-query parameters are text. Temporal, uuid, numeric, and bytea values are returned as text.

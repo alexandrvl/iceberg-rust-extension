@@ -32,6 +32,7 @@ iceberg-index-ext = { path = "...", features = ["full"] }
 | `datafusion-sql` | `IndexedSession`, catalog/table providers, `IndexedIcebergScanExec` |
 | `rest-multi-commit` | `RestCommitter` (atomic multi-table commit over REST) |
 | `server` | `iceberg-rest-server`: key lookup, full-row writes, index list/refresh, static bearer tokens. Does not include DataFusion |
+| `pg` | `iceberg-pg-server`: Postgres wire (`psql`, JDBC). Separate from `server`, so the HTTP binary stays free of DataFusion |
 | `full` | `datafusion-sql` and `rest-multi-commit` |
 
 Toolchain: Rust 1.95+ (edition 2024), arrow/parquet 58.4, DataFusion 54.
@@ -94,6 +95,23 @@ s.sql("UPDATE cat.ns.orders SET amount = 0 WHERE email = 'a@x'").await?;
 s.sql("REFRESH INDEX idx_email ON ns.orders").await?;
 s.sql("SELECT * FROM iceberg_indexes('ns.orders')").await?;
 s.sql("DROP INDEX IF EXISTS idx_email ON ns.orders").await?;
+```
+
+`INSERT` goes through `RowMutator`, so indexes advance in the same commit. `CREATE TABLE` /
+`DROP TABLE` and `CREATE SCHEMA` / `DROP SCHEMA` are intercepted before DataFusion and applied
+to the Iceberg catalog. See [docs/PG_WIRE.md](docs/PG_WIRE.md) for the statement list.
+
+```sh
+psql "host=127.0.0.1 port=5432 user=alice password=$ADMIN dbname=ice"
+```
+
+```sql
+CREATE SCHEMA ns;
+CREATE TABLE ns.orders (id bigint not null, email varchar, amount bigint)
+  WITH (format_version = 2, primary_key = 'id', write_mode = 'merge_on_read');
+CREATE INDEX idx_id ON ns.orders (id) WITH (buckets = 16);
+INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10);
+SELECT * FROM ns.orders WHERE email = 'a@x';
 ```
 
 If you run `EXPLAIN` on an indexed query, the plan shows `IndexedIcebergScanExec` with

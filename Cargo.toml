@@ -16,12 +16,11 @@ rest-multi-commit = ["index-core", "dep:reqwest"]
 full = ["datafusion-sql", "rest-multi-commit"]
 # S3 and OpenDAL storage integration
 opendal-s3 = ["dep:opendal"]
+# Memory or REST catalog plus RestCommitter. Shared by the HTTP server and the Postgres frontend.
+catalog-io = ["index-core", "rest-multi-commit", "opendal-s3", "dep:iceberg-catalog-rest", "dep:iceberg-storage-opendal"]
 # Optional HTTP server. Does not pull DataFusion; SQL endpoints are deferred.
 server = [
-    "index-core",
-    "rest-multi-commit",
-    "opendal-s3",
-    "dep:iceberg-storage-opendal",
+    "catalog-io",
     "dep:axum",
     "dep:tower",
     "dep:tower-http",
@@ -29,9 +28,10 @@ server = [
     "dep:tracing",
     "dep:tracing-subscriber",
     "dep:arrow-json",
-    "dep:iceberg-catalog-rest",
     "dep:prometheus",
 ]
+# PostgreSQL wire frontend. Separate from `server` so the HTTP binary stays free of DataFusion.
+pg = ["catalog-io", "datafusion-sql", "dep:pgwire", "dep:serde_yaml", "dep:tracing", "dep:tracing-subscriber"]
 
 [dependencies]
 iceberg = "0.11.0"
@@ -67,11 +67,17 @@ iceberg-catalog-rest = { version = "0.11.0", optional = true }
 iceberg-storage-opendal = { version = "0.11.0", default-features = false, features = ["opendal-s3"], optional = true }
 opendal = { version = "0.58", default-features = false, features = ["services-s3", "services-memory"], optional = true }
 prometheus = { version = "0.14", optional = true }
+pgwire = { version = "0.34", default-features = false, features = ["server-api"], optional = true }
 
 [[bin]]
 name = "iceberg-rest-server"
 path = "src/bin/server.rs"
 required-features = ["server"]
+
+[[bin]]
+name = "iceberg-pg-server"
+path = "src/bin/pg.rs"
+required-features = ["pg"]
 
 [dev-dependencies]
 tempfile = "3"
@@ -85,6 +91,8 @@ fake = "4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # e2e byte-counting `Storage` wrapper (iceberg's `Storage`/`StorageFactory` are typetag traits)
 typetag = "0.2"
+# Postgres wire tests (tests/pg.rs, feature `pg`)
+tokio-postgres = "0.7"
 # HTTP tests (tests/server.rs, feature `server`)
 axum = { version = "0.8" }
 tower = { version = "0.5", features = ["util"] }

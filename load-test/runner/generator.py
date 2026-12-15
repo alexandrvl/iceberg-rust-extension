@@ -195,6 +195,7 @@ class SmartMeterDataGenerator:
         table_name: str,
         target_size: int,
         oracle: Any,
+        lookup: Any = None,
     ) -> Tuple[List[Dict[str, Any]], int, int, int, int, List[Dict[str, Any]]]:
         """
         Generates a batch of size target_size for this worker's partitioned customers.
@@ -215,9 +216,12 @@ class SmartMeterDataGenerator:
         if self.interval_keys and random.random() < 0.8:
             num_revisions = max(1, int(target_size * self.revision_rate))
             candidates = random.sample(self.interval_keys, min(num_revisions, len(self.interval_keys)))
-            query_rows = await self._lookup_interval_rows(
-                session, rest_url, read_token, table_ns, table_name, candidates, oracle
-            )
+            if lookup is not None:
+                query_rows = await lookup(candidates)
+            else:
+                query_rows = await self._lookup_interval_rows(
+                    session, rest_url, read_token, table_ns, table_name, candidates, oracle
+                )
 
             for interval_id in candidates:
                 item = self.interval_state.get(interval_id)

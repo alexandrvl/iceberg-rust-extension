@@ -49,21 +49,23 @@ impl AppState {
     /// Does not start the optimizer loop; call [`spawn_optimizer`] or [`optimize_once`].
     pub fn new(catalog: Arc<dyn Catalog>, committer: Arc<dyn TableCommitter>, config: ServerConfig) -> Self {
         let write_locks = TableWriteLocks::default();
-        let committer = Arc::new(LockingCommitter::new(committer, write_locks.clone()));
-        let query = IndexedQuery::new(catalog.clone());
-        let parquet_configs = config.table_parquet_configs();
+        let locking = Arc::new(LockingCommitter::new(committer, write_locks.clone()));
         let plan = config.resolve_ingest().unwrap_or(IngestPlan {
             pools: None,
             tables: std::collections::BTreeMap::new(),
             rings: std::collections::BTreeMap::new(),
         });
-        let mut built = RowMutator::new(catalog.clone(), committer.clone())
+        let committer_for_runtime: Arc<dyn crate::commit::TableCommitter> = locking.clone();
+        let mut runtime = crate::runtime::CatalogRuntime::new(catalog.clone(), committer_for_runtime)
             .with_index_ring_depth(config.server.index_ring_depth)
-            .with_parquet_configs(parquet_configs);
+            .with_parquet_configs(config.table_parquet_configs());
         if let Some(pools) = plan.pools.as_ref() {
-            built = built.with_scratch_bytes(pools.scratch_per_flush_bytes);
+            runtime = runtime.with_scratch_bytes(pools.scratch_per_flush_bytes);
         }
-        let mutator = Arc::new(built);
+        let query = runtime.query;
+        let mutator = runtime.mutator;
+        let catalog = runtime.catalog;
+        let committer = runtime.committer;
         let committer_dyn: Arc<dyn crate::commit::TableCommitter> = committer.clone();
         let metrics = Arc::new(FlightRing::default());
         let ingest = plan.pools.as_ref().map(|_| {
@@ -79,11 +81,7 @@ impl AppState {
                 .expect("validated ingest plan builds a ring hub"),
             )
         });
-        let mut groups = WriteGroups::new(
-            config.server.group_commit_linger_ms,
-            config.server.group_commit_max_batch_rows,
-            committer.clone(),
-        );
+        let mut groups = WriteGroups::new(config.server.group_commit_linger_ms, config.server.group_commit_max_batch_rows, locking);
         if let Some(hub) = ingest.as_ref() {
             groups = groups.with_budget(hub.budget.clone());
         }

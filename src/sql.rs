@@ -9,8 +9,10 @@
 //!   (the lookup re-checks keys; a claimed filter the lookup does not serve gets a
 //!   `FilterExec`), so `LIMIT` reaches the indexed scan. All other filters are `Inexact`
 //!   and re-applied by DataFusion.
-//! * [`IndexedSession::sql`] intercepts `CREATE INDEX`, `DROP INDEX` and `REFRESH INDEX`.
-//! * UDTF `iceberg_indexes('ns.table')` lists index definitions.
+//! * [`IndexedSession::sql`] intercepts index DDL, `CREATE`/`DROP` schema and table, and
+//!   `ALTER TABLE`. `INSERT` goes through [`RowMutator`] so indexes advance in the same commit.
+//! * UDTF `iceberg_indexes('ns.table')` lists index definitions. Maintenance functions and a
+//!   virtual `pg_catalog` schema are registered on the same session.
 //!
 //! Index tables (`<table>__idx_<name>`) are hidden from the schema listing.
 
@@ -40,7 +42,7 @@ use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning, PlanProperties};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self as sqlast, ObjectName, ObjectNamePart, ObjectType, Statement};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
@@ -56,7 +58,7 @@ use iceberg_datafusion::{IcebergCatalogProvider, IcebergStaticTableProvider, to_
 use crate::arrow_util::conform;
 use crate::commit::TableCommitter;
 use crate::manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
-use crate::mutate::{RowFilter, RowMutator, Selection, UpdateFn};
+use crate::mutate::{RowFilter, RowMutator, Selection, UpdateFn, WriteMode};
 use crate::query::{IndexCombine, IndexProbe, IndexedQuery, LookupStats};
 use crate::registry::{self, IndexDefinition, PartitionStrategy};
 
@@ -64,7 +66,12 @@ use crate::registry::{self, IndexDefinition, PartitionStrategy};
 const INDEX_TABLE_MARKER: &str = "__idx_";
 
 fn df(e: iceberg::Error) -> DataFusionError {
-    to_datafusion_error(e)
+    let message = crate::failure::client_message(&e);
+    if message.contains("commit_unknown") && !e.to_string().contains("commit_unknown") {
+        DataFusionError::External(message.into())
+    } else {
+        to_datafusion_error(e)
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -77,6 +84,10 @@ pub struct IndexedCatalogProvider {
     inner: IcebergCatalogProvider,
     query: Arc<IndexedQuery>,
     mutator: Option<Arc<RowMutator>>,
+    database: String,
+    /// Postgres append / merge-on-read inserts that arrive together share one snapshot.
+    #[cfg(feature = "pg")]
+    groups: Option<Arc<crate::write_lock::InsertGroups>>,
 }
 
 impl IndexedCatalogProvider {
@@ -87,7 +98,20 @@ impl IndexedCatalogProvider {
     /// Share an [`IndexedQuery`] (and its metadata cache).
     pub async fn with_query(query: Arc<IndexedQuery>) -> iceberg::Result<Self> {
         let inner = IcebergCatalogProvider::try_new(query.catalog().clone()).await?;
-        Ok(Self { inner, query, mutator: None })
+        Ok(Self {
+            inner,
+            query,
+            mutator: None,
+            database: "iceberg".to_string(),
+            #[cfg(feature = "pg")]
+            groups: None,
+        })
+    }
+
+    /// Name reported by `pg_database` and `current_database()`.
+    pub fn with_database(mut self, name: impl Into<String>) -> Self {
+        self.database = name.into();
+        self
     }
 
     /// Enable SQL `DELETE` / `UPDATE` (merge-on-read) through `mutator`.
@@ -95,20 +119,37 @@ impl IndexedCatalogProvider {
         self.mutator = Some(mutator);
         self
     }
+
+    /// Group concurrent append and merge-on-read `INSERT`s. The HTTP server does not use this.
+    #[cfg(feature = "pg")]
+    pub(crate) fn with_insert_groups(mut self, groups: Arc<crate::write_lock::InsertGroups>) -> Self {
+        self.groups = Some(groups);
+        self
+    }
 }
 
 impl CatalogProvider for IndexedCatalogProvider {
     fn schema_names(&self) -> Vec<String> {
-        self.inner.schema_names()
+        let mut names = self.inner.schema_names();
+        names.push("pg_catalog".to_string());
+        names
     }
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
+        if name.eq_ignore_ascii_case("pg_catalog") {
+            return Some(Arc::new(crate::pg_catalog::PgCatalogSchema::new(
+                self.query.catalog().clone(),
+                self.database.clone(),
+            )));
+        }
         let inner = self.inner.schema(name)?;
         Some(Arc::new(IndexedSchemaProvider {
             inner,
             namespace: NamespaceIdent::new(name.to_string()),
             query: self.query.clone(),
             mutator: self.mutator.clone(),
+            #[cfg(feature = "pg")]
+            groups: self.groups.clone(),
         }))
     }
 }
@@ -120,6 +161,8 @@ pub struct IndexedSchemaProvider {
     namespace: NamespaceIdent,
     query: Arc<IndexedQuery>,
     mutator: Option<Arc<RowMutator>>,
+    #[cfg(feature = "pg")]
+    groups: Option<Arc<crate::write_lock::InsertGroups>>,
 }
 
 #[async_trait]
@@ -145,6 +188,8 @@ impl SchemaProvider for IndexedSchemaProvider {
             query: self.query.clone(),
             mutator: self.mutator.clone(),
             exact,
+            #[cfg(feature = "pg")]
+            groups: self.groups.clone(),
         })))
     }
 
@@ -173,6 +218,8 @@ pub struct IndexedTableProvider {
     query: Arc<IndexedQuery>,
     mutator: Option<Arc<RowMutator>>,
     exact: ExactFilters,
+    #[cfg(feature = "pg")]
+    groups: Option<Arc<crate::write_lock::InsertGroups>>,
 }
 
 /// Index snapshot used to answer `supports_filters_pushdown` (which is synchronous).
@@ -220,6 +267,8 @@ impl IndexedTableProvider {
             query,
             mutator: None,
             exact: ExactFilters::default(),
+            #[cfg(feature = "pg")]
+            groups: None,
         }
     }
 
@@ -328,6 +377,154 @@ impl IcebergDmlExec {
             properties,
         }
     }
+}
+
+/// Collects the insert input and commits it with [`RowMutator::write_rows`].
+/// `EXPLAIN` does not execute it. Append and merge modes both advance indexes.
+struct IcebergInsertExec {
+    ident: TableIdent,
+    mutator: Arc<RowMutator>,
+    catalog: Arc<dyn Catalog>,
+    input: Arc<dyn ExecutionPlan>,
+    schema: ArrowSchemaRef,
+    properties: Arc<PlanProperties>,
+    #[cfg(feature = "pg")]
+    groups: Option<Arc<crate::write_lock::InsertGroups>>,
+}
+
+impl IcebergInsertExec {
+    fn new(
+        ident: TableIdent,
+        mutator: Arc<RowMutator>,
+        catalog: Arc<dyn Catalog>,
+        input: Arc<dyn ExecutionPlan>,
+        #[cfg(feature = "pg")] groups: Option<Arc<crate::write_lock::InsertGroups>>,
+    ) -> Self {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("count", DataType::UInt64, false)]));
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        Self {
+            ident,
+            mutator,
+            catalog,
+            input,
+            schema,
+            properties,
+            #[cfg(feature = "pg")]
+            groups,
+        }
+    }
+}
+
+impl fmt::Debug for IcebergInsertExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IcebergInsertExec({})", self.ident)
+    }
+}
+
+impl DisplayAs for IcebergInsertExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "IcebergInsertExec: table={}", self.ident)
+    }
+}
+
+impl ExecutionPlan for IcebergInsertExec {
+    fn name(&self) -> &str {
+        "IcebergInsertExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let [input] = <[Arc<dyn ExecutionPlan>; 1]>::try_from(children).map_err(|_| DataFusionError::Internal("INSERT expects one child".into()))?;
+        Ok(Arc::new(Self {
+            ident: self.ident.clone(),
+            mutator: Arc::clone(&self.mutator),
+            catalog: Arc::clone(&self.catalog),
+            input,
+            schema: Arc::clone(&self.schema),
+            properties: Arc::clone(&self.properties),
+            #[cfg(feature = "pg")]
+            groups: self.groups.clone(),
+        }))
+    }
+
+    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DFResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!("IcebergInsertExec has 1 partition, got {partition}")));
+        }
+        let input = Arc::clone(&self.input);
+        let ident = self.ident.clone();
+        let mutator = Arc::clone(&self.mutator);
+        let catalog = Arc::clone(&self.catalog);
+        let schema = Arc::clone(&self.schema);
+        #[cfg(feature = "pg")]
+        let groups = self.groups.clone();
+        let fut = async move {
+            let stream = input.execute(0, context)?;
+            let batches: Vec<RecordBatch> = stream.try_collect().await?;
+            let table = catalog.load_table(&ident).await.map_err(df)?;
+            let props = table.metadata().properties();
+            let mode = crate::runtime::effective_write_mode(props).map_err(df)?;
+            let pk = crate::runtime::primary_key_property(props);
+            if matches!(mode, WriteMode::MergeOnRead | WriteMode::MergeOnWrite) && pk.is_none() {
+                return Err(plan_err(format!(
+                    "merge insert into {ident} needs property {}",
+                    crate::runtime::PROP_PRIMARY_KEY
+                )));
+            }
+            let arrow = Arc::new(iceberg::arrow::schema_to_arrow_schema(table.metadata().current_schema()).map_err(df)?);
+            let aligned = batches
+                .iter()
+                .map(|b| align_insert(b, &arrow))
+                .collect::<iceberg::Result<Vec<_>>>()
+                .map_err(df)?;
+            let n = commit_insert(
+                ident,
+                mode,
+                pk,
+                aligned,
+                mutator,
+                #[cfg(feature = "pg")]
+                groups,
+            )
+            .await
+            .map_err(df)?;
+            Ok(RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(vec![n]))])?)
+        };
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), futures::stream::once(fut))))
+    }
+}
+
+fn align_insert(batch: &RecordBatch, target: &ArrowSchemaRef) -> iceberg::Result<RecordBatch> {
+    let src = batch.schema();
+    let cols = target
+        .fields()
+        .iter()
+        .map(|field| match src.index_of(field.name()) {
+            Ok(idx) => {
+                let col = batch.column(idx);
+                if col.data_type() == field.data_type() {
+                    Ok(Arc::clone(col))
+                } else {
+                    arrow_cast::cast(col, field.data_type()).map_err(crate::error::ext("cast INSERT column"))
+                }
+            }
+            Err(_) if field.is_nullable() => Ok(arrow_array::new_null_array(field.data_type(), batch.num_rows())),
+            Err(_) => Err(crate::error::invalid(format!("INSERT is missing required column {}", field.name()))),
+        })
+        .collect::<iceberg::Result<Vec<_>>>()?;
+    RecordBatch::try_new(target.clone(), cols).map_err(crate::error::ext("build INSERT batch"))
 }
 
 impl fmt::Debug for IcebergDmlExec {
@@ -471,17 +668,39 @@ impl TableProvider for IndexedTableProvider {
             .collect())
     }
 
-    async fn insert_into(&self, state: &dyn Session, input: Arc<dyn ExecutionPlan>, insert_op: InsertOp) -> DFResult<Arc<dyn ExecutionPlan>> {
-        // New files are served by the lookup's catch-up path until the next refresh.
-        self.inner.insert_into(state, input, insert_op).await
+    async fn insert_into(&self, _state: &dyn Session, input: Arc<dyn ExecutionPlan>, insert_op: InsertOp) -> DFResult<Arc<dyn ExecutionPlan>> {
+        if insert_op != InsertOp::Append {
+            return Err(DataFusionError::NotImplemented("INSERT overwrite is not supported".into()));
+        }
+        let mutator = self.mutator()?.clone();
+        let input = if input.output_partitioning().partition_count() > 1 {
+            Arc::new(CoalescePartitionsExec::new(input)) as Arc<dyn ExecutionPlan>
+        } else {
+            input
+        };
+        Ok(Arc::new(IcebergInsertExec::new(
+            self.ident.clone(),
+            mutator,
+            self.query.catalog().clone(),
+            input,
+            #[cfg(feature = "pg")]
+            self.groups.clone(),
+        )))
     }
 
     async fn delete_from(&self, state: &dyn Session, filters: Vec<Expr>) -> DFResult<Arc<dyn ExecutionPlan>> {
         let mutator = self.mutator()?.clone();
         let (selection, filter, cols) = self.dml_selection(state, &filters).await?;
         let ident = self.ident.clone();
+        let table = ident.to_string();
         Ok(Arc::new(IcebergDmlExec::new("DELETE", &self.ident, move || {
-            Box::pin(async move { Ok(mutator.delete_with_filter_columns(&ident, selection, filter, &cols).await?.rows) })
+            let guard_mutator = Arc::clone(&mutator);
+            Box::pin(async move {
+                guarded_mutation(table, guard_mutator, async move {
+                    mutator.delete_with_filter_columns(&ident, selection, filter, &cols).await.map(|o| o.rows)
+                })
+                .await
+            })
         })))
     }
 
@@ -515,9 +734,76 @@ impl TableProvider for IndexedTableProvider {
         let filter = full_row_filter(state, &schema, &filters)?;
         let mutator = mutator.clone();
         let ident = self.ident.clone();
+        let table = ident.to_string();
         Ok(Arc::new(IcebergDmlExec::new("UPDATE", &self.ident, move || {
-            Box::pin(async move { Ok(mutator.update(&ident, selection, filter, transform).await?.rows) })
+            let guard_mutator = Arc::clone(&mutator);
+            Box::pin(async move {
+                guarded_mutation(table, guard_mutator, async move {
+                    mutator.update(&ident, selection, filter, transform).await.map(|o| o.rows)
+                })
+                .await
+            })
         })))
+    }
+}
+
+/// Append and merge-on-read inserts join [`crate::write_lock::InsertGroups`] when the Postgres
+/// server installed one. Merge-on-write and a session with no grouper still take the table
+/// lock for the lookup and the commit.
+async fn commit_insert(
+    ident: TableIdent,
+    mode: WriteMode,
+    pk: Option<String>,
+    batches: Vec<RecordBatch>,
+    mutator: Arc<RowMutator>,
+    #[cfg(feature = "pg")] groups: Option<Arc<crate::write_lock::InsertGroups>>,
+) -> iceberg::Result<u64> {
+    #[cfg(feature = "pg")]
+    if let Some(groups) = &groups
+        && matches!(mode, WriteMode::Append | WriteMode::MergeOnRead)
+    {
+        return groups.write(&ident, mode, pk, batches, mutator).await;
+    }
+    #[cfg(feature = "pg")]
+    {
+        let table = ident.to_string();
+        let (out, _) = crate::write_lock::with_commit_table(table, async move {
+            let _guard = if matches!(mode, WriteMode::MergeOnRead | WriteMode::MergeOnWrite) {
+                crate::write_lock::fresh_merge_guard(mutator.committer()).await
+            } else {
+                None
+            };
+            mutator.write_rows(&ident, mode, pk.as_deref(), batches).await
+        })
+        .await;
+        Ok(out?.rows)
+    }
+    #[cfg(not(feature = "pg"))]
+    {
+        Ok(mutator.write_rows(&ident, mode, pk.as_deref(), batches).await?.rows)
+    }
+}
+
+/// Hold the table lock across a keyed lookup and its commit. Without the `pg` feature the
+/// committer has no lock and this is the mutation itself.
+async fn guarded_mutation(
+    table: String,
+    mutator: Arc<RowMutator>,
+    fut: impl std::future::Future<Output = iceberg::Result<u64>> + Send,
+) -> iceberg::Result<u64> {
+    #[cfg(feature = "pg")]
+    {
+        let (out, _) = crate::write_lock::with_commit_table(table, async move {
+            let _guard = crate::write_lock::fresh_merge_guard(mutator.committer()).await;
+            fut.await
+        })
+        .await;
+        out
+    }
+    #[cfg(not(feature = "pg"))]
+    {
+        let _ = (table, mutator);
+        fut.await
     }
 }
 
@@ -1020,12 +1306,31 @@ pub struct IndexedSession {
     ctx: SessionContext,
     catalog_name: String,
     manager: IndexManager,
+    mutator: Option<Arc<RowMutator>>,
+    query: Arc<IndexedQuery>,
+    schema_slot: Arc<std::sync::Mutex<String>>,
+    /// Shared by every connection of one `iceberg-pg-server` process.
+    #[cfg(feature = "pg")]
+    groups: Option<Arc<crate::write_lock::InsertGroups>>,
+    /// Same map the process [`crate::write_lock::LockingCommitter`] holds. Catalog DDL
+    /// acquires it because those commits do not go through the committer.
+    #[cfg(feature = "pg")]
+    locks: Option<crate::write_lock::TableWriteLocks>,
 }
 
 impl IndexedSession {
     /// Register `catalog` under `catalog_name` in `ctx`, plus the `iceberg_indexes` UDTF.
     pub async fn new(ctx: SessionContext, catalog_name: &str, catalog: Arc<dyn Catalog>) -> iceberg::Result<Self> {
-        Self::build(ctx, catalog_name, catalog, None).await
+        Self::build(
+            ctx,
+            catalog_name,
+            catalog,
+            None,
+            None,
+            #[cfg(feature = "pg")]
+            None,
+        )
+        .await
     }
 
     /// Like [`Self::new`], with SQL `DELETE` / `UPDATE` committed through `committer`
@@ -1037,29 +1342,97 @@ impl IndexedSession {
         catalog: Arc<dyn Catalog>,
         committer: Arc<dyn TableCommitter>,
     ) -> iceberg::Result<Self> {
-        let mutator = Arc::new(RowMutator::new(catalog.clone(), committer));
-        Self::build(ctx, catalog_name, catalog, Some(mutator)).await
+        let mutator = Arc::new(RowMutator::new(catalog.clone(), committer.clone()));
+        Self::build(
+            ctx,
+            catalog_name,
+            catalog,
+            Some(mutator),
+            Some(committer),
+            #[cfg(feature = "pg")]
+            None,
+        )
+        .await
     }
 
-    async fn build(ctx: SessionContext, catalog_name: &str, catalog: Arc<dyn Catalog>, mutator: Option<Arc<RowMutator>>) -> iceberg::Result<Self> {
+    /// [`Self::with_committer`] plus the process write lane: grouped inserts and the table lock.
+    #[cfg(feature = "pg")]
+    pub(crate) async fn with_write_lane(
+        ctx: SessionContext,
+        catalog_name: &str,
+        catalog: Arc<dyn Catalog>,
+        committer: Arc<dyn TableCommitter>,
+        groups: Arc<crate::write_lock::InsertGroups>,
+        locks: crate::write_lock::TableWriteLocks,
+    ) -> iceberg::Result<Self> {
+        let mutator = Arc::new(RowMutator::new(catalog.clone(), Arc::clone(&committer)));
+        Self::build(ctx, catalog_name, catalog, Some(mutator), Some(committer), Some((groups, locks))).await
+    }
+
+    async fn build(
+        ctx: SessionContext,
+        catalog_name: &str,
+        catalog: Arc<dyn Catalog>,
+        mutator: Option<Arc<RowMutator>>,
+        committer: Option<Arc<dyn TableCommitter>>,
+        #[cfg(feature = "pg")] lane: Option<(Arc<crate::write_lock::InsertGroups>, crate::write_lock::TableWriteLocks)>,
+    ) -> iceberg::Result<Self> {
         let query = Arc::new(IndexedQuery::new(catalog.clone()));
-        let mut provider = IndexedCatalogProvider::with_query(query).await?;
-        if let Some(m) = mutator {
+        let mut provider = IndexedCatalogProvider::with_query(Arc::clone(&query)).await?;
+        provider = provider.with_database(catalog_name);
+        if let Some(m) = mutator.clone() {
             provider = provider.with_mutator(m);
         }
+        #[cfg(feature = "pg")]
+        if let Some((groups, _)) = &lane {
+            provider = provider.with_insert_groups(Arc::clone(groups));
+        }
         ctx.register_catalog(catalog_name, Arc::new(provider));
+        let schema_slot = Arc::new(std::sync::Mutex::new(ctx.state().config().options().catalog.default_schema.clone()));
+        #[cfg(feature = "pg")]
+        let (groups, locks) = match lane {
+            Some((groups, locks)) => (Some(groups), Some(locks)),
+            None => (None, None),
+        };
         let session = Self {
             ctx,
             catalog_name: catalog_name.to_string(),
             manager: IndexManager::new(catalog.clone()),
+            mutator,
+            query,
+            schema_slot: Arc::clone(&schema_slot),
+            #[cfg(feature = "pg")]
+            groups,
+            #[cfg(feature = "pg")]
+            locks: locks.clone(),
         };
         session.ctx.register_udtf(
             "iceberg_indexes",
             Arc::new(IndexesFunction {
-                catalog,
-                default_ns: session.default_schema(),
+                catalog: Arc::clone(&catalog),
+                schema_slot: Arc::clone(&schema_slot),
             }),
         );
+        crate::ddl::register_session_fns(&session.ctx, catalog_name, Arc::clone(&schema_slot));
+        for kind in [
+            crate::ddl::AdminKind::CompactData,
+            crate::ddl::AdminKind::CompactIndex,
+            crate::ddl::AdminKind::Expire,
+            crate::ddl::AdminKind::DropPartition,
+            crate::ddl::AdminKind::SetUseState,
+        ] {
+            session.ctx.register_udtf(
+                kind.name(),
+                Arc::new(crate::ddl::AdminFunction {
+                    catalog: Arc::clone(&catalog),
+                    committer: committer.clone(),
+                    schema_slot: Arc::clone(&schema_slot),
+                    kind,
+                    #[cfg(feature = "pg")]
+                    locks: locks.clone(),
+                }),
+            );
+        }
         Ok(session)
     }
 
@@ -1071,10 +1444,24 @@ impl IndexedSession {
         &self.manager
     }
 
-    /// Run a statement; index DDL is handled here, everything else by DataFusion.
+    /// Hold the process table lock around a catalog commit that does not use [`TableCommitter`].
+    async fn catalog_guard(&self, ident: &TableIdent) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        #[cfg(feature = "pg")]
+        if let Some(locks) = &self.locks {
+            return Some(locks.acquire(&ident.to_string()).await);
+        }
+        let _ = ident;
+        None
+    }
+
+    /// Run a statement; index and table DDL is handled here, everything else by DataFusion.
     pub async fn sql(&self, sql: &str) -> DFResult<DataFrame> {
         if let Some(r) = self.try_refresh(sql).await? {
             return Ok(r);
+        }
+        if let Some(schema) = crate::ddl::parse_search_path(sql) {
+            *self.schema_slot.lock().unwrap() = schema;
+            return self.ctx.read_empty();
         }
         let normalized_sql = if let Some(pos) = sql.to_ascii_uppercase().find("SET PROPERTIES") {
             let (before, after) = sql.split_at(pos);
@@ -1086,6 +1473,10 @@ impl IndexedSession {
         if let Some([stmt]) = stmts.as_deref() {
             match stmt {
                 Statement::CreateIndex(ci) => return self.create_index(ci).await,
+                Statement::CreateSchema {
+                    schema_name, if_not_exists, ..
+                } => return self.create_schema(schema_name, *if_not_exists).await,
+                Statement::CreateTable(ct) => return self.create_table(ct).await,
                 Statement::Drop {
                     object_type: ObjectType::Index,
                     if_exists,
@@ -1095,11 +1486,120 @@ impl IndexedSession {
                 } => {
                     return self.drop_index(*if_exists, names, table.as_ref()).await;
                 }
+                Statement::Drop {
+                    object_type: ObjectType::Table,
+                    if_exists,
+                    names,
+                    ..
+                } => return self.drop_tables(*if_exists, names).await,
+                Statement::Drop {
+                    object_type: ObjectType::Schema,
+                    if_exists,
+                    names,
+                    ..
+                } => return self.drop_schemas(*if_exists, names).await,
                 Statement::AlterTable(at) => return self.alter_table(at).await,
                 _ => {}
             }
         }
         self.ctx.sql(sql).await
+    }
+
+    async fn reload_catalog(&self) -> DFResult<()> {
+        let mut provider = IndexedCatalogProvider::with_query(Arc::clone(&self.query)).await.map_err(df)?;
+        provider = provider.with_database(self.catalog_name.clone());
+        if let Some(m) = &self.mutator {
+            provider = provider.with_mutator(Arc::clone(m));
+        }
+        #[cfg(feature = "pg")]
+        if let Some(groups) = &self.groups {
+            provider = provider.with_insert_groups(Arc::clone(groups));
+        }
+        self.ctx.register_catalog(&self.catalog_name, Arc::new(provider));
+        Ok(())
+    }
+
+    async fn create_schema(&self, name: &sqlast::SchemaName, if_not_exists: bool) -> DFResult<DataFrame> {
+        let sqlast::SchemaName::Simple(name) = name else {
+            return Err(plan_err("CREATE SCHEMA needs a schema name"));
+        };
+        let parts = idents(name)?;
+        let [ns] = parts.as_slice() else {
+            return Err(plan_err("schema name must be a single identifier"));
+        };
+        crate::ddl::create_schema(self.manager.catalog().as_ref(), ns, if_not_exists).await?;
+        self.reload_catalog().await?;
+        self.ctx.read_empty()
+    }
+
+    async fn drop_schemas(&self, if_exists: bool, names: &[ObjectName]) -> DFResult<DataFrame> {
+        for name in names {
+            let parts = idents(name)?;
+            let [ns] = parts.as_slice() else {
+                return Err(plan_err("schema name must be a single identifier"));
+            };
+            crate::ddl::drop_schema(self.manager.catalog().as_ref(), ns, if_exists).await?;
+        }
+        self.reload_catalog().await?;
+        self.ctx.read_empty()
+    }
+
+    async fn create_table(&self, ct: &sqlast::CreateTable) -> DFResult<DataFrame> {
+        if ct.query.is_some() || ct.temporary || ct.external {
+            return Err(plan_err("CREATE TABLE AS SELECT, TEMPORARY, and EXTERNAL are not supported"));
+        }
+        let ident = self.resolve(&ct.name)?;
+        let mut columns = Vec::with_capacity(ct.columns.len());
+        let mut column_pk = None;
+        for col in &ct.columns {
+            let mut required = false;
+            for opt in &col.options {
+                match &opt.option {
+                    sqlast::ColumnOption::NotNull => required = true,
+                    sqlast::ColumnOption::Null => required = false,
+                    sqlast::ColumnOption::PrimaryKey(_) => {
+                        required = true;
+                        column_pk = Some(col.name.value.clone());
+                    }
+                    _ => {}
+                }
+            }
+            columns.push(crate::ddl::ColumnSpec {
+                name: col.name.value.clone(),
+                ty: crate::ddl::iceberg_primitive(&col.data_type)?,
+                required,
+            });
+        }
+        let mut spec = crate::ddl::TableSpec::default();
+        if spec.primary_key.is_none() {
+            spec.primary_key = column_pk;
+        }
+        let options = match &ct.table_options {
+            sqlast::CreateTableOptions::None => Vec::new(),
+            sqlast::CreateTableOptions::With(opts)
+            | sqlast::CreateTableOptions::Options(opts)
+            | sqlast::CreateTableOptions::Plain(opts)
+            | sqlast::CreateTableOptions::TableProperties(opts) => opts.clone(),
+        };
+        for opt in &options {
+            let sqlast::SqlOption::KeyValue { key, value } = opt else {
+                return Err(plan_err(format!("unsupported table option {opt:?}")));
+            };
+            crate::ddl::property_from_with(&key.value, &expr_to_string(value)?, &mut spec)?;
+        }
+        crate::ddl::create_table(self.manager.catalog().as_ref(), &ident, &columns, spec, ct.if_not_exists).await?;
+        self.reload_catalog().await?;
+        self.ctx.read_empty()
+    }
+
+    async fn drop_tables(&self, if_exists: bool, names: &[ObjectName]) -> DFResult<DataFrame> {
+        for name in names {
+            let ident = self.resolve(name)?;
+            let _guard = self.catalog_guard(&ident).await;
+            crate::ddl::drop_table_arc(Arc::clone(self.manager.catalog()), &ident, if_exists).await?;
+        }
+        self.reload_catalog().await?;
+        self.ctx.read_empty()
     }
 
     async fn create_index(&self, ci: &sqlast::CreateIndex) -> DFResult<DataFrame> {
@@ -1154,6 +1654,13 @@ impl IndexedSession {
                     sqlast::Expr::Identifier(i) if i.value.eq_ignore_ascii_case("row_group_row_limit") => {
                         opts.row_group_row_limit = Some(parse_with_usize("row_group_row_limit", right.as_ref())?);
                     }
+                    sqlast::Expr::Identifier(i) if i.value.eq_ignore_ascii_case("strategy") => {
+                        opts.strategy = match expr_to_string(right)?.to_ascii_lowercase().as_str() {
+                            "global" => PartitionStrategy::Global,
+                            "aligned" => PartitionStrategy::Aligned,
+                            other => return Err(plan_err(format!("unsupported strategy {other}"))),
+                        };
+                    }
                     other => return Err(plan_err(format!("unsupported index option {other}"))),
                 },
                 other => return Err(plan_err(format!("unsupported index option {other}"))),
@@ -1165,6 +1672,7 @@ impl IndexedSession {
                 return self.defs_frame(vec![def]);
             }
         }
+        let _guard = self.catalog_guard(&base).await;
         let def = self.manager.create_index(&base, &name, &column, opts).await.map_err(df)?;
         self.defs_frame(vec![def])
     }
@@ -1190,6 +1698,7 @@ impl IndexedSession {
             }
             return Err(plan_err(format!("index {idx} not found on {base}")));
         }
+        let _guard = self.catalog_guard(&base).await;
         self.manager.drop_index(&base, &idx).await.map_err(df)?;
         self.ctx.read_empty()
     }
@@ -1220,6 +1729,7 @@ impl IndexedSession {
             return Err(plan_err("no properties specified to SET"));
         }
 
+        let _guard = self.catalog_guard(&base).await;
         let table = self.manager.catalog().load_table(&base).await.map_err(df)?;
         let tx = Transaction::new(&table);
         let mut action = tx.update_table_properties();
@@ -1253,6 +1763,7 @@ impl IndexedSession {
         };
         let parts: Vec<String> = table.split('.').map(|s| s.trim_matches('"').to_string()).collect();
         let base = self.resolve_parts(&parts)?;
+        let _guard = self.catalog_guard(&base).await;
         let outcome = self.manager.refresh_index(&base, idx).await.map_err(df)?;
         let (kind, files, entries) = match outcome {
             RefreshOutcome::UpToDate => ("up_to_date", 0, 0),
@@ -1280,7 +1791,7 @@ impl IndexedSession {
     }
 
     fn default_schema(&self) -> String {
-        self.ctx.state().config().options().catalog.default_schema.clone()
+        self.schema_slot.lock().unwrap().clone()
     }
 
     fn resolve(&self, name: &ObjectName) -> DFResult<TableIdent> {
@@ -1378,38 +1889,11 @@ fn expr_to_string(expr: &sqlast::Expr) -> DFResult<String> {
 }
 
 fn normalize_property_key(key: &str) -> String {
-    let unquoted = key.trim_matches('\'').trim_matches('"');
-    match unquoted {
-        "page_size_bytes" => crate::arrow_util::PROP_PARQUET_PAGE_SIZE_BYTES.to_string(),
-        "page_row_limit" => crate::arrow_util::PROP_PARQUET_PAGE_ROW_LIMIT.to_string(),
-        "row_group_size_bytes" => crate::arrow_util::PROP_PARQUET_ROW_GROUP_SIZE_BYTES.to_string(),
-        "row_group_row_limit" => crate::arrow_util::PROP_PARQUET_ROW_GROUP_ROW_LIMIT.to_string(),
-        "dict_size_bytes" => crate::arrow_util::PROP_PARQUET_DICT_SIZE_BYTES.to_string(),
-        "compression_codec" => crate::arrow_util::PROP_PARQUET_COMPRESSION_CODEC.to_string(),
-        "compression_level" => crate::arrow_util::PROP_PARQUET_COMPRESSION_LEVEL.to_string(),
-        other => other.to_string(),
-    }
+    crate::arrow_util::normalize_property_key(key)
 }
 
 fn validate_table_property(key: &str, val: &str) -> DFResult<()> {
-    match key {
-        crate::arrow_util::PROP_PARQUET_PAGE_SIZE_BYTES
-        | crate::arrow_util::PROP_PARQUET_PAGE_ROW_LIMIT
-        | crate::arrow_util::PROP_PARQUET_ROW_GROUP_SIZE_BYTES
-        | crate::arrow_util::PROP_PARQUET_ROW_GROUP_ROW_LIMIT
-        | crate::arrow_util::PROP_PARQUET_DICT_SIZE_BYTES
-        | crate::arrow_util::PROP_PARQUET_COMPRESSION_LEVEL => {
-            let n = val.trim().parse::<usize>().map_err(|_| plan_err(format!("invalid {key} {val:?}")))?;
-            if n == 0 {
-                return Err(plan_err(format!("{key} must be greater than 0")));
-            }
-        }
-        crate::arrow_util::PROP_PARQUET_COMPRESSION_CODEC if crate::arrow_util::parse_compression_codec(val, None).is_none() => {
-            return Err(plan_err(format!("unsupported compression codec {val:?}")));
-        }
-        _ => {}
-    }
-    Ok(())
+    crate::arrow_util::validate_table_property(key, val).map_err(df)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1419,7 +1903,7 @@ fn validate_table_property(key: &str, val: &str) -> DFResult<()> {
 #[derive(Debug)]
 struct IndexesFunction {
     catalog: Arc<dyn Catalog>,
-    default_ns: String,
+    schema_slot: Arc<std::sync::Mutex<String>>,
 }
 
 impl TableFunctionImpl for IndexesFunction {
@@ -1427,9 +1911,10 @@ impl TableFunctionImpl for IndexesFunction {
         let [Expr::Literal(ScalarValue::Utf8(Some(name)) | ScalarValue::LargeUtf8(Some(name)) | ScalarValue::Utf8View(Some(name)), _)] = args.exprs() else {
             return Err(plan_err("iceberg_indexes expects one string argument: 'namespace.table'"));
         };
+        let default_ns = self.schema_slot.lock().unwrap().clone();
         let ident = match name.rsplit_once('.') {
             Some((ns, t)) => TableIdent::new(NamespaceIdent::new(ns.to_string()), t.to_string()),
-            None => TableIdent::new(NamespaceIdent::new(self.default_ns.clone()), name.clone()),
+            None => TableIdent::new(NamespaceIdent::new(default_ns), name.clone()),
         };
         Ok(Arc::new(IndexesTable {
             catalog: self.catalog.clone(),
