@@ -2054,3 +2054,156 @@ async fn scan_notes(env: &Env, keys: &[&str]) -> Vec<(i64, i64, Option<String>)>
         .unwrap();
     note_rows(&batches)
 }
+
+/// Two revisions of rows that share one data file. v3 merges the second delete into the
+/// existing deletion vector. Each interval keeps one `active=true` row, and the inactive
+/// predecessor stays. A point lookup matches a scan.
+#[tokio::test]
+async fn two_revisions_of_one_file_leave_one_deletion_vector() {
+    let env = setup_readings().await;
+    let mgr = IndexManager::new(env.catalog.clone());
+    mgr.create_index(&env.ident, "idx_surrogate_key", "surrogate_key", Default::default())
+        .await
+        .unwrap();
+    mgr.create_index(&env.ident, "idx_interval_id", "interval_id", Default::default())
+        .await
+        .unwrap();
+    let m = mutator(&env);
+    let original = readings_batch(&env, &[("s1", "i1", true), ("s2", "i2", true)]).await;
+    m.write_rows(&env.ident, WriteMode::Append, None, vec![original]).await.unwrap();
+    let before = live_data_paths(&env).await;
+    assert_eq!(before.len(), 1, "both intervals start in one file: {before:?}");
+
+    let rev1 = readings_batch(&env, &[("s1", "i1", false), ("s1b", "i1", true)]).await;
+    m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("surrogate_key"), vec![rev1])
+        .await
+        .unwrap();
+    let rev2 = readings_batch(&env, &[("s2", "i2", false), ("s2b", "i2", true)]).await;
+    m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("surrogate_key"), vec![rev2])
+        .await
+        .unwrap();
+
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut delete_paths = BTreeSet::new();
+    let mut touched = BTreeSet::new();
+    for task in &tasks {
+        if task.deletes().is_empty() {
+            continue;
+        }
+        touched.insert(task.data_file_path().to_string());
+        for d in task.deletes() {
+            assert_eq!(d.file_type, DataContentType::PositionDeletes);
+            assert_eq!(d.file_format, DataFileFormat::Puffin, "{d:?}");
+            delete_paths.insert(d.file_path.clone());
+        }
+    }
+    assert_eq!(delete_paths.len(), 1, "two revisions merge into one DV: {delete_paths:?}");
+    assert_eq!(
+        touched,
+        before.iter().cloned().collect::<BTreeSet<_>>(),
+        "only the original file is deleted: {touched:?}"
+    );
+
+    let scanned = scan_readings(&env).await;
+    let expect = vec![
+        ("i1".to_string(), "s1".to_string(), false),
+        ("i1".to_string(), "s1b".to_string(), true),
+        ("i2".to_string(), "s2".to_string(), false),
+        ("i2".to_string(), "s2b".to_string(), true),
+    ];
+    assert_eq!(scanned, expect);
+    assert_eq!(lookup_readings(&env, &["i1", "i2"]).await, expect);
+    for interval in ["i1", "i2"] {
+        let active = scanned.iter().filter(|row| row.0 == interval && row.2).count();
+        assert_eq!(active, 1, "{interval}: {scanned:?}");
+    }
+}
+
+async fn setup_readings() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
+        .load(
+            "mem",
+            HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), dir.path().to_str().unwrap().to_string())]),
+        )
+        .await
+        .unwrap();
+    let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+    let ns = NamespaceIdent::new("ns".into());
+    catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+    let schema = Schema::builder()
+        .with_fields(vec![
+            Arc::new(NestedField::required(1, "surrogate_key", Type::Primitive(PrimitiveType::String))),
+            Arc::new(NestedField::required(2, "interval_id", Type::Primitive(PrimitiveType::String))),
+            Arc::new(NestedField::required(3, "active", Type::Primitive(PrimitiveType::Boolean))),
+        ])
+        .build()
+        .unwrap();
+    let creation = TableCreation::builder()
+        .name("meter_readings".into())
+        .schema(schema)
+        .format_version(FormatVersion::V3)
+        .build();
+    catalog.create_table(&ns, creation).await.unwrap();
+    Env {
+        _dir: dir,
+        catalog,
+        ident: TableIdent::new(ns, "meter_readings".into()),
+    }
+}
+
+async fn readings_batch(env: &Env, rows_in: &[(&str, &str, bool)]) -> RecordBatch {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(table.metadata().current_schema()).unwrap());
+    RecordBatch::try_new(
+        arrow,
+        vec![
+            Arc::new(StringArray::from(rows_in.iter().map(|r| r.0).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(StringArray::from(rows_in.iter().map(|r| r.1).collect::<Vec<_>>())),
+            Arc::new(BooleanArray::from(rows_in.iter().map(|r| r.2).collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap()
+}
+
+async fn scan_readings(env: &Env) -> Vec<(String, String, bool)> {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let batches: Vec<RecordBatch> = table
+        .scan()
+        .select(["interval_id", "surrogate_key", "active"])
+        .build()
+        .unwrap()
+        .to_arrow()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    reading_rows(&batches)
+}
+
+async fn lookup_readings(env: &Env, keys: &[&str]) -> Vec<(String, String, bool)> {
+    let q = IndexedQuery::new(env.catalog.clone());
+    let d: Vec<Datum> = keys.iter().map(|k| Datum::string(*k)).collect();
+    let r = q
+        .get_by_keys(&env.ident, "interval_id", &d, Some(&["interval_id", "surrogate_key", "active"]))
+        .await
+        .unwrap();
+    reading_rows(&r.batches)
+}
+
+fn reading_rows(batches: &[RecordBatch]) -> Vec<(String, String, bool)> {
+    let mut v = Vec::new();
+    for b in batches {
+        let interval = b.column_by_name("interval_id").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+        let surrogate = b.column_by_name("surrogate_key").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+        let active = b.column_by_name("active").unwrap().as_any().downcast_ref::<BooleanArray>().unwrap();
+        for i in 0..b.num_rows() {
+            v.push((interval.value(i).to_string(), surrogate.value(i).to_string(), active.value(i)));
+        }
+    }
+    v.sort();
+    v
+}

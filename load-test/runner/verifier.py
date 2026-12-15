@@ -1,8 +1,139 @@
+from __future__ import annotations
+
 import asyncio
+import os
+import re
 import time
-from typing import Any, Dict, List, Optional
-import aiohttp
-import trino
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+# Names the report already prints. Order is the invariants.sql row order.
+CHECK_NAMES: Tuple[str, ...] = (
+    "total_rows",
+    "active_rows",
+    "inactive_rows",
+    "duplicate_primary_keys",
+    "multiple_active_per_interval",
+    "interval_gaps",
+)
+
+_COUNT_EXPECTED = {
+    "total_rows": "expected_total_rows",
+    "active_rows": "expected_active_rows",
+    "inactive_rows": "expected_inactive_rows",
+}
+
+_TABLE_TOKEN = "{{table}}"
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_LOOKUP_COLUMNS = ["interval_id", "surrogate_key", "value", "status", "active"]
+
+
+def qualified_table(catalog: str, schema: str, table: str) -> str:
+    parts = []
+    for part in (catalog, schema, table):
+        if not _IDENT.fullmatch(part):
+            raise ValueError(f"refusing table identifier {part!r}")
+        parts.append(part)
+    return ".".join(parts)
+
+
+def invariants_sql_path() -> Path:
+    override = os.environ.get("INVARIANTS_SQL")
+    if override:
+        return Path(override)
+    repo = Path(__file__).resolve().parent.parent / "sql" / "invariants.sql"
+    packaged = Path("/app/sql/invariants.sql")
+    if repo.is_file():
+        return repo
+    if packaged.is_file():
+        return packaged
+    raise FileNotFoundError(f"missing invariants SQL at {repo} or {packaged}")
+
+
+def load_invariants_sql(table: str, path: Optional[Path] = None) -> str:
+    sql_path = path or invariants_sql_path()
+    text = sql_path.read_text(encoding="utf-8")
+    if _TABLE_TOKEN not in text:
+        raise ValueError(f"{sql_path} has no {_TABLE_TOKEN} placeholder")
+    return text.replace(_TABLE_TOKEN, table)
+
+
+def score_invariants(rows: Sequence[Dict[str, Any]], expected_metrics: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Apply oracle expectations in Python. `rows` are check_name + actual from Trino."""
+    by_name = {row["check_name"]: row["actual"] for row in rows}
+    unknown = set(by_name) - set(CHECK_NAMES)
+    missing = set(CHECK_NAMES) - set(by_name)
+    if unknown or missing:
+        raise ValueError(f"invariant rows unknown={sorted(unknown)} missing={sorted(missing)}")
+    checks: Dict[str, Dict[str, Any]] = {}
+    for name in CHECK_NAMES:
+        actual = int(by_name[name])
+        if name in _COUNT_EXPECTED:
+            expected = int(expected_metrics[_COUNT_EXPECTED[name]])
+        else:
+            expected = 0
+        checks[name] = {"expected": expected, "actual": actual, "pass": actual == expected}
+    return checks
+
+
+def lookup_tuple(surrogate_key: Any, value: Any, status: Any, active: Any) -> Tuple[Any, float, str, bool]:
+    return (surrogate_key, round(float(value), 4), str(status), bool(active))
+
+
+def compare_lookups(ids: Sequence[str], trino_rows: Sequence[Sequence[Any]], rest_rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    trino_by: Dict[str, set] = {}
+    for row in trino_rows:
+        iid = str(row[0])
+        trino_by.setdefault(iid, set()).add(lookup_tuple(row[1], row[2], row[3], row[4]))
+    rest_by: Dict[str, set] = {}
+    for row in rest_rows:
+        iid = str(row["interval_id"])
+        rest_by.setdefault(iid, set()).add(lookup_tuple(row["surrogate_key"], row["value"], row["status"], row["active"]))
+    mismatches = 0
+    for iid in ids:
+        if trino_by.get(str(iid), set()) != rest_by.get(str(iid), set()):
+            mismatches += 1
+    total = len(ids)
+    return {"total_checked": total, "mismatches": mismatches, "pass": mismatches == 0 and total > 0}
+
+
+def verify_table_rows(
+    invariants: Dict[str, Dict[str, Any]],
+    expected_metrics: Dict[str, Any],
+    index_health: Dict[str, Any],
+) -> List[Tuple[str, Any, Any, bool]]:
+    rows: List[Tuple[str, Any, Any, bool]] = []
+    for name in CHECK_NAMES:
+        res = invariants[name]
+        rows.append((name, res["expected"], res["actual"], bool(res["pass"])))
+    failed = expected_metrics.get("failed_write_requests", 0)
+    rows.append(("failed_write_requests", 0, failed, failed == 0))
+    synced = bool(index_health.get("pass"))
+    rows.append(("index_health", "synced", "synced" if synced else "not_synced", synced))
+    return rows
+
+
+def verification_passed(
+    invariants: Dict[str, Dict[str, Any]],
+    expected_metrics: Dict[str, Any],
+    index_health: Dict[str, Any],
+    cross_validation: Dict[str, Any],
+) -> bool:
+    write_ok = expected_metrics.get("failed_write_requests", 0) == 0
+    return (
+        write_ok
+        and bool(index_health.get("pass"))
+        and all(check.get("pass", False) for check in invariants.values())
+        and bool(cross_validation.get("pass"))
+    )
+
+
+def print_verify_table(rows: Sequence[Tuple[str, Any, Any, bool]]) -> None:
+    print(f"{'check_name':<32} {'expected':>16} {'actual':>16} {'pass':>6}")
+    for name, expected, actual, ok in rows:
+        flag = "true" if ok else "false"
+        print(f"{name:<32} {str(expected):>16} {str(actual):>16} {flag:>6}")
+
 
 class TestVerifier:
     def __init__(
@@ -16,6 +147,7 @@ class TestVerifier:
         trino_catalog: str,
         trino_schema: str,
         table_name: str,
+        connector: Optional[Callable[[], Any]] = None,
     ):
         self.rest_url = rest_url
         self.admin_token = admin_token
@@ -26,7 +158,8 @@ class TestVerifier:
         self.trino_catalog = trino_catalog
         self.trino_schema = trino_schema
         self.table_name = table_name
-        self.full_table = f"{trino_catalog}.{trino_schema}.{table_name}"
+        self.full_table = qualified_table(trino_catalog, trino_schema, table_name)
+        self._connector = connector
 
     async def refresh_indexes(self, session: aiohttp.ClientSession) -> Dict[str, Any]:
         url = f"{self.rest_url}/v1/tables/{self.trino_schema}/{self.table_name}/indexes/refresh"
@@ -75,6 +208,8 @@ class TestVerifier:
             return {"pass": False, "indexes": data.get("indexes", [])}
 
     async def _poke_interval_queries(self, session: aiohttp.ClientSession, keys: List[str], n: int) -> None:
+        import aiohttp
+
         url = f"{self.rest_url}/v1/tables/{self.trino_schema}/{self.table_name}/query"
         headers = {"Authorization": f"Bearer {self.read_token}", "Content-Type": "application/json"}
 
@@ -102,164 +237,104 @@ class TestVerifier:
             )
         return "idx_surrogate_key" in names and "idx_interval_id" in names
 
-    def run_trino_invariants(self, expected_metrics: Dict[str, Any]) -> Dict[str, Any]:
-        conn = trino.dbapi.connect(
+    def _connect(self):
+        if self._connector is not None:
+            return self._connector()
+        import trino
+
+        return trino.dbapi.connect(
             host=self.trino_host,
             port=self.trino_port,
             user=self.trino_user,
             catalog=self.trino_catalog,
             schema=self.trino_schema,
         )
+
+    def run_trino_invariants(self, expected_metrics: Dict[str, Any]) -> Dict[str, Any]:
+        sql = load_invariants_sql(self.full_table)
+        conn = self._connect()
         cur = conn.cursor()
-        checks = {}
-
         try:
-            # Check 1: Total Row Count
-            cur.execute(f"SELECT count(*) FROM {self.full_table}")
-            actual_total = cur.fetchone()[0]
-            expected_total = expected_metrics["expected_total_rows"]
-            checks["total_rows"] = {
-                "expected": expected_total,
-                "actual": actual_total,
-                "pass": (actual_total == expected_total),
-            }
-
-            # Check 2: Active Row Count
-            cur.execute(f"SELECT count(*) FROM {self.full_table} WHERE active = true")
-            actual_active = cur.fetchone()[0]
-            expected_active = expected_metrics["expected_active_rows"]
-            checks["active_rows"] = {
-                "expected": expected_active,
-                "actual": actual_active,
-                "pass": (actual_active == expected_active),
-            }
-
-            # Check 3: Inactive Row Count
-            cur.execute(f"SELECT count(*) FROM {self.full_table} WHERE active = false")
-            actual_inactive = cur.fetchone()[0]
-            expected_inactive = expected_metrics["expected_inactive_rows"]
-            checks["inactive_rows"] = {
-                "expected": expected_inactive,
-                "actual": actual_inactive,
-                "pass": (actual_inactive == expected_inactive),
-            }
-
-            # Check 4: Zero Duplicate Primary Keys (surrogate_key)
-            dup_pk_sql = f"""
-                SELECT count(*) FROM (
-                    SELECT surrogate_key FROM {self.full_table}
-                    GROUP BY surrogate_key HAVING count(*) > 1
-                )
-            """
-            cur.execute(dup_pk_sql)
-            dup_pks = cur.fetchone()[0]
-            checks["duplicate_primary_keys"] = {
-                "expected": 0,
-                "actual": dup_pks,
-                "pass": (dup_pks == 0),
-            }
-
-            # Check 5: Exactly One Active Record Per Interval
-            dup_active_sql = f"""
-                SELECT count(*) FROM (
-                    SELECT interval_id FROM {self.full_table}
-                    WHERE active = true
-                    GROUP BY interval_id HAVING count(*) > 1
-                )
-            """
-            cur.execute(dup_active_sql)
-            dup_active = cur.fetchone()[0]
-            checks["multiple_active_per_interval"] = {
-                "expected": 0,
-                "actual": dup_active,
-                "pass": (dup_active == 0),
-            }
-
-            # Check 6: Zero Gaps in 15-Minute Intervals per Meter
-            interval_gap_sql = f"""
-                SELECT count(*) FROM (
-                    SELECT eic_code, reading_type, interval_start,
-                           LAG(interval_start) OVER (
-                               PARTITION BY eic_code, reading_type
-                               ORDER BY interval_start
-                           ) as prev_start
-                    FROM {self.full_table}
-                    WHERE active = true
-                )
-                WHERE prev_start IS NOT NULL
-                  AND date_diff('minute', prev_start, interval_start) != 15
-            """
-            cur.execute(interval_gap_sql)
-            interval_gaps = cur.fetchone()[0]
-            checks["interval_gaps"] = {
-                "expected": 0,
-                "actual": interval_gaps,
-                "pass": (interval_gaps == 0),
-            }
-
+            cur.execute(sql)
+            fetched = cur.fetchall()
         finally:
             cur.close()
             conn.close()
+        rows = [{"check_name": row[0], "actual": row[1]} for row in fetched]
+        return score_invariants(rows, expected_metrics)
 
-        return checks
+    async def verify(
+        self,
+        session: aiohttp.ClientSession,
+        expected_metrics: Dict[str, Any],
+        sample_records: Dict[str, Dict[str, Any]],
+        dynamic_indexes: bool = False,
+        max_samples: int = 200,
+    ) -> Dict[str, Any]:
+        """Run the soak checks and print one table.
+
+        SQL rows come from invariants.sql. failed_write_requests and index health
+        are not rows of meter_readings; they are appended for the operator.
+        """
+        wait_sec = 600.0 if dynamic_indexes else 0.0
+        if dynamic_indexes:
+            print("DYNAMIC_INDEXES: waiting up to 600s for auto_interval_id (compact-first ticks Skip first)...")
+        print("Revalidating secondary index health and synchronization...")
+        index_health = await self.verify_indexes_health(
+            session,
+            dynamic_indexes=dynamic_indexes,
+            wait_sec=wait_sec,
+            sample_keys=list(sample_records.keys()),
+        )
+        invariants = self.run_trino_invariants(expected_metrics)
+        cross = await self.cross_validate_lookups(session, sample_records, max_samples=max_samples)
+        print_verify_table(verify_table_rows(invariants, expected_metrics, index_health))
+        return {
+            "trino_invariants": invariants,
+            "cross_validation": cross,
+            "index_health": index_health,
+            "passed": verification_passed(invariants, expected_metrics, index_health, cross),
+        }
 
     async def cross_validate_lookups(
         self,
         session: aiohttp.ClientSession,
         sample_states: Dict[str, Dict[str, Any]],
-        max_samples: int = 100,
+        max_samples: int = 200,
     ) -> Dict[str, Any]:
+        """One Trino query and one POST /query for the sampled interval ids.
+
+        The id list is a bound array (`UNNEST(?)`), not interpolated into the SQL text.
         """
-        Cross-validates point lookups between Trino SQL and Iceberg REST server index.
-        """
-        conn = trino.dbapi.connect(
-            host=self.trino_host,
-            port=self.trino_port,
-            user=self.trino_user,
-            catalog=self.trino_catalog,
-            schema=self.trino_schema,
+        sampled = [str(iid) for iid in list(sample_states.keys())[:max_samples]]
+        if not sampled:
+            return {"total_checked": 0, "mismatches": 0, "pass": False}
+
+        sql = (
+            "SELECT interval_id, surrogate_key, value, status, active "
+            f"FROM {self.full_table} "
+            "WHERE interval_id IN (SELECT id FROM UNNEST(?) AS u(id))"
         )
+        conn = self._connect()
         cur = conn.cursor()
-        
-        sampled_iids = list(sample_states.keys())[:max_samples]
-        mismatches = 0
-        total_checked = 0
-        
         try:
-            for iid in sampled_iids:
-                # 1. Trino SQL query
-                sql = f"SELECT surrogate_key, value, status, active FROM {self.full_table} WHERE interval_id = '{iid}'"
-                cur.execute(sql)
-                trino_rows = cur.fetchall()
-                trino_set = set((r[0], round(float(r[1]), 4), str(r[2]), bool(r[3])) for r in trino_rows)
-                
-                # 2. REST server query
-                query_url = f"{self.rest_url}/v1/tables/{self.trino_schema}/{self.table_name}/query"
-                payload = {
-                    "column": "interval_id",
-                    "keys": [iid],
-                    "select": ["surrogate_key", "value", "status", "active"]
-                }
-                headers = {"Authorization": f"Bearer {self.read_token}", "Content-Type": "application/json"}
-                
-                async with session.post(query_url, json=payload, headers=headers) as resp:
-                    if resp.status != 200:
-                        mismatches += 1
-                        continue
-                    data = await resp.json()
-                    rest_rows = data.get("rows", [])
-                    rest_set = set((r["surrogate_key"], round(float(r["value"]), 4), str(r["status"]), bool(r["active"])) for r in rest_rows)
-                    
-                    if trino_set != rest_set:
-                        mismatches += 1
-                
-                total_checked += 1
+            cur.execute(sql, [sampled])
+            trino_rows = cur.fetchall()
         finally:
             cur.close()
             conn.close()
 
-        return {
-            "total_checked": total_checked,
-            "mismatches": mismatches,
-            "pass": (mismatches == 0 and total_checked > 0),
-        }
+        query_url = f"{self.rest_url}/v1/tables/{self.trino_schema}/{self.table_name}/query"
+        payload = {"column": "interval_id", "keys": sampled, "select": list(_LOOKUP_COLUMNS)}
+        headers = {"Authorization": f"Bearer {self.read_token}", "Content-Type": "application/json"}
+        async with session.post(query_url, json=payload, headers=headers) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                return {
+                    "total_checked": len(sampled),
+                    "mismatches": len(sampled),
+                    "pass": False,
+                    "error": f"HTTP {resp.status}: {body}",
+                }
+            data = await resp.json()
+        return compare_lookups(sampled, trino_rows, data.get("rows", []))

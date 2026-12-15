@@ -241,6 +241,10 @@ fn default_small_file_bytes() -> Option<u64> {
     Some(32 << 20)
 }
 
+fn default_max_bytes_per_pass() -> Option<u64> {
+    Some(crate::optimize::DEFAULT_MAX_BYTES_PER_PASS)
+}
+
 /// Background data compaction. Off unless `enabled` is true.
 /// Ingest and query roles force it off. The maintain role forces it on.
 #[derive(Debug, Clone, Deserialize)]
@@ -258,7 +262,15 @@ pub struct OptimizeSection {
     pub min_delete_files: usize,
     #[serde(default = "default_opt_max_files")]
     pub max_files_per_pass: usize,
-    /// 0 skips small-file binpack. Default 32 MiB.
+    /// Input-byte cap for one compaction pass. `0` disables the cap.
+    /// The first file is still rewritten when it is larger than the cap.
+    /// Default 512 MiB. Delete compaction does not use `small_file_bytes`.
+    #[serde(default = "default_max_bytes_per_pass")]
+    pub max_bytes_per_pass: Option<u64>,
+    /// `Some` turns on a size pack of files under `write.target-file-size-bytes`
+    /// (512 MiB when that property is absent), excluding the current snapshot.
+    /// The number is not the ceiling. `0` disables the pack. Default on.
+    /// A delete pass rewrites files with deletes at any size.
     #[serde(default = "default_small_file_bytes")]
     pub small_file_bytes: Option<u64>,
     #[serde(default = "default_layout_rate")]
@@ -318,6 +330,7 @@ impl Default for OptimizeSection {
             min_files_with_deletes: default_opt_min_files(),
             min_delete_files: default_opt_min_files(),
             max_files_per_pass: default_opt_max_files(),
+            max_bytes_per_pass: default_max_bytes_per_pass(),
             small_file_bytes: Some(32 << 20),
             layout_scan_rate: default_layout_rate(),
             backoff_conflicts: default_backoff(),
@@ -347,10 +360,12 @@ impl OptimizeSection {
             min_files_with_deletes: self.min_files_with_deletes,
             min_delete_files: self.min_delete_files,
             max_files_per_pass: self.max_files_per_pass.max(1),
+            max_bytes_per_pass: self.max_bytes_per_pass.filter(|n| *n > 0),
             small_file_bytes: self.small_file_bytes.filter(|n| *n > 0),
             layout_scan_rate: self.layout_scan_rate,
             backoff_conflicts: self.backoff_conflicts,
             rewrite_manifests_plan_us: self.rewrite_manifests_plan_us,
+            maintain_manifest_rewrite: false,
         }
     }
 }
@@ -982,6 +997,9 @@ impl ServerConfig {
             }
             self.server.optimize.max_files_per_pass = n as usize;
         }
+        if let Some(bytes) = env_u64("ICEBERG_OPTIMIZE_MAX_BYTES")? {
+            self.server.optimize.max_bytes_per_pass = Some(bytes);
+        }
         if let Some(depth) = env_u64("ICEBERG_INDEX_RING_DEPTH")? {
             if depth == 0 || depth > MAX_INDEX_RING_DEPTH as u64 {
                 return Err(invalid(format!("ICEBERG_INDEX_RING_DEPTH must be between 1 and {MAX_INDEX_RING_DEPTH}")));
@@ -1274,6 +1292,11 @@ tables:
         assert!(!cfg.server.optimize.enabled);
         assert_eq!(cfg.server.log_level, LogLevel::Info);
         assert_eq!(cfg.server.optimize.max_files_per_pass, 8);
+        assert_eq!(cfg.server.optimize.max_bytes_per_pass, Some(crate::optimize::DEFAULT_MAX_BYTES_PER_PASS));
+        assert_eq!(
+            cfg.server.optimize.policy().max_bytes_per_pass,
+            Some(crate::optimize::DEFAULT_MAX_BYTES_PER_PASS)
+        );
         assert_eq!(cfg.server.optimize.min_delete_files, 8);
         assert!(!cfg.server.optimize.auto_index);
         assert_eq!(cfg.server.optimize.max_auto_indexes, 2);
@@ -1437,6 +1460,11 @@ tables:
         assert_eq!(cfg.server.optimize.cooldown_ms, 300_000);
         assert_eq!(cfg.server.optimize.max_files_per_pass, 4);
         assert_eq!(cfg.server.optimize.small_file_bytes, Some(0));
+        assert_eq!(cfg.server.optimize.policy().small_file_bytes, None);
+        assert_eq!(
+            cfg.server.optimize.policy().max_bytes_per_pass,
+            Some(crate::optimize::DEFAULT_MAX_BYTES_PER_PASS)
+        );
         assert_eq!(cfg.server.optimize.expire_interval_ms, 1_800_000);
         assert_eq!(cfg.server.optimize.expire_max_age_ms, Some(7_200_000));
         assert_eq!(cfg.server.optimize.expire_retain_last, Some(100));

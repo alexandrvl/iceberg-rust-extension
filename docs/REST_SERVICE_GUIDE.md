@@ -119,8 +119,8 @@ Auth and `allow_mode_override` are decided per request.
 Background data compaction (`server.optimize`) is off unless `enabled: true`. It inspects
 file and delete counts (and recent `/query` `layout_scan` rate) **without** the write lock.
 When a compact or refresh is due, it takes the per-table lock for plan + rewrite + commit
-(at most `max_files_per_pass` data files of **one partition**). Skip ticks do not block ingest.
-`rewrite_manifests_plan_us` packs a long manifest list when cold `plan_us` is high.
+(at most `max_files_per_pass` data files and `max_bytes_per_pass` input bytes, of **one partition**; a delete pass includes a file of any size, and a size pack takes files under `write.target-file-size-bytes` except those added by the current snapshot). Skip ticks do not block ingest.
+`rewrite_manifests_plan_us` packs a long manifest list when cold `plan_us` is high. A maintain-role tick also rewrites when the list is longer than 50, as its own commit. A maintain role that is not the soak sets `expire_interval_ms`, `orphan_max_age_ms` to 3 days, and retention longer than the longest reader; indexes are refreshed before expiry. The soak keeps its 2-hour settings.
 `expire_interval_ms` (default 0) refreshes indexes, expires old snapshots, and on local
 storage deletes orphans. Query replicas that share the writer YAML must set
 `ICEBERG_OPTIMIZE=false` and `ICEBERG_EXPIRE=false`. `/write` and `/query` JSON do not

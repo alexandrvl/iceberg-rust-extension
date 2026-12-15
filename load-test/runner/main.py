@@ -450,51 +450,22 @@ async def main_async():
         refresh_info = await verifier.refresh_indexes(session)
         print(f"Index refresh result: {refresh_info}")
 
-        print("Revalidating secondary index health and synchronization...")
-        wait_sec = 600.0 if dynamic_indexes else 0.0
         sample_records = oracle.get_sample_records()
-        if dynamic_indexes:
-            print("DYNAMIC_INDEXES: waiting up to 600s for auto_interval_id (compact-first ticks Skip first)...")
-        index_health = await verifier.verify_indexes_health(
-            session,
-            dynamic_indexes=dynamic_indexes,
-            wait_sec=wait_sec,
-            sample_keys=list(sample_records.keys()),
-        )
-        index_badge = "✅" if index_health["pass"] else "❌"
-        print(f"  {index_badge} Secondary indexes health: {index_health}")
-
-        # 4. Trino Invariant Checks (including zero 15-minute interval gaps)
-        print("Validating data integrity and 15-minute interval contiguity in Trino SQL...")
         expected_metrics = oracle.get_expected_metrics()
-        trino_invariants = verifier.run_trino_invariants(expected_metrics)
-        for name, res in trino_invariants.items():
-            badge = "✅" if res["pass"] else "❌"
-            print(f"  {badge} {name}: expected={res['expected']}, actual={res['actual']}")
-
-        # 5. Cross-engine validation
-        print("Cross-validating point lookups (REST covering index vs Trino SQL)...")
-        cross_validation = await verifier.cross_validate_lookups(session, sample_records, max_samples=200)
-        badge = "✅" if cross_validation["pass"] else "❌"
-        print(f"  {badge} Cross-engine verification: {cross_validation}")
+        verification = await verifier.verify(
+            session,
+            expected_metrics=expected_metrics,
+            sample_records=sample_records,
+            dynamic_indexes=dynamic_indexes,
+        )
+        trino_invariants = verification["trino_invariants"]
+        cross_validation = verification["cross_validation"]
+        index_health = verification["index_health"]
+        all_passed = verification["passed"]
 
         # 6. Generate Markdown Report
         reporter = ReportGenerator(reports_dir)
         latency_stats = oracle.get_latency_stats()
-        # Terminal write failures (duplicate_key, commit_unknown, lost response, etc.) must
-        # fail the soak even when Trino row counts happen to look right.
-        write_path_ok = expected_metrics.get("failed_write_requests", 0) == 0
-        if not write_path_ok:
-            print(
-                f"❌ Terminal write failures: failed_write_requests="
-                f"{expected_metrics.get('failed_write_requests')}"
-            )
-        all_passed = (
-            write_path_ok
-            and index_health.get("pass", False)
-            and all(check.get("pass", False) for check in trino_invariants.values())
-            and cross_validation.get("pass", False)
-        )
         verdict = "PASSED" if all_passed else "FAILED"
         report_file = reporter.generate(
             config=config,

@@ -5,7 +5,8 @@
 table:
   namespace: metering
   name: meter_readings
-  format_version: 2
+  # New tables only. Init does not upgrade a table that already has a v2 snapshot.
+  format_version: 3
   schema:
     - { name: surrogate_key, type: string, required: true }
     - { name: interval_id, type: string, required: true }

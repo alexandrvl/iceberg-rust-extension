@@ -77,10 +77,41 @@ pub struct IndexCompaction {
     pub committed: bool,
 }
 
-/// `Some(limit)` skips files that are already at least `limit` bytes, unless the caller
-/// forced that path. `None` rewrites every file with deletes.
-fn under_rewrite_limit(file_size: u64, limit: Option<u64>) -> bool {
-    limit.is_none_or(|lim| file_size < lim)
+/// How many leading files stay strictly under `target`. A file at the target is
+/// not an input. The running sum stops before the next file would pass it.
+fn take_under_target(sizes: impl IntoIterator<Item = u64>, target: u64) -> usize {
+    if target == 0 {
+        return 0;
+    }
+    let mut used = 0u64;
+    let mut n = 0usize;
+    for size in sizes {
+        if size >= target || (n > 0 && used.saturating_add(size) > target) {
+            break;
+        }
+        used = used.saturating_add(size);
+        n += 1;
+    }
+    n
+}
+
+/// How many leading files fit in `max_bytes`. `None` and `Some(0)` are no cap.
+/// The first file is kept even when it is larger than the cap, so one oversized
+/// file with deletes is still rewritten.
+fn take_within_bytes(sizes: impl IntoIterator<Item = u64>, max_bytes: Option<u64>) -> usize {
+    let Some(cap) = max_bytes.filter(|n| *n > 0) else {
+        return sizes.into_iter().count();
+    };
+    let mut used = 0u64;
+    let mut n = 0usize;
+    for size in sizes {
+        if n > 0 && used.saturating_add(size) > cap {
+            break;
+        }
+        used = used.saturating_add(size);
+        n += 1;
+    }
+    n
 }
 
 /// How [`DataCompactionOptions::max_files`] picks among eligible files.
@@ -98,10 +129,16 @@ pub enum RewriteOrder {
 pub struct DataCompactionOptions {
     /// Rewrite files that have position deletes / DVs / equality deletes.
     pub rewrite_files_with_deletes: bool,
-    /// Also rewrite files smaller than this (only when at least two are found).
+    /// `Some` turns on a size pack. The cutoff is the table's `write.target-file-size-bytes`
+    /// (512 MiB when the property is absent), not this number. `None` disables the pack.
+    /// Files added by the current snapshot are not inputs. A group stops before the next
+    /// file would pass the target.
     pub small_file_bytes: Option<u64>,
     /// Cap files rewritten in this commit. `None` rewrites every eligible file.
     pub max_files: Option<usize>,
+    /// Cap input bytes in this commit. `None` and `Some(0)` are no cap.
+    /// The first eligible file is kept even when it is larger than the cap.
+    pub max_bytes: Option<u64>,
     /// Order used when [`Self::max_files`] truncates the eligible set.
     pub rewrite_order: RewriteOrder,
     /// Always include these data-file paths (a dominant file with no page index).
@@ -114,6 +151,7 @@ impl Default for DataCompactionOptions {
             rewrite_files_with_deletes: true,
             small_file_bytes: None,
             max_files: None,
+            max_bytes: None,
             rewrite_order: RewriteOrder::DeletesDesc,
             force_paths: Vec::new(),
         }
@@ -131,6 +169,8 @@ pub struct DataCompaction {
     /// Index entries written for the new files (pointer remap), over all synced indexes.
     pub index_entries: u64,
     pub snapshot_id: Option<i64>,
+    /// The new data file was built by copying Parquet columns. Deletes stay on the decode path.
+    pub zero_copy: bool,
 }
 
 /// Result of [`Maintenance::rewrite_manifests`].
@@ -638,21 +678,26 @@ impl Maintenance {
                     .insert(t.data_file_path().to_string());
             }
         }
+        let target = crate::arrow_util::target_file_size_bytes(&table, None);
+        let current_seq = current.sequence_number();
         let force: HashSet<&str> = opts.force_paths.iter().map(String::as_str).collect();
         let mut chosen: Vec<FileScanTask> = Vec::new();
         let mut small: Vec<FileScanTask> = Vec::new();
         for t in tasks {
             if force.contains(t.data_file_path()) {
                 chosen.push(t);
-            } else if opts.rewrite_files_with_deletes && !t.deletes().is_empty() && under_rewrite_limit(t.file_size_in_bytes(), opts.small_file_bytes) {
-                // A background pass that also bin-packs small files leaves the already
-                // compacted large file alone, deletes on it included. Rewriting it every
-                // tick is what made each pass grow with the table.
+            } else if opts.rewrite_files_with_deletes && !t.deletes().is_empty() {
+                // Size does not gate a delete pass. The file this pass writes has no
+                // deletes, so the next tick does not select it.
                 chosen.push(t);
-            } else if opts.small_file_bytes.is_some_and(|lim| t.file_size_in_bytes() < lim) {
+            } else if opts.small_file_bytes.is_some() && t.file_size_in_bytes() < target && t.data_sequence_number() != Some(current_seq) {
+                // Size pack: strictly under the target, and not a file this snapshot just added.
                 small.push(t);
             }
         }
+        small.sort_by_key(|t| t.file_size_in_bytes());
+        let fit = take_under_target(small.iter().map(|t| t.file_size_in_bytes()), target);
+        small.truncate(fit);
         if small.len() >= 2 || (!small.is_empty() && !chosen.is_empty()) {
             chosen.append(&mut small);
         }
@@ -674,6 +719,8 @@ impl Maintenance {
             }
         }
         chosen = keep_one_partition(chosen, opts.max_files, !opts.force_paths.is_empty(), opts.rewrite_order);
+        let keep = take_within_bytes(chosen.iter().map(|t| t.file_size_in_bytes()), opts.max_bytes);
+        chosen.truncate(keep);
         // Removing a file requires reading all of it: refuse split tasks (byte ranges)
         // instead of silently losing the rows outside the planned range.
         if let Some(t) = chosen.iter().find(|t| t.start() != 0 || t.length() != t.file_size_in_bytes()) {
@@ -686,6 +733,45 @@ impl Maintenance {
         chosen.retain(|t| seen.insert(t.data_file_path().to_string()));
         if chosen.is_empty() {
             return Ok(DataCompaction::default());
+        }
+
+        if chosen.iter().all(|t| t.deletes().is_empty())
+            && let Some(packed) = crate::splice::try_pack(&table, &chosen).await?
+        {
+            let removed_files: Vec<String> = chosen.iter().map(|t| t.data_file_path().to_string()).collect();
+            let rows = packed.rows;
+            let new_files = vec![packed.file];
+            let mut snap = SnapshotBuilder::new(&table);
+            let snapshot_id = snap.snapshot_id();
+            snap.remove_data_files(removed_files)
+                .add_data_files(packed.spec_id, new_files.clone())
+                .set_summary_property("ext.data.compaction", "true");
+            let indexes = registry::list_indexes(table.metadata())?;
+            let index_entries = commit_with_indexes(
+                self.catalog.as_ref(),
+                self.committer.as_ref(),
+                &table,
+                IndexSync::At(current.snapshot_id()),
+                &indexes,
+                snap,
+                &new_files,
+                None,
+                self.index_ring_depth,
+                Some(crate::mutate::PointerRemap {
+                    offsets: &packed.offsets,
+                    new_path: new_files[0].file_path(),
+                }),
+            )
+            .await?;
+            return Ok(DataCompaction {
+                files_removed: chosen.len(),
+                files_added: new_files.len(),
+                delete_files_removed: 0,
+                rows,
+                index_entries,
+                snapshot_id: Some(snapshot_id),
+                zero_copy: true,
+            });
         }
 
         let expected_live = path_scoped_live_rows(&table, &chosen).await?;
@@ -729,8 +815,9 @@ impl Maintenance {
         let new_files = if batches.is_empty() {
             vec![]
         } else {
+            // Decode path only. Zero-copy packs copy the source codec and do not re-encode.
             let parquet_cfg = self.parquet_configs.get(base);
-            write_data_files_with_config(&table, batches, true, None, parquet_cfg).await?
+            write_data_files_with_config(&table, batches, true, None, parquet_cfg, true).await?
         };
 
         let mut snap = SnapshotBuilder::new(&table);
@@ -750,6 +837,7 @@ impl Maintenance {
             &new_files,
             None,
             self.index_ring_depth,
+            None,
         )
         .await?;
         Ok(DataCompaction {
@@ -759,6 +847,7 @@ impl Maintenance {
             rows,
             index_entries,
             snapshot_id: Some(snapshot_id),
+            zero_copy: false,
         })
     }
 
@@ -1442,11 +1531,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_compacted_file_is_left_for_the_next_pass() {
-        assert!(under_rewrite_limit(100, None));
-        assert!(under_rewrite_limit(31, Some(32)));
-        assert!(!under_rewrite_limit(32, Some(32)));
-        assert!(!under_rewrite_limit(340_000_000, Some(32 << 20)));
+    fn byte_cap_keeps_the_first_file_and_stops_before_the_next() {
+        assert_eq!(take_within_bytes([100, 50, 50], None), 3);
+        assert_eq!(take_within_bytes([100, 50, 50], Some(0)), 3);
+        assert_eq!(take_within_bytes([100, 50, 50], Some(120)), 1);
+        assert_eq!(take_within_bytes([100, 50, 50], Some(150)), 2);
+        assert_eq!(take_within_bytes([400_000_000], Some(32 << 20)), 1);
+        assert_eq!(take_within_bytes(std::iter::empty(), Some(10)), 0);
+    }
+
+    #[test]
+    fn size_pack_stops_before_the_group_passes_the_target() {
+        assert_eq!(take_under_target([10_000, 10_000, 10_000], 25_000), 2);
+        assert_eq!(take_under_target([25_000, 1], 25_000), 0);
+        assert_eq!(take_under_target([10_000, 10_000], 20_000), 2);
+        assert_eq!(take_under_target([10_000, 10_001], 20_000), 1);
+        assert_eq!(take_under_target([10_000], 0), 0);
     }
 
     #[test]

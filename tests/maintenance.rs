@@ -22,9 +22,11 @@ use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent
 use iceberg_index_ext::commit::{CatalogSwapCommitter, TableChange, TableCommitter};
 use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
 use iceberg_index_ext::{
-    CreateIndexOptions, DataCompactionOptions, ExpireOptions, IndexManager, IndexedQuery, Maintenance, ManifestRewrite, OptimizePolicy, PartitionStrategy,
-    RefreshOutcome, RowMutator, Selection, WriteMode, decide, inspect_table,
+    CreateIndexOptions, DataCompactionOptions, ExpireOptions, FlightWindow, IndexManager, IndexedQuery, Maintenance, ManifestRewrite, OptimizeAction,
+    OptimizePolicy, PartitionStrategy, RefreshOutcome, RowMutator, Selection, WriteMode, decide, inspect_table,
 };
+use parquet::basic::Compression;
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
 struct Env {
@@ -350,6 +352,7 @@ async fn lagging_index_survives_compaction() {
 async fn small_file_compaction() {
     let env = setup(FormatVersion::V3).await;
     append(&env, 0..400, 100).await;
+    close_snapshot(&env).await;
     create_idx(&env).await;
     let c = maint(&env)
         .compact_data_files(
@@ -573,6 +576,12 @@ async fn expire_snapshots_keeps_indexes_usable() {
         .await
         .unwrap();
     assert!(o.base_expired >= 2, "{o:?}");
+    assert!(
+        o.refreshed
+            .iter()
+            .any(|(name, outcome)| name == "idx_email" && !matches!(outcome, RefreshOutcome::UpToDate)),
+        "expire refreshes the lagging index first: {o:?}"
+    );
     let table = env.catalog.load_table(&env.ident).await.unwrap();
     assert_eq!(table.metadata().snapshots().count(), 1);
     check_all(&env).await;
@@ -737,6 +746,32 @@ async fn set_prop(env: &Env, ident: &TableIdent, k: String, v: String) {
     tx.commit(env.catalog.as_ref()).await.unwrap();
 }
 
+/// Commit a snapshot that adds no surviving data file, so earlier files are no longer
+/// "added by the current snapshot". A property update does not create a snapshot.
+async fn close_snapshot(env: &Env) {
+    let before = file_sizes(env).await;
+    append(env, 900_000..900_001, 1).await;
+    let added: Vec<String> = file_sizes(env).await.into_keys().filter(|path| !before.contains_key(path)).collect();
+    assert_eq!(added.len(), 1, "close_snapshot marker file: {added:?}");
+    mutator(env)
+        .delete(&env.ident, Selection::All, Some(id_filter(|id| id == 900_000)))
+        .await
+        .unwrap();
+    let removed = maint(env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                rewrite_files_with_deletes: false,
+                small_file_bytes: None,
+                force_paths: added,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!((removed.files_removed, removed.files_added), (1, 0), "marker file must not remain: {removed:?}");
+}
+
 /// An append-only index with a bucket over 8 files is rewritten even though every entry is live.
 #[tokio::test]
 async fn live_bucket_over_file_limit_is_rewritten() {
@@ -853,6 +888,7 @@ async fn compact_data_files_does_not_starve_pure_small_files(version: FormatVers
         .unwrap();
     // 4 pure small files without deletes
     append(&env, 4000..8000, 1000).await;
+    close_snapshot(&env).await;
 
     assert_eq!(data_files(&env).await, 8);
     assert_eq!(files_with_deletes(&env).await, 4);
@@ -916,6 +952,7 @@ async fn compact_data_files_does_not_starve_pure_small_files_v3() {
 async fn compact_data_files_writes_offset_index(version: FormatVersion) {
     let env = setup(version).await;
     append(&env, 0..400, 100).await;
+    close_snapshot(&env).await;
     create_idx(&env).await;
     let c = maint(&env)
         .compact_data_files(
@@ -1010,6 +1047,18 @@ async fn layout_scan_rewrite_restores_point_read_v2() {
 #[tokio::test]
 async fn layout_scan_rewrite_restores_point_read_v3() {
     layout_scan_rewrite_restores_point_read(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn open_partition_is_the_greatest_source_bound() {
+    let env = setup_partitioned(FormatVersion::V2).await;
+    append_row(&env, 1, "a@example.com").await;
+    append_row(&env, 2, "m@example.com").await;
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let health = inspect_table(&table, None).await.unwrap();
+    let open = health.open_partition.expect("partitioned table has an open partition");
+    assert!(open.contains("m@example.com"), "{open}");
+    assert!(!open.contains("a@example.com"), "{open}");
 }
 
 async fn setup_partitioned(version: FormatVersion) -> Env {
@@ -2390,39 +2439,595 @@ async fn aligned_lookup_enforces_partition_predicate_on_same_day_and_catchup_v3(
     aligned_lookup_enforces_partition_predicate_on_same_day_and_catchup(FormatVersion::V3).await;
 }
 
+fn padded_email(i: i64) -> String {
+    let mut s = format!("u{i}@e.com|");
+    s.reserve(2048);
+    while s.len() < 2048 {
+        s.push('x');
+    }
+    s
+}
+
+/// One uncompressed file, large enough to sit above the 32 MiB product threshold.
+async fn append_one_big(env: &Env, n: i64) -> u64 {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let props = WriterProperties::builder().set_compression(Compression::UNCOMPRESSED).build();
+    let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+        ParquetWriterBuilder::new(props, schema),
+        table.file_io().clone(),
+        DefaultLocationGenerator::new(table.metadata()).unwrap(),
+        DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
+    );
+    let mut w = DataFileWriterBuilder::new(rolling).build(None).await.unwrap();
+    let mut start = 0i64;
+    while start < n {
+        let end = (start + 2048).min(n);
+        let ids: Vec<i64> = (start..end).collect();
+        let emails: Vec<String> = ids.iter().copied().map(padded_email).collect();
+        let batch = RecordBatch::try_new(
+            arrow.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids.clone())) as ArrayRef,
+                Arc::new(StringArray::from(emails)),
+                Arc::new(Int64Array::from(ids.iter().map(|i| i * 10).collect::<Vec<_>>())),
+            ],
+        )
+        .unwrap();
+        w.write(batch).await.unwrap();
+        start = end;
+    }
+    let files = w.close().await.unwrap();
+    assert_eq!(files.len(), 1, "padding must stay inside one data file");
+    let tx = Transaction::new(&table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    tasks[0].file_size_in_bytes()
+}
+
+async fn large_file_with_deletes_is_rewritten(version: FormatVersion) {
+    let env = setup(version).await;
+    let size = append_one_big(&env, 18_000).await;
+    assert!(size > 32 << 20, "data file is {size} bytes; the 32 MiB threshold must not hide it");
+    create_idx(&env).await;
+    mutator(&env).delete(&env.ident, Selection::All, Some(id_filter(|id| id == 0))).await.unwrap();
+    let before = scan_rows(&env, None).await;
+    assert_eq!(before.len(), 17_999);
+
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let health = inspect_table(&table, Some(32 << 20)).await.unwrap();
+    assert_eq!(health.files_with_deletes, 1, "{health:?}");
+    assert_eq!(health.delete_files, 1, "{health:?}");
+    // 37 MiB is under the 512 MiB target and the delete snapshot did not add the file,
+    // so it is also a size-pack candidate. Deletes still win the decision.
+    assert_eq!(health.small_files, 1, "{health:?}");
+    assert!(health.dominant_has_offset_index, "layout rewrite must not preempt this delete pass: {health:?}");
+    let policy = OptimizePolicy {
+        min_files_with_deletes: 1,
+        min_delete_files: 1,
+        small_file_bytes: Some(32 << 20),
+        ..Default::default()
+    };
+    match decide(&health, &policy, &FlightWindow::default()) {
+        OptimizeAction::CompactData(opts) => {
+            assert!(opts.rewrite_files_with_deletes);
+            assert_eq!(opts.small_file_bytes, None);
+            assert_eq!(opts.rewrite_order, iceberg_index_ext::RewriteOrder::DeletesDesc);
+        }
+        other => panic!("delete pass expected, got {other:?}"),
+    }
+
+    // The product threshold is still set on the call. It must not exclude this file.
+    let opts = DataCompactionOptions {
+        rewrite_files_with_deletes: true,
+        small_file_bytes: Some(32 << 20),
+        max_bytes: Some(512 << 20),
+        ..Default::default()
+    };
+    let c = maint(&env).compact_data_files(&env.ident, opts.clone()).await.unwrap();
+    assert_eq!(c.files_removed, 1, "{c:?}");
+    assert!(c.delete_files_removed >= 1, "{c:?}");
+    assert_eq!(scan_rows(&env, None).await, before);
+    let key = padded_email(7);
+    let (got, stats) = lookup_rows(&env, &[key.as_str()]).await;
+    assert_eq!(got, scan_rows(&env, Some(&[key.as_str()])).await);
+    assert!(stats.used_index, "{stats:?}");
+
+    let again = maint(&env).compact_data_files(&env.ident, opts).await.unwrap();
+    assert_eq!(again.files_removed, 0, "rewritten file has no deletes and must be skipped: {again:?}");
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let after = inspect_table(&table, Some(32 << 20)).await.unwrap();
+    assert_eq!(after.files_with_deletes, 0, "{after:?}");
+    assert!(after.small_files < 2, "{after:?}");
+    assert_eq!(decide(&after, &policy, &FlightWindow::default()), OptimizeAction::Skip);
+}
+
 #[tokio::test]
-async fn inspect_table_skips_large_files_with_deletes_matching_compaction() {
+async fn large_file_with_deletes_is_rewritten_v2() {
+    large_file_with_deletes_is_rewritten(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn large_file_with_deletes_is_rewritten_v3() {
+    large_file_with_deletes_is_rewritten(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn small_file_bytes_zero_does_not_size_pack() {
     let env = setup(FormatVersion::V3).await;
-    append(&env, 0..100, 100).await;
-    mutator(&env)
-        .delete(
+    append(&env, 0..200, 100).await;
+    assert_eq!(data_files(&env).await, 2);
+    let c = maint(&env)
+        .compact_data_files(
             &env.ident,
-            Selection::All,
-            Some(Arc::new(|b: &RecordBatch| {
-                let id = b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().clone();
-                Ok((0..b.num_rows()).map(|i| Some(id.value(i) == 5)).collect::<BooleanArray>())
-            })),
+            DataCompactionOptions {
+                rewrite_files_with_deletes: false,
+                small_file_bytes: None,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
+    assert_eq!(c.files_removed, 0, "{c:?}");
+    assert_eq!(data_files(&env).await, 2);
+    close_snapshot(&env).await;
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let health = inspect_table(&table, Some(32 << 20)).await.unwrap();
+    assert!(health.small_files >= 2, "{health:?}");
+    assert_eq!(health.files_with_deletes, 0, "{health:?}");
+    let policy = OptimizePolicy {
+        small_file_bytes: None,
+        ..Default::default()
+    };
+    assert_eq!(decide(&health, &policy, &FlightWindow::default()), OptimizeAction::Skip);
+}
+
+async fn byte_cap_rewrites_one_oversized_group(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..300, 100).await;
+    create_idx(&env).await;
+    mutator(&env)
+        .delete(&env.ident, Selection::All, Some(id_filter(|id| id % 100 == 0)))
+        .await
+        .unwrap();
+    assert_eq!(files_with_deletes(&env).await, 3);
+    let before = scan_rows(&env, None).await;
+    let c = maint(&env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                max_bytes: Some(1),
+                max_files: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(c.files_removed, 1, "{c:?}");
+    assert_eq!(scan_rows(&env, None).await, before);
+    assert_eq!(files_with_deletes(&env).await, 2);
+    check_all(&env).await;
+}
+
+#[tokio::test]
+async fn byte_cap_rewrites_one_oversized_group_v2() {
+    byte_cap_rewrites_one_oversized_group(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn byte_cap_rewrites_one_oversized_group_v3() {
+    byte_cap_rewrites_one_oversized_group(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn inspect_table_counts_deletes_on_files_above_the_size_threshold() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..100, 100).await;
+    mutator(&env).delete(&env.ident, Selection::All, Some(id_filter(|id| id == 5))).await.unwrap();
     let table = env.catalog.load_table(&env.ident).await.unwrap();
     let unfiltered = inspect_table(&table, None).await.unwrap();
     assert_eq!(unfiltered.files_with_deletes, 1);
     assert_eq!(unfiltered.delete_files, 1);
 
-    // With `small_file_bytes = Some(1)`, the file is >= limit and would be skipped by
-    // `compact_data_files`, so `inspect_table` must not count it and `decide` must return Skip.
     let limited = inspect_table(&table, Some(1)).await.unwrap();
-    assert_eq!(limited.files_with_deletes, 0);
-    assert_eq!(limited.delete_files, 0);
-    let policy = iceberg_index_ext::OptimizePolicy {
+    assert_eq!(limited.files_with_deletes, 1);
+    assert_eq!(limited.delete_files, 1);
+    // `Some` enables the pack. The cutoff is the table target, not 1 byte, and the
+    // delete snapshot did not add this file.
+    assert_eq!(limited.small_files, 1);
+    let policy = OptimizePolicy {
         min_files_with_deletes: 1,
         min_delete_files: 1,
         small_file_bytes: Some(1),
         ..Default::default()
     };
-    assert_eq!(
-        decide(&limited, &policy, &iceberg_index_ext::FlightWindow::default()),
-        iceberg_index_ext::OptimizeAction::Skip
+    match decide(&limited, &policy, &FlightWindow::default()) {
+        OptimizeAction::CompactData(opts) => {
+            assert!(opts.rewrite_files_with_deletes);
+            assert_eq!(opts.small_file_bytes, None);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn file_sizes(env: &Env) -> HashMap<String, u64> {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut out = HashMap::new();
+    for t in tasks {
+        out.insert(t.data_file_path().to_string(), t.file_size_in_bytes());
+    }
+    out
+}
+
+/// One commit, one uncompressed file per row, so each file's size is the payload plus a footer.
+async fn append_separate_files(env: &Env, rows: &[(i64, &str)]) {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let props = WriterProperties::builder().set_compression(Compression::UNCOMPRESSED).build();
+    let mut files = vec![];
+    for (id, email) in rows {
+        let rolling = RollingFileWriterBuilder::new(
+            ParquetWriterBuilder::new(props.clone(), schema.clone()),
+            512 << 20,
+            table.file_io().clone(),
+            DefaultLocationGenerator::new(table.metadata()).unwrap(),
+            DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
+        );
+        let mut w = DataFileWriterBuilder::new(rolling).build(None).await.unwrap();
+        let batch = RecordBatch::try_new(
+            arrow.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![*id])) as ArrayRef,
+                Arc::new(StringArray::from(vec![(*email).to_string()])),
+                Arc::new(Int64Array::from(vec![*id * 10])),
+            ],
+        )
+        .unwrap();
+        w.write(batch).await.unwrap();
+        files.extend(w.close().await.unwrap());
+    }
+    let tx = Transaction::new(&table);
+    let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+    tx.commit(env.catalog.as_ref()).await.unwrap();
+}
+
+async fn size_pack_stops_at_the_target_and_skips_the_current_snapshot(version: FormatVersion) {
+    let env = setup(version).await;
+    let a = "a".repeat(8_000);
+    let b = "b".repeat(8_000);
+    let c = "c".repeat(8_000);
+    let big = "d".repeat(40_000);
+    append_separate_files(&env, &[(1, a.as_str()), (2, b.as_str()), (3, c.as_str()), (4, big.as_str())]).await;
+    let before = file_sizes(&env).await;
+    assert_eq!(before.len(), 4, "{before:?}");
+    let mut ordered: Vec<(String, u64)> = before.iter().map(|(p, s)| (p.clone(), *s)).collect();
+    ordered.sort_by_key(|(_, size)| *size);
+    let target = ordered[0].1 + ordered[1].1;
+    assert!(ordered[3].1 >= target, "largest file must sit at or above the target: {ordered:?}");
+    set_prop(
+        &env,
+        &env.ident,
+        iceberg::spec::TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES.into(),
+        target.to_string(),
+    )
+    .await;
+
+    let current_email = "now@example.com";
+    append_separate_files(&env, &[(5, current_email)]).await;
+    let current_paths: Vec<String> = file_sizes(&env).await.keys().filter(|p| !before.contains_key(*p)).cloned().collect();
+    assert_eq!(current_paths.len(), 1, "{current_paths:?}");
+    create_idx(&env).await;
+
+    let stats = maint(&env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                rewrite_files_with_deletes: false,
+                small_file_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!((stats.files_removed, stats.files_added), (2, 1), "{stats:?}");
+
+    let after = file_sizes(&env).await;
+    assert!(after.contains_key(&ordered[3].0), "a file at or above the target is not an input");
+    assert!(after.contains_key(&current_paths[0]), "a file added by the current snapshot is not an input");
+    let small_left = ordered.iter().take(3).filter(|(path, _)| after.contains_key(path)).count();
+    assert_eq!(small_left, 1, "the group stops before the next file passes the target: {after:?}");
+    let packed: Vec<u64> = after
+        .iter()
+        .filter(|(path, _)| !before.contains_key(*path) && *path != &current_paths[0])
+        .map(|(_, size)| *size)
+        .collect();
+    assert_eq!(packed.len(), 1, "{after:?}");
+    assert!(packed[0] <= target, "packed file is {} bytes, target is {target}", packed[0]);
+
+    let (got, lookup) = lookup_rows(&env, &[a.as_str()]).await;
+    assert_eq!(got, scan_rows(&env, Some(&[a.as_str()])).await);
+    assert!(lookup.used_index, "{lookup:?}");
+    let (got, _) = lookup_rows(&env, &[current_email]).await;
+    assert_eq!(got, scan_rows(&env, Some(&[current_email])).await);
+}
+
+#[tokio::test]
+async fn size_pack_stops_at_the_target_and_skips_the_current_snapshot_v2() {
+    size_pack_stops_at_the_target_and_skips_the_current_snapshot(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn size_pack_stops_at_the_target_and_skips_the_current_snapshot_v3() {
+    size_pack_stops_at_the_target_and_skips_the_current_snapshot(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn writer_uses_target_property_unless_overridden() {
+    let open = setup(FormatVersion::V3).await;
+    let short = id_batch(&open, &[(1, "left", 10), (2, "right", 20)]).await;
+    // One batch is never split. Two small batches and no property stay in the 512 MiB default.
+    let left = short.slice(0, 1);
+    let right = short.slice(1, 1);
+    mutator(&open)
+        .write_rows(&open.ident, WriteMode::Append, None, vec![left, right])
+        .await
+        .unwrap();
+    assert_eq!(data_files(&open).await, 1);
+
+    let rolled = setup(FormatVersion::V3).await;
+    set_prop(
+        &rolled,
+        &rolled.ident,
+        iceberg_index_ext::arrow_util::PROP_PARQUET_COMPRESSION_CODEC.into(),
+        "uncompressed".into(),
+    )
+    .await;
+    set_prop(
+        &rolled,
+        &rolled.ident,
+        iceberg::spec::TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES.into(),
+        "2048".into(),
+    )
+    .await;
+    let wide = "w".repeat(4_000);
+    let b1 = id_batch(&rolled, &[(1, wide.as_str(), 10)]).await;
+    let b2 = id_batch(&rolled, &[(2, wide.as_str(), 20)]).await;
+    mutator(&rolled).write_rows(&rolled.ident, WriteMode::Append, None, vec![b1, b2]).await.unwrap();
+    assert_eq!(data_files(&rolled).await, 2);
+
+    let held = setup(FormatVersion::V3).await;
+    set_prop(
+        &held,
+        &held.ident,
+        iceberg::spec::TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES.into(),
+        "2048".into(),
+    )
+    .await;
+    let b1 = id_batch(&held, &[(1, wide.as_str(), 10)]).await;
+    let b2 = id_batch(&held, &[(2, wide.as_str(), 20)]).await;
+    mutator(&held)
+        .with_target_file_size(Some(512 << 20))
+        .write_rows(&held.ident, WriteMode::Append, None, vec![b1, b2])
+        .await
+        .unwrap();
+    assert_eq!(data_files(&held).await, 1);
+}
+
+async fn zero_copy_pack_matches_scan_and_stamps_the_new_sequence(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..400, 100).await;
+    close_snapshot(&env).await;
+    create_idx(&env).await;
+    let stats = maint(&env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                rewrite_files_with_deletes: false,
+                small_file_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(stats.zero_copy, "{stats:?}");
+    assert_eq!((stats.files_removed, stats.files_added), (4, 1), "{stats:?}");
+    assert_eq!(stats.index_entries, 400, "{stats:?}");
+    let (got, lookup) = lookup_rows(&env, &["user8@example.com"]).await;
+    assert_eq!(got, scan_rows(&env, Some(&["user8@example.com"])).await);
+    assert!(lookup.used_index, "{lookup:?}");
+    assert!(!lookup.layout_scan, "{lookup:?}");
+    check_all(&env).await;
+
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<_> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    assert_eq!(tasks.len(), 1, "the pack is one file");
+    let bytes = table
+        .file_io()
+        .new_input(tasks[0].data_file_path())
+        .unwrap()
+        .reader()
+        .await
+        .unwrap()
+        .read(0..tasks[0].file_size_in_bytes())
+        .await
+        .unwrap();
+    let meta = ParquetMetaDataReader::new()
+        .with_offset_index_policy(PageIndexPolicy::Required)
+        .parse_and_finish(&bytes)
+        .unwrap();
+    assert!(meta.offset_index().is_some());
+    let seq = table.metadata().current_snapshot().unwrap().sequence_number();
+    let stamped = index_sequences(&env, tasks[0].data_file_path()).await;
+    assert_eq!(stamped.len(), 400, "{stamped:?}");
+    assert!(
+        stamped.iter().all(|s| *s == seq),
+        "index rows must use the compaction sequence {seq}, got {stamped:?}"
     );
+}
+
+async fn index_sequences(env: &Env, data_path: &str) -> Vec<i64> {
+    let base = env.catalog.load_table(&env.ident).await.unwrap();
+    let location = base.metadata().location().to_string();
+    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email").unwrap().unwrap();
+    let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
+    let batches: Vec<RecordBatch> = idx.scan().build().unwrap().to_arrow().await.unwrap().try_collect().await.unwrap();
+    let mut out = Vec::new();
+    for batch in batches {
+        let files = batch.column_by_name("file_path").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+        let seqs = batch
+            .column_by_name("data_sequence_number")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            let stored = files.value(i);
+            let resolved = if stored.starts_with('/') || stored.contains("://") {
+                stored.to_string()
+            } else {
+                format!("{}/{}", location.trim_end_matches('/'), stored)
+            };
+            if resolved == data_path {
+                out.push(seqs.value(i));
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn zero_copy_pack_matches_scan_and_stamps_the_new_sequence_v2() {
+    zero_copy_pack_matches_scan_and_stamps_the_new_sequence(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn zero_copy_pack_matches_scan_and_stamps_the_new_sequence_v3() {
+    zero_copy_pack_matches_scan_and_stamps_the_new_sequence(FormatVersion::V3).await;
+}
+
+async fn deletes_stay_on_the_decode_path(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..200, 100).await;
+    create_idx(&env).await;
+    mutator(&env).delete(&env.ident, Selection::All, Some(id_filter(|id| id == 3))).await.unwrap();
+    let before = scan_rows(&env, None).await;
+    let stats = maint(&env).compact_data_files(&env.ident, DataCompactionOptions::default()).await.unwrap();
+    assert!(!stats.zero_copy, "a file with deletes stays on the decode path: {stats:?}");
+    assert!(stats.files_removed >= 1, "{stats:?}");
+    assert_eq!(scan_rows(&env, None).await, before);
+    check_all(&env).await;
+}
+
+#[tokio::test]
+async fn deletes_stay_on_the_decode_path_v2() {
+    deletes_stay_on_the_decode_path(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn deletes_stay_on_the_decode_path_v3() {
+    deletes_stay_on_the_decode_path(FormatVersion::V3).await;
+}
+
+fn zstd_level(props: &WriterProperties) -> i32 {
+    match props.compression(&parquet::schema::types::ColumnPath::from("id")) {
+        Compression::ZSTD(level) => level.compression_level(),
+        other => panic!("expected zstd, got {other:?}"),
+    }
+}
+
+async fn data_file_codecs(env: &Env) -> HashMap<String, Compression> {
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let tasks: Vec<iceberg::scan::FileScanTask> = table.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
+    let mut out = HashMap::new();
+    for task in tasks {
+        let bytes = table
+            .file_io()
+            .new_input(task.data_file_path())
+            .unwrap()
+            .reader()
+            .await
+            .unwrap()
+            .read(0..task.file_size_in_bytes())
+            .await
+            .unwrap();
+        let meta = ParquetMetaDataReader::new().parse_and_finish(&bytes).unwrap();
+        out.insert(task.data_file_path().to_string(), meta.row_group(0).column(0).compression());
+    }
+    out
+}
+
+async fn append_through_writer(env: &Env, ids: std::ops::Range<i64>) {
+    let owned: Vec<(i64, String, i64)> = ids.map(|id| (id, email(id), id * 10)).collect();
+    let rows: Vec<(i64, &str, i64)> = owned.iter().map(|(id, mail, amount)| (*id, mail.as_str(), *amount)).collect();
+    let batch = id_batch(env, &rows).await;
+    mutator(env).write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+}
+
+/// Parquet stores the codec and not the level. The level assertion is the
+/// [`WriterProperties`] `data_file_writer_properties` builds, which is what the data-file writer uses.
+async fn compaction_encodes_zstd_level_3_ingest_keeps_level_1(version: FormatVersion) {
+    let env = setup(version).await;
+    let bare = env.catalog.load_table(&env.ident).await.unwrap();
+    let unset = iceberg_index_ext::data_file_writer_properties(&bare, None, false, false);
+    assert_eq!(zstd_level(&unset), 1, "an unset compression level is zstd 1");
+
+    set_prop(&env, &env.ident, iceberg_index_ext::PROP_PARQUET_COMPRESSION_CODEC.into(), "zstd".into()).await;
+    set_prop(&env, &env.ident, iceberg_index_ext::PROP_PARQUET_COMPRESSION_LEVEL.into(), "1".into()).await;
+    set_prop(&env, &env.ident, iceberg_index_ext::PROP_PARQUET_PAGE_SIZE_BYTES.into(), "65536".into()).await;
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let ingest = iceberg_index_ext::data_file_writer_properties(&table, None, false, false);
+    let compact = iceberg_index_ext::data_file_writer_properties(&table, None, true, true);
+    assert_eq!(zstd_level(&ingest), 1);
+    assert_eq!(zstd_level(&compact), 3);
+    assert_eq!(ingest.data_page_size_limit(), 65_536);
+    assert_eq!(compact.data_page_size_limit(), 65_536);
+
+    append_through_writer(&env, 0..40).await;
+    append_through_writer(&env, 40..80).await;
+    create_idx(&env).await;
+    let before_paths: HashSet<String> = data_file_codecs(&env).await.into_keys().collect();
+    assert_eq!(before_paths.len(), 2);
+    for codec in data_file_codecs(&env).await.values() {
+        assert!(matches!(codec, Compression::ZSTD(_)), "ingest file codec {codec:?}");
+    }
+
+    mutator(&env).delete(&env.ident, Selection::All, Some(id_filter(|id| id == 3))).await.unwrap();
+    let before = scan_rows(&env, None).await;
+    let stats = maint(&env)
+        .compact_data_files(
+            &env.ident,
+            DataCompactionOptions {
+                small_file_bytes: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!stats.zero_copy, "deletes stay on the encode path: {stats:?}");
+    assert_eq!((stats.files_removed, stats.files_added), (1, 1), "{stats:?}");
+    let after = data_file_codecs(&env).await;
+    let kept: Vec<_> = before_paths.iter().filter(|path| after.contains_key(path.as_str())).collect();
+    let added: Vec<_> = after.keys().filter(|path| !before_paths.contains(path.as_str())).collect();
+    assert_eq!(kept.len(), 1, "the file without deletes stays at the ingest codec: {after:?}");
+    assert_eq!(added.len(), 1, "{after:?}");
+    assert!(matches!(after[kept[0]], Compression::ZSTD(_)));
+    assert!(matches!(after[added[0]], Compression::ZSTD(_)));
+    assert_eq!(scan_rows(&env, None).await, before);
+    check_all(&env).await;
+}
+
+#[tokio::test]
+async fn compaction_encodes_zstd_level_3_ingest_keeps_level_1_v2() {
+    compaction_encodes_zstd_level_3_ingest_keeps_level_1(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn compaction_encodes_zstd_level_3_ingest_keeps_level_1_v3() {
+    compaction_encodes_zstd_level_3_ingest_keeps_level_1(FormatVersion::V3).await;
 }

@@ -209,6 +209,7 @@ services:
     volumes:
       - ./reports:/reports
       - ./config/loadtest.yaml:/app/loadtest.yaml:ro
+      - ./sql/invariants.sql:/app/sql/invariants.sql:ro
 
 volumes:
   seaweedfs-data:

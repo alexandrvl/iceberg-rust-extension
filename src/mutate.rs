@@ -48,7 +48,7 @@ use parquet::arrow::ProjectionMask;
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use serde::{Deserialize, Serialize};
 
-use crate::arrow_util::{ParquetWriterConfig, conform, field_id, to_string_array, writer_properties_for_table_with_config};
+use crate::arrow_util::{ParquetWriterConfig, conform, field_id, to_string_array};
 use crate::commit::{CommitPhase, TableChange, TableCommitter, is_conflict};
 use crate::delete_writer::{FileDeletes, write_deletes_cached};
 use crate::error::{ext, feature, invalid, unexpected, working_set_too_large};
@@ -254,8 +254,8 @@ impl RowMutator {
         self
     }
 
-    /// Override the data-file roll size. `None` keeps Iceberg's 512 MiB default.
-    /// A batch is never split across files.
+    /// Override the data-file roll size. `None` uses `write.target-file-size-bytes`,
+    /// or 512 MiB when that property is absent. A batch is never split across files.
     pub fn with_target_file_size(mut self, bytes: Option<usize>) -> Self {
         self.target_file_size = bytes;
         self
@@ -518,7 +518,7 @@ impl RowMutator {
                     .collect::<Result<Vec<_>>>()?;
                 let written = write_deletes_cached(&table, deletes, &self.cache.dv, row_scratch).await?;
                 let parquet_cfg = self.parquet_configs.get(table.identifier());
-                let new_files = write_data_files_with_config(&table, batches, false, self.target_file_size, parquet_cfg).await?;
+                let new_files = write_data_files_with_config(&table, batches, false, self.target_file_size, parquet_cfg, false).await?;
                 let mut snap = SnapshotBuilder::new(&table);
                 snap.mark_keyed(true);
                 let new_id = snap.snapshot_id();
@@ -535,6 +535,7 @@ impl RowMutator {
                     &new_files,
                     None,
                     self.index_ring_depth,
+                    None,
                 )
                 .await?;
                 Ok(WriteOutcome {
@@ -663,7 +664,7 @@ impl RowMutator {
         }
         out.extend(batches.iter().cloned());
         let parquet_cfg = self.parquet_configs.get(table.identifier());
-        let new_files = write_data_files_with_config(table, out, false, self.target_file_size, parquet_cfg).await?;
+        let new_files = write_data_files_with_config(table, out, false, self.target_file_size, parquet_cfg, false).await?;
         let mut snap = SnapshotBuilder::new(table);
         snap.mark_keyed(true);
         let new_id = snap.snapshot_id();
@@ -680,6 +681,7 @@ impl RowMutator {
             &new_files,
             None,
             self.index_ring_depth,
+            None,
         )
         .await?;
         Ok(WriteOutcome {
@@ -727,6 +729,7 @@ impl RowMutator {
             &files,
             Some(&mut closed),
             self.index_ring_depth,
+            None,
         )
         .await?;
         Ok(WriteOutcome {
@@ -884,6 +887,7 @@ impl RowMutator {
             &files,
             closed.as_mut(),
             self.index_ring_depth,
+            None,
         )
         .await
         .map_err(|mut err| {
@@ -1061,6 +1065,14 @@ fn match_predicate(selection: &Selection) -> Option<Predicate> {
     }
 }
 
+/// Rewrite index pointers for a zero-copy pack. Positions shift by `offsets` and the
+/// sequence number becomes this commit's sequence. The old sequence would survive
+/// `compact_index_dead`, which keeps every row newer than the synced sequence.
+pub(crate) struct PointerRemap<'a> {
+    pub offsets: &'a HashMap<String, i64>,
+    pub new_path: &'a str,
+}
+
 /// Which index definitions a commit advances.
 pub(crate) enum IndexSync {
     /// Definitions already synced to this snapshot.
@@ -1085,8 +1097,9 @@ pub(crate) async fn commit_with_indexes(
     new_files: &[DataFile],
     tapped: Option<&mut ClosedTap>,
     ring_depth: usize,
+    remap: Option<PointerRemap<'_>>,
 ) -> Result<u64> {
-    commit_seeded(catalog, committer, table, sync, indexes, snap, new_files, tapped, ring_depth)
+    commit_seeded(catalog, committer, table, sync, indexes, snap, new_files, tapped, ring_depth, remap)
         .await
         .map_err(|e| e.error)
 }
@@ -1102,6 +1115,7 @@ async fn commit_seeded(
     new_files: &[DataFile],
     mut tapped: Option<&mut ClosedTap>,
     ring_depth: usize,
+    remap: Option<PointerRemap<'_>>,
 ) -> std::result::Result<u64, AttemptErr> {
     let new_seq = snap.sequence_number();
     let new_id = snap.snapshot_id();
@@ -1126,9 +1140,13 @@ async fn commit_seeded(
             crate::manager::ensure_index_v3(catalog, loaded).await
         }))
         .await?;
-        let written = match tapped.as_mut() {
-            Some(closed) => index_from_tap(table.metadata().location(), &advancing, &tables, closed, new_seq, ring_depth).await?,
-            None => index_new_files_all(table, &advancing, &tables, new_files, new_seq, ring_depth).await?,
+        let written = if let Some(remap) = remap {
+            remap_index_pointers(table, &advancing, &tables, remap.offsets, remap.new_path, new_seq, ring_depth).await?
+        } else {
+            match tapped.as_mut() {
+                Some(closed) => index_from_tap(table.metadata().location(), &advancing, &tables, closed, new_seq, ring_depth).await?,
+                None => index_new_files_all(table, &advancing, &tables, new_files, new_seq, ring_depth).await?,
+            }
         };
         tables.into_iter().zip(written).collect::<Vec<_>>()
     };
@@ -1227,40 +1245,40 @@ async fn commit_changes(committer: &dyn TableCommitter, index_changes: Vec<Table
 /// Write rows (table schema) as new data files of `table`.
 #[allow(dead_code)]
 pub(crate) async fn write_data_files(table: &Table, batches: Vec<RecordBatch>) -> Result<Vec<DataFile>> {
-    write_data_files_with_config(table, batches, false, None, None).await
+    write_data_files_with_config(table, batches, false, None, None, false).await
 }
 
 /// Like [`write_data_files`]. `page_index` writes Parquet offset/column indexes so a later
 /// point read can skip pages (compaction must set this; ingest writers keep the default).
 #[allow(dead_code)]
 pub(crate) async fn write_data_files_with(table: &Table, batches: Vec<RecordBatch>, page_index: bool) -> Result<Vec<DataFile>> {
-    write_data_files_with_config(table, batches, page_index, None, None).await
+    write_data_files_with_config(table, batches, page_index, None, None, false).await
 }
 
 /// Like [`write_data_files_with`], optionally applying [`ParquetWriterConfig`] overrides/fallbacks.
+/// `compaction` encodes a resolved ZSTD codec at level 3. Another codec stays as resolved.
 pub(crate) async fn write_data_files_with_config(
     table: &Table,
     batches: Vec<RecordBatch>,
     page_index: bool,
     target_file_size: Option<usize>,
     config: Option<&ParquetWriterConfig>,
+    compaction: bool,
 ) -> Result<Vec<DataFile>> {
     let schema = table.metadata().current_schema().clone();
     let spec = table.metadata().default_partition_spec().clone();
-    let props = writer_properties_for_table_with_config(table, config, |mut b| {
-        if page_index {
-            b = b.set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page);
-        }
-        b
-    });
+    let props = crate::arrow_util::data_file_writer_properties(table, config, page_index, compaction);
     let parquet = ParquetWriterBuilder::new(props, schema.clone());
     let file_io = table.file_io().clone();
     let location = DefaultLocationGenerator::new(table.metadata())?;
     let name = DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet);
-    let rolling = match target_file_size {
-        Some(size) => RollingFileWriterBuilder::new(parquet, size, file_io, location, name),
-        None => RollingFileWriterBuilder::new_with_default_file_size(parquet, file_io, location, name),
-    };
+    let rolling = RollingFileWriterBuilder::new(
+        parquet,
+        crate::arrow_util::target_file_size_bytes(table, target_file_size) as usize,
+        file_io,
+        location,
+        name,
+    );
     let builder = DataFileWriterBuilder::new(rolling);
     if spec.is_unpartitioned() {
         let mut w = UnpartitionedWriter::new(builder);
@@ -1389,6 +1407,107 @@ async fn index_new_files_all(
         });
     }
     Ok(out)
+}
+
+/// Copy index rows that point at packed files. The new position is the old one plus the
+/// row count of every file concatenated before it. The sequence is this commit's, not the
+/// file's old data sequence.
+async fn remap_index_pointers(
+    base: &Table,
+    defs: &[IndexDefinition],
+    index_tables: &[Table],
+    offsets: &HashMap<String, i64>,
+    new_path: &str,
+    seq: i64,
+    ring_depth: usize,
+) -> Result<Vec<WrittenIndex>> {
+    let base_location = base.metadata().location();
+    let budget = index_write_budget(defs.len());
+    let depth = clamp_index_ring_depth(ring_depth);
+    let flush_gate = Arc::new(tokio::sync::Semaphore::new(depth));
+    let mut out = Vec::with_capacity(defs.len());
+    for (def, index_table) in defs.iter().zip(index_tables) {
+        let mut writer = IndexEntryWriter::with_limits(index_table, &crate::manager::CreateIndexOptions::default(), budget, Some(flush_gate.clone()))?
+            .with_ring_depth(depth)
+            .with_base_location(base_location);
+        let tasks: Vec<FileScanTask> = index_table.scan().build()?.plan_files().await?.try_collect().await?;
+        if !tasks.is_empty() {
+            let mut stream = ArrowReaderBuilder::new(index_table.file_io().clone(), Runtime::current())
+                .build()
+                .read(futures::stream::iter(tasks.into_iter().map(Ok)).boxed())?
+                .stream();
+            while let Some(batch) = stream.try_next().await? {
+                let files = to_string_array(
+                    batch
+                        .column_by_name(crate::schema::COL_FILE)
+                        .ok_or_else(|| unexpected(crate::schema::COL_FILE))?,
+                )?;
+                let pos = i64_column(&batch, crate::schema::COL_POS)?;
+                let mut keep = Vec::with_capacity(batch.num_rows());
+                let mut shifted = Vec::with_capacity(batch.num_rows());
+                for i in 0..batch.num_rows() {
+                    let off = if files.is_valid(i) && pos.is_valid(i) {
+                        pointer_offset(base_location, files.value(i), offsets)
+                    } else {
+                        None
+                    };
+                    keep.push(off.is_some());
+                    if let Some(off) = off {
+                        let next = pos.value(i).checked_add(off).ok_or_else(|| unexpected("remapped position overflow"))?;
+                        shifted.push(next);
+                    }
+                }
+                if shifted.is_empty() {
+                    continue;
+                }
+                let mask = BooleanArray::from(keep);
+                let batch = arrow_select::filter::filter_record_batch(&batch, &mask).map_err(ext("filter remapped index rows"))?;
+                let key = batch
+                    .column_by_name(crate::schema::COL_KEY)
+                    .cloned()
+                    .ok_or_else(|| unexpected(crate::schema::COL_KEY))?;
+                let n = batch.num_rows();
+                let paths = Arc::new(arrow_array::StringArray::from(vec![new_path.to_string(); n])) as ArrayRef;
+                let positions = Arc::new(Int64Array::from(shifted)) as ArrayRef;
+                let seqs = Arc::new(Int64Array::from(vec![seq; n])) as ArrayRef;
+                let mut includes = Vec::new();
+                for col in def.included.iter() {
+                    includes.push(batch.column_by_name(&col.name).cloned().ok_or_else(|| unexpected(col.name.clone()))?);
+                }
+                for src in crate::schema::extra_partition_sources(def) {
+                    includes.push(batch.column_by_name(&src.name).cloned().ok_or_else(|| unexpected(src.name.clone()))?);
+                }
+                writer.write_with(&key, paths, positions, seqs, &includes).await?;
+            }
+        }
+        let (files, entries) = writer.close().await?;
+        out.push(WrittenIndex {
+            files,
+            removed: Vec::new(),
+            entries,
+        });
+    }
+    Ok(out)
+}
+
+fn pointer_offset(base: &str, stored: &str, offsets: &HashMap<String, i64>) -> Option<i64> {
+    if let Some(off) = offsets.get(stored) {
+        return Some(*off);
+    }
+    offsets.get(&crate::pointer_path::resolve_pointer_path(base, stored)).copied()
+}
+
+fn i64_column(batch: &RecordBatch, name: &str) -> Result<Int64Array> {
+    let col = batch.column_by_name(name).ok_or_else(|| unexpected(name.to_string()))?;
+    if let Some(values) = col.as_any().downcast_ref::<Int64Array>() {
+        return Ok(values.clone());
+    }
+    let casted = arrow_cast::cast(col, &arrow_schema::DataType::Int64).map_err(ext("cast index position"))?;
+    casted
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .cloned()
+        .ok_or_else(|| unexpected(name.to_string()))
 }
 
 async fn feed_index_writers(

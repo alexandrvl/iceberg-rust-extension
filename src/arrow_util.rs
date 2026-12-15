@@ -26,6 +26,19 @@ pub const PROP_PARQUET_DICT_SIZE_BYTES: &str = "write.parquet.dict-size-bytes";
 pub const PROP_PARQUET_COMPRESSION_CODEC: &str = "write.parquet.compression-codec";
 pub const PROP_PARQUET_COMPRESSION_LEVEL: &str = "write.parquet.compression-level";
 
+/// ZSTD level when `write.parquet.compression-level` is absent. Pinned here so a change
+/// in the parquet crate's `ZstdLevel::default` does not change ingest.
+pub const DEFAULT_ZSTD_LEVEL: i32 = 1;
+
+/// ZSTD level for files [`crate::maintenance::Maintenance::compact_data_files`] encodes
+/// when the resolved codec is ZSTD. Another codec, such as a table property of Snappy,
+/// stays as resolved. A zero-copy pack copies compressed column bytes and does not use this level.
+pub const COMPACTION_ZSTD_LEVEL: i32 = 3;
+
+fn zstd(level: i32) -> Compression {
+    Compression::ZSTD(ZstdLevel::try_new(level).unwrap_or_default())
+}
+
 /// Configurable Parquet writer options for base tables and writers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,10 +226,7 @@ pub fn parse_compression_codec(codec: &str, level: Option<usize>) -> Option<Comp
         }
         "lz4" => Some(Compression::LZ4),
         "lz4_raw" => Some(Compression::LZ4_RAW),
-        "zstd" => {
-            let lvl = level.and_then(|l| ZstdLevel::try_new(l as i32).ok()).unwrap_or_default();
-            Some(Compression::ZSTD(lvl))
-        }
+        "zstd" => Some(zstd(level.map(|l| l as i32).unwrap_or(DEFAULT_ZSTD_LEVEL))),
         _ => trimmed.parse::<Compression>().ok(),
     }
 }
@@ -225,7 +235,7 @@ pub fn parse_compression_codec(codec: &str, level: Option<usize>) -> Option<Comp
 /// and an optional [`ParquetWriterConfig`] (acting as fallback or override depending on `enforce`).
 pub fn writer_properties_builder_with_config(metadata: &TableMetadata, config: Option<&ParquetWriterConfig>) -> WriterPropertiesBuilder {
     let props = metadata.properties();
-    let mut builder = WriterProperties::builder().set_compression(Compression::ZSTD(Default::default()));
+    let mut builder = WriterProperties::builder();
 
     let enforce = config.map(|c| c.enforce).unwrap_or(false);
 
@@ -257,22 +267,7 @@ pub fn writer_properties_builder_with_config(metadata: &TableMetadata, config: O
     }
 
     // 4. Compression codec & level
-    let table_codec = props.get(PROP_PARQUET_COMPRESSION_CODEC).cloned();
-    let table_level = parse_property_usize(props, PROP_PARQUET_COMPRESSION_LEVEL);
-    let (chosen_codec, chosen_level) = if enforce {
-        let c = config.and_then(|c| c.compression_codec.clone()).or(table_codec);
-        let l = config.and_then(|c| c.compression_level).or(table_level);
-        (c, l)
-    } else {
-        let c = table_codec.or_else(|| config.and_then(|c| c.compression_codec.clone()));
-        let l = table_level.or_else(|| config.and_then(|c| c.compression_level));
-        (c, l)
-    };
-    if let Some(codec) = chosen_codec
-        && let Some(c) = parse_compression_codec(&codec, chosen_level)
-    {
-        builder = builder.set_compression(c);
-    }
+    builder = builder.set_compression(compression_for_metadata(metadata, config));
 
     // 5. Mandatory page statistics for V2/V3
     if metadata.format_version() >= FormatVersion::V2 {
@@ -280,6 +275,19 @@ pub fn writer_properties_builder_with_config(metadata: &TableMetadata, config: O
     }
 
     builder
+}
+
+/// Roll size for a write. An explicit override wins. Otherwise the table property
+/// `write.target-file-size-bytes`. The Iceberg getter returns the 512 MiB constant when
+/// the property is absent; a value that does not parse uses that same constant.
+pub fn target_file_size_bytes(table: &Table, override_size: Option<usize>) -> u64 {
+    if let Some(size) = override_size {
+        return size as u64;
+    }
+    let props = iceberg::spec::TableProperties::new(table.metadata().properties());
+    props
+        .write_target_file_size_bytes()
+        .unwrap_or(iceberg::spec::TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT) as u64
 }
 
 /// Create a [`WriterPropertiesBuilder`] configured with standard `write.parquet.*` table properties.
@@ -300,6 +308,44 @@ pub fn writer_properties_builder_for_table_with_config(table: &Table, config: Op
 /// Build [`WriterProperties`] derived from table properties, with an optional builder callback.
 pub fn writer_properties_for_table(table: &Table, extra_builder: impl FnOnce(WriterPropertiesBuilder) -> WriterPropertiesBuilder) -> WriterProperties {
     writer_properties_for_table_with_config(table, None, extra_builder)
+}
+
+fn compression_for_metadata(metadata: &TableMetadata, config: Option<&ParquetWriterConfig>) -> Compression {
+    let props = metadata.properties();
+    let enforce = config.map(|c| c.enforce).unwrap_or(false);
+    let table_codec = props.get(PROP_PARQUET_COMPRESSION_CODEC).cloned();
+    let table_level = parse_property_usize(props, PROP_PARQUET_COMPRESSION_LEVEL);
+    let (chosen_codec, chosen_level) = if enforce {
+        let c = config.and_then(|c| c.compression_codec.clone()).or(table_codec);
+        let l = config.and_then(|c| c.compression_level).or(table_level);
+        (c, l)
+    } else {
+        let c = table_codec.or_else(|| config.and_then(|c| c.compression_codec.clone()));
+        let l = table_level.or_else(|| config.and_then(|c| c.compression_level));
+        (c, l)
+    };
+    chosen_codec
+        .as_deref()
+        .and_then(|codec| parse_compression_codec(codec, chosen_level))
+        .unwrap_or_else(|| zstd(DEFAULT_ZSTD_LEVEL))
+}
+
+/// Writer properties for one base data file.
+///
+/// `compaction` raises a resolved ZSTD codec to [`COMPACTION_ZSTD_LEVEL`], so a table level
+/// of 1 still encodes a compaction rewrite at level 3. A non-ZSTD codec is left as resolved.
+/// Page size and the other `write.parquet.*` settings stay as resolved. Ingest passes
+/// `compaction = false`.
+pub fn data_file_writer_properties(table: &Table, config: Option<&ParquetWriterConfig>, page_index: bool, compaction: bool) -> WriterProperties {
+    writer_properties_for_table_with_config(table, config, |mut b| {
+        if page_index {
+            b = b.set_statistics_enabled(EnabledStatistics::Page);
+        }
+        if compaction && matches!(compression_for_metadata(table.metadata(), config), Compression::ZSTD(_)) {
+            b = b.set_compression(zstd(COMPACTION_ZSTD_LEVEL));
+        }
+        b
+    })
 }
 
 /// Build [`WriterProperties`] derived from table properties and config, with an optional builder callback.
@@ -445,7 +491,10 @@ mod tests {
     fn parse_compression_codec_variants() {
         assert_eq!(parse_compression_codec("uncompressed", None), Some(Compression::UNCOMPRESSED));
         assert_eq!(parse_compression_codec("SNAPPY", None), Some(Compression::SNAPPY));
-        assert_eq!(parse_compression_codec("zstd", None), Some(Compression::ZSTD(Default::default())));
+        assert_eq!(
+            parse_compression_codec("zstd", None),
+            Some(Compression::ZSTD(ZstdLevel::try_new(DEFAULT_ZSTD_LEVEL).unwrap()))
+        );
         assert_eq!(
             parse_compression_codec("zstd", Some(3)),
             Some(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))

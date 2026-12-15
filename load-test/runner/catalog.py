@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import aiohttp
 
+from catalog_init import format_version_of, init_action, snapshot_count
 from config import catalog_settings, load_spec
 
 
@@ -123,13 +125,33 @@ async def ensure_namespace(session: aiohttp.ClientSession, cfg: dict[str, Any], 
         raise RuntimeError(f"create namespace HTTP {resp.status}: {body}")
 
 
+async def _load_table(session: aiohttp.ClientSession, url: str, token: str) -> dict[str, Any] | None:
+    async with session.get(url, headers=_headers(token), timeout=aiohttp.ClientTimeout(total=15)) as resp:
+        body = await resp.text()
+        if resp.status == 404:
+            return None
+        if resp.status >= 400:
+            raise RuntimeError(f"GET {url} HTTP {resp.status}: {body}")
+        return json.loads(body)
+
+
 async def ensure_table(session: aiohttp.ClientSession, cfg: dict[str, Any], token: str) -> None:
     root = _root(cfg["polaris_uri"], cfg["catalog_name"])
     ns = cfg["namespace"]
     name = cfg["table_name"]
     url = f"{root}/namespaces/{ns}/tables/{name}"
-    if await _exists(session, url, token):
-        print(f"Table `{ns}.{name}` already exists.")
+    existing = await _load_table(session, url, token)
+    if init_action(existing) == "leave":
+        assert existing is not None
+        version = format_version_of(existing)
+        snaps = snapshot_count(existing)
+        if version == 2 and snaps > 0:
+            print(
+                f"Table `{ns}.{name}` is format v2 with {snaps} snapshot(s). "
+                "Leaving it. Format v3 is irreversible; init does not upgrade."
+            )
+        else:
+            print(f"Table `{ns}.{name}` already exists (format-version={version}). Leaving it.")
         return
     props = {"format-version": str(cfg["format_version"])}
     for key, value in (cfg.get("properties") or {}).items():

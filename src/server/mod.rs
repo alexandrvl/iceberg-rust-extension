@@ -28,7 +28,7 @@ use tower_http::trace::{DefaultMakeSpan, DefaultOnEos, DefaultOnRequest, Default
 
 use crate::error::ext;
 
-pub use config::ServerConfig;
+pub use config::{ProcessRole, ServerConfig};
 pub use state::{AppState, expire_once, optimize_once};
 
 /// Router used by the binary and by in-process tests.

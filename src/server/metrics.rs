@@ -111,6 +111,15 @@ struct Prom {
     ingest_flush_index_entries: IntCounterVec,
     ingest_flush_rows: IntCounterVec,
     ingest_pool_high_water: IntGaugeVec,
+    table_data_files: IntGaugeVec,
+    table_mean_file_bytes: IntGaugeVec,
+    table_manifests: IntGaugeVec,
+    table_snapshots: IntGaugeVec,
+    table_delete_files: IntGaugeVec,
+    table_data_files_threshold: IntGaugeVec,
+    table_manifests_threshold: IntGaugeVec,
+    table_delete_files_threshold: IntGaugeVec,
+    table_open_partition: IntGaugeVec,
 }
 
 impl Prom {
@@ -303,6 +312,55 @@ impl Prom {
                 "iceberg_index_ingest_pool_high_water_bytes",
                 "Peak bytes held in an ingestion ledger pool. This is the ledger, not process RSS.",
                 &["pool"],
+                &registry,
+            ),
+            table_data_files: gauge(
+                "iceberg_index_table_data_files",
+                "Live data files in the current snapshot.",
+                &["table"],
+                &registry,
+            ),
+            table_mean_file_bytes: gauge(
+                "iceberg_index_table_mean_file_bytes",
+                "Mean live data-file size in bytes.",
+                &["table"],
+                &registry,
+            ),
+            table_manifests: gauge(
+                "iceberg_index_table_manifests",
+                "Manifests in the current snapshot's manifest list.",
+                &["table"],
+                &registry,
+            ),
+            table_snapshots: gauge("iceberg_index_table_snapshots", "Snapshots in table metadata.", &["table"], &registry),
+            table_delete_files: gauge(
+                "iceberg_index_table_delete_files",
+                "Delete files referenced by the current snapshot. Counted from the file plan, not by reading delete files.",
+                &["table"],
+                &registry,
+            ),
+            table_data_files_threshold: gauge(
+                "iceberg_index_table_data_files_threshold",
+                "Prometheus alert input for data-file count. This process does not alert.",
+                &["table"],
+                &registry,
+            ),
+            table_manifests_threshold: gauge(
+                "iceberg_index_table_manifests_threshold",
+                "Prometheus alert input for manifest count. This process does not alert.",
+                &["table"],
+                &registry,
+            ),
+            table_delete_files_threshold: gauge(
+                "iceberg_index_table_delete_files_threshold",
+                "Prometheus alert input for delete-file count, equal to min_delete_files. This process does not alert.",
+                &["table"],
+                &registry,
+            ),
+            table_open_partition: gauge(
+                "iceberg_index_table_open_partition",
+                "1 for the open partition. partition=\"table\" is the whole table when the spec is unpartitioned.",
+                &["table", "partition"],
                 &registry,
             ),
             registry,
@@ -553,6 +611,29 @@ impl FlightRing {
         out.write_p50_ms = p50_f64(&mut write_ms);
         out.plan_us_p50 = p50_u64(&mut plan_us);
         out
+    }
+
+    /// Gauges from one [`crate::optimize::TableHealth`]. Thresholds are scrape values, not alerts.
+    pub(crate) fn record_table_health(&self, table: &str, health: &crate::optimize::TableHealth, delete_file_threshold: u64) {
+        self.prom.table_data_files.with_label_values(&[table]).set(health.data_files as i64);
+        self.prom.table_mean_file_bytes.with_label_values(&[table]).set(health.mean_file_bytes as i64);
+        self.prom.table_manifests.with_label_values(&[table]).set(health.manifests as i64);
+        self.prom.table_snapshots.with_label_values(&[table]).set(health.snapshot_count as i64);
+        self.prom.table_delete_files.with_label_values(&[table]).set(health.delete_files as i64);
+        self.prom
+            .table_data_files_threshold
+            .with_label_values(&[table])
+            .set(crate::optimize::HEALTH_DATA_FILES_THRESHOLD as i64);
+        self.prom
+            .table_manifests_threshold
+            .with_label_values(&[table])
+            .set(crate::optimize::HEALTH_MANIFESTS_THRESHOLD as i64);
+        self.prom
+            .table_delete_files_threshold
+            .with_label_values(&[table])
+            .set(delete_file_threshold as i64);
+        let partition = health.open_partition.as_deref().unwrap_or("table");
+        self.prom.table_open_partition.with_label_values(&[table, partition]).set(1);
     }
 
     /// Prometheus text exposition. `content_type` is what scrapers must send as `Content-Type`.

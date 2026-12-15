@@ -118,10 +118,13 @@ fn rolling_with_config(table: &Table, schema: Arc<Schema>, target_file_size: Opt
     let file_io = table.file_io().clone();
     let location = DefaultLocationGenerator::new(table.metadata())?;
     let name = DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet);
-    Ok(match target_file_size {
-        Some(size) => RollingFileWriterBuilder::new(parquet, size, file_io, location, name),
-        None => RollingFileWriterBuilder::new_with_default_file_size(parquet, file_io, location, name),
-    })
+    Ok(RollingFileWriterBuilder::new(
+        parquet,
+        crate::arrow_util::target_file_size_bytes(table, target_file_size) as usize,
+        file_io,
+        location,
+        name,
+    ))
 }
 
 /// One index batch per data-file slice. Callers write these through [`crate::manager::IndexEntryWriter`].

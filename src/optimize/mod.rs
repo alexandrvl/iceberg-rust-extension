@@ -7,10 +7,12 @@ mod cost;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use futures::TryStreamExt;
+use std::cmp::Ordering;
+
+use futures::{StreamExt, TryStreamExt};
 use iceberg::Result;
 use iceberg::scan::FileScanTask;
-use iceberg::spec::DataFileFormat;
+use iceberg::spec::{DataFileFormat, Datum, ManifestContentType, ManifestFile};
 use iceberg::table::Table;
 
 use crate::maintenance::{DataCompactionOptions, RewriteOrder};
@@ -35,6 +37,13 @@ pub struct TableHealth {
     pub live_rows: u64,
     /// Manifest-list length of the current snapshot.
     pub manifests: usize,
+    /// Snapshots in table metadata. Not a scan of delete files.
+    pub snapshot_count: usize,
+    /// `total_bytes / data_files`, or 0 when the snapshot has no data files.
+    pub mean_file_bytes: u64,
+    /// Partition whose source-column upper bound is greatest.
+    /// `None` when the spec is unpartitioned: the open partition is the whole table.
+    pub open_partition: Option<String>,
 }
 
 /// Cached [`inspect_table`] result. Hits when the table UUID and snapshot id match.
@@ -70,17 +79,35 @@ impl TableHealth {
     }
 }
 
+/// Default input-byte cap for one optimizer compaction pass (512 MiB).
+pub const DEFAULT_MAX_BYTES_PER_PASS: u64 = 512 << 20;
+
+/// A maintain-role tick rewrites manifests when the list is longer than this.
+/// The cold-plan trigger stays for every other role.
+pub const MAINTAINER_MANIFEST_REWRITE_MIN: usize = 50;
+
+/// Prometheus threshold for data-file count. This crate does not alert on it.
+pub const HEALTH_DATA_FILES_THRESHOLD: u64 = 100;
+
+/// Prometheus threshold for manifest count. This crate does not alert on it.
+pub const HEALTH_MANIFESTS_THRESHOLD: u64 = 100;
+
 /// Knobs the optimizer uses to pick [`OptimizeAction`]. Server config maps onto this.
 #[derive(Debug, Clone)]
 pub struct OptimizePolicy {
     pub min_files_with_deletes: usize,
     pub min_delete_files: usize,
     pub max_files_per_pass: usize,
+    /// `None` is no byte cap. The product default is [`DEFAULT_MAX_BYTES_PER_PASS`].
+    pub max_bytes_per_pass: Option<u64>,
     pub small_file_bytes: Option<u64>,
     pub layout_scan_rate: f64,
     pub backoff_conflicts: u32,
     /// Rewrite manifests when a cold plan's p50 `plan_us` is at least this (µs). `0` disables.
     pub rewrite_manifests_plan_us: u64,
+    /// Maintainer tick: rewrite when [`TableHealth::manifests`] exceeds
+    /// [`MAINTAINER_MANIFEST_REWRITE_MIN`], with no query traffic required.
+    pub maintain_manifest_rewrite: bool,
 }
 
 impl Default for OptimizePolicy {
@@ -89,10 +116,12 @@ impl Default for OptimizePolicy {
             min_files_with_deletes: 8,
             min_delete_files: 8,
             max_files_per_pass: 8,
+            max_bytes_per_pass: Some(DEFAULT_MAX_BYTES_PER_PASS),
             small_file_bytes: Some(32 << 20),
             layout_scan_rate: 0.05,
             backoff_conflicts: 3,
             rewrite_manifests_plan_us: 10_000,
+            maintain_manifest_rewrite: false,
         }
     }
 }
@@ -171,6 +200,8 @@ pub async fn inspect_table(table: &Table, small_file_bytes: Option<u64>) -> Resu
     let mut dominant_bytes = 0u64;
     let mut dominant_path = None;
     let mut live_rows = 0u64;
+    let target = crate::arrow_util::target_file_size_bytes(table, None);
+    let current_seq = current.sequence_number();
     for t in &tasks {
         let path = t.data_file_path().to_string();
         let size = t.file_size_in_bytes();
@@ -181,20 +212,19 @@ pub async fn inspect_table(table: &Table, small_file_bytes: Option<u64>) -> Resu
                 dominant_bytes = size;
                 dominant_path = Some(path.clone());
             }
-            if small_file_bytes.is_some_and(|lim| size < lim) {
+            // `Some` enables a size pack. The cutoff is the table target, not the
+            // option's number. Files this snapshot added are still being revised.
+            if small_file_bytes.is_some() && size < target && t.data_sequence_number() != Some(current_seq) {
                 small_files += 1;
             }
         }
-        // Match `compact_data_once`: when `small_file_bytes` is set, already-compacted files at
-        // or above that limit are left alone on background delete passes, so counting their
-        // deletes here would make `decide` emit no-op CompactData passes and starve Skip work.
-        if small_file_bytes.is_none_or(|lim| size < lim) {
-            if !t.deletes().is_empty() {
-                with_deletes.insert(path);
-            }
-            for d in t.deletes() {
-                deletes.insert(d.file_path.clone());
-            }
+        // Deletes are counted at every size. `small_file_bytes` only feeds the size-pack
+        // branch. A delete pass rewrites these files; the replacement has no deletes.
+        if !t.deletes().is_empty() {
+            with_deletes.insert(path);
+        }
+        for d in t.deletes() {
+            deletes.insert(d.file_path.clone());
         }
     }
     let files_with_deletes = with_deletes.len();
@@ -206,10 +236,14 @@ pub async fn inspect_table(table: &Table, small_file_bytes: Option<u64>) -> Resu
             .any(|t| t.data_file_path() == path && t.data_file_format() == DataFileFormat::Parquet);
         dominant_has_offset_index = parquet && file_has_offset_index(table.file_io(), path, size).await?;
     }
-    let manifests = table.manifest_list_reader(&current).load().await?.entries().len();
+    let list = table.manifest_list_reader(&current).load().await?;
+    let manifests = list.entries().len();
+    let manifest_files: Vec<ManifestFile> = list.entries().to_vec();
+    let open_partition = open_partition(table, manifest_files, &tasks).await?;
+    let data_files = data.len();
     Ok(TableHealth {
         snapshot_id: Some(current.snapshot_id()),
-        data_files: data.len(),
+        data_files,
         delete_files: deletes.len(),
         files_with_deletes,
         small_files,
@@ -219,7 +253,92 @@ pub async fn inspect_table(table: &Table, small_file_bytes: Option<u64>) -> Resu
         dominant_has_offset_index,
         live_rows,
         manifests,
+        snapshot_count: table.metadata().snapshots().count(),
+        mean_file_bytes: if data_files == 0 { 0 } else { total_bytes / data_files as u64 },
+        open_partition,
     })
+}
+
+/// `None` when the default spec is unpartitioned. Otherwise the partition of the
+/// live file whose upper bound on the first partition source is greatest.
+async fn open_partition(table: &Table, manifests: Vec<ManifestFile>, tasks: &[FileScanTask]) -> Result<Option<String>> {
+    let spec = table.metadata().default_partition_spec();
+    if spec.is_unpartitioned() {
+        return Ok(None);
+    }
+    let Some(part_field) = spec.fields().first() else {
+        return Ok(None);
+    };
+    let source_id = part_field.source_id;
+    let data: Vec<ManifestFile> = manifests.into_iter().filter(|m| m.content == ManifestContentType::Data).collect();
+    let mut best: Option<(Datum, String)> = None;
+    let mut loaded = futures::stream::iter(data)
+        .map(|mf| {
+            let reader = table.manifest_reader();
+            async move { reader.read(&mf).await }
+        })
+        .buffer_unordered(16);
+    while let Some(manifest) = loaded.try_next().await? {
+        for entry in manifest.entries().iter().filter(|e| e.is_alive()) {
+            let file = entry.data_file();
+            let Some(bound) = file.upper_bounds().get(&source_id) else {
+                continue;
+            };
+            let path = file.file_path().to_string();
+            let replace = match &best {
+                None => true,
+                Some((prev, _)) => matches!(bound.partial_cmp(prev), Some(Ordering::Greater)),
+            };
+            if replace {
+                best = Some((bound.clone(), path));
+            }
+        }
+    }
+    if let Some((_, path)) = &best
+        && let Some(task) = tasks.iter().find(|t| t.data_file_path() == path)
+        && let Some(partition) = task.partition()
+    {
+        return Ok(Some(render_partition(partition)));
+    }
+    Ok(greatest_partition(tasks))
+}
+
+fn render_partition(partition: &iceberg::spec::Struct) -> String {
+    partition
+        .fields()
+        .iter()
+        .map(|field| match field.as_ref().and_then(iceberg::spec::Literal::as_primitive_literal) {
+            Some(lit) => format!("{lit:?}"),
+            None => "null".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn greatest_partition(tasks: &[FileScanTask]) -> Option<String> {
+    let mut best: Option<(iceberg::spec::PrimitiveLiteral, String)> = None;
+    for task in tasks {
+        let Some(partition) = task.partition() else {
+            continue;
+        };
+        let Some(lit) = partition
+            .fields()
+            .first()
+            .and_then(|field| field.as_ref())
+            .and_then(iceberg::spec::Literal::as_primitive_literal)
+        else {
+            continue;
+        };
+        let label = render_partition(partition);
+        let replace = match &best {
+            None => true,
+            Some((prev, _)) => matches!(lit.partial_cmp(prev), Some(Ordering::Greater)),
+        };
+        if replace {
+            best = Some((lit, label));
+        }
+    }
+    best.map(|(_, label)| label)
 }
 
 /// Pick a compact action from health and the recent request window. Does not I/O.
@@ -234,6 +353,7 @@ pub fn decide(health: &TableHealth, policy: &OptimizePolicy, flight: &FlightWind
             rewrite_files_with_deletes: false,
             small_file_bytes: None,
             max_files: Some(1),
+            max_bytes: policy.max_bytes_per_pass,
             rewrite_order: RewriteOrder::SizeAsc,
             force_paths: vec![path.clone()],
         });
@@ -242,8 +362,11 @@ pub fn decide(health: &TableHealth, policy: &OptimizePolicy, flight: &FlightWind
     if by_deletes {
         return OptimizeAction::CompactData(DataCompactionOptions {
             rewrite_files_with_deletes: true,
-            small_file_bytes: policy.small_file_bytes,
+            // Size pack is the next branch. A delete pass must not use this threshold
+            // to skip a large file that still has deletes.
+            small_file_bytes: None,
             max_files: Some(policy.max_files_per_pass.max(1)),
+            max_bytes: policy.max_bytes_per_pass,
             rewrite_order: RewriteOrder::DeletesDesc,
             force_paths: Vec::new(),
         });
@@ -251,11 +374,17 @@ pub fn decide(health: &TableHealth, policy: &OptimizePolicy, flight: &FlightWind
     if policy.small_file_bytes.is_some() && health.small_files >= 2 {
         return OptimizeAction::CompactData(DataCompactionOptions {
             rewrite_files_with_deletes: false,
+            // `Some` enables the pack. The cutoff is the table target, counted in `inspect_table`.
             small_file_bytes: policy.small_file_bytes,
             max_files: Some(policy.max_files_per_pass.max(1)),
+            max_bytes: policy.max_bytes_per_pass,
             rewrite_order: RewriteOrder::SizeAsc,
             force_paths: Vec::new(),
         });
+    }
+    // Own commit. A compaction due above still takes this tick.
+    if policy.maintain_manifest_rewrite && health.manifests > MAINTAINER_MANIFEST_REWRITE_MIN {
+        return OptimizeAction::RewriteManifests;
     }
     if health.manifests > MANIFEST_BINPACK_MIN_MANIFESTS
         && policy.rewrite_manifests_plan_us > 0
@@ -285,7 +414,41 @@ mod tests {
             dominant_has_offset_index: offset,
             live_rows: 10_000,
             manifests: 1,
+            snapshot_count: 1,
+            mean_file_bytes: 10,
+            open_partition: None,
         }
+    }
+
+    #[test]
+    fn maintainer_rewrites_a_long_manifest_list_without_queries() {
+        let mut h = health(0, 0, 0, 100, 20, true);
+        h.manifests = MAINTAINER_MANIFEST_REWRITE_MIN + 1;
+        let policy = OptimizePolicy {
+            maintain_manifest_rewrite: true,
+            rewrite_manifests_plan_us: 0,
+            small_file_bytes: None,
+            ..OptimizePolicy::default()
+        };
+        assert_eq!(decide(&h, &policy, &FlightWindow::default()), OptimizeAction::RewriteManifests);
+        let quiet = OptimizePolicy {
+            maintain_manifest_rewrite: false,
+            rewrite_manifests_plan_us: 0,
+            small_file_bytes: None,
+            ..OptimizePolicy::default()
+        };
+        assert_eq!(decide(&h, &quiet, &FlightWindow::default()), OptimizeAction::Skip);
+    }
+
+    #[test]
+    fn compaction_takes_the_tick_ahead_of_a_long_manifest_list() {
+        let mut h = health(0, 8, 0, 100, 20, true);
+        h.manifests = MAINTAINER_MANIFEST_REWRITE_MIN + 1;
+        let policy = OptimizePolicy {
+            maintain_manifest_rewrite: true,
+            ..OptimizePolicy::default()
+        };
+        assert!(matches!(decide(&h, &policy, &FlightWindow::default()), OptimizeAction::CompactData(_)));
     }
 
     #[test]
@@ -314,6 +477,9 @@ mod tests {
             OptimizeAction::CompactData(opts) => {
                 assert!(opts.rewrite_files_with_deletes);
                 assert_eq!(opts.max_files, Some(8));
+                assert_eq!(opts.small_file_bytes, None);
+                assert_eq!(opts.max_bytes, Some(DEFAULT_MAX_BYTES_PER_PASS));
+                assert_eq!(opts.rewrite_order, RewriteOrder::DeletesDesc);
             }
             other => panic!("{other:?}"),
         }
@@ -349,8 +515,19 @@ mod tests {
             OptimizeAction::CompactData(opts) => {
                 assert_eq!(opts.small_file_bytes, Some(32 << 20));
                 assert!(!opts.rewrite_files_with_deletes);
+                assert_eq!(opts.max_bytes, Some(DEFAULT_MAX_BYTES_PER_PASS));
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn zero_small_file_bytes_does_not_size_pack() {
+        let h = health(0, 0, 4, 100, 20, true);
+        let policy = OptimizePolicy {
+            small_file_bytes: None,
+            ..OptimizePolicy::default()
+        };
+        assert_eq!(decide(&h, &policy, &FlightWindow::default()), OptimizeAction::Skip);
     }
 }

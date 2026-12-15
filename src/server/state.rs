@@ -329,6 +329,18 @@ fn table_ident(key: &str) -> Option<TableIdent> {
     Some(TableIdent::new(NamespaceIdent::new(ns.to_string()), name.to_string()))
 }
 
+fn optimize_policy(state: &AppState) -> crate::optimize::OptimizePolicy {
+    let mut policy = state.config.server.optimize.policy();
+    policy.maintain_manifest_rewrite = state.config.role == ProcessRole::Maintain;
+    policy
+}
+
+fn record_health(state: &AppState, ident: &TableIdent, health: &TableHealth) {
+    state
+        .metrics
+        .record_table_health(&ident.to_string(), health, state.config.server.optimize.min_delete_files as u64);
+}
+
 /// Inspect outside the write lock. When a compact or refresh is due, the locked pass holds
 /// the table mutex for plan + rewrite + commit. Compact-first: auto-index only runs when
 /// [`decide`] returns Skip.
@@ -343,8 +355,9 @@ pub async fn optimize_once(state: &Arc<AppState>, ident: &TableIdent) -> Result<
         }
     }
     let table = state.catalog.load_table(ident).await?;
-    let policy = state.config.server.optimize.policy();
+    let policy = optimize_policy(state);
     let health = state.health_cache.get_or_inspect(&table, policy.small_file_bytes).await?;
+    record_health(state, ident, &health);
     let flight = state.metrics.window(&key);
     let action = decide(&health, &policy, &flight);
     let refresh_due = capped_refresh_due(state, ident, &table, &flight).await?;
@@ -376,8 +389,9 @@ async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, c
         }
     }
     let table = state.catalog.load_table(ident).await?;
-    let policy = state.config.server.optimize.policy();
+    let policy = optimize_policy(state);
     let health = state.health_cache.get_or_inspect(&table, policy.small_file_bytes).await?;
+    record_health(state, ident, &health);
     let flight = state.metrics.window(key);
     let action = decide(&health, &policy, &flight);
     match action.clone() {

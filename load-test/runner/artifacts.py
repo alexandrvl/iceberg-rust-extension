@@ -100,8 +100,8 @@ Server histograms are cumulative from process start. `interval_*` columns are th
 
 1. `POST .../indexes/refresh` on the writer.
 2. List indexes and check they are synced (dynamic soak waits up to 600s for `auto_interval_id`).
-3. Trino SQL vs the accounting oracle: live rows, active/inactive, duplicate PKs, multiple-active intervals, 15-minute gaps.
-4. Point-lookup parity: REST covering index vs Trino on sampled `interval_id` keys.
+3. One Trino statement (`sql/invariants.sql`) vs the accounting oracle: live rows, active/inactive, duplicate PKs, multiple-active intervals, 15-minute gaps. Expected counts are applied in Python.
+4. Point-lookup parity: one REST `POST /query` and one Trino query over the sampled `interval_id` list.
 
 Compaction during ingest is the writer's `server.optimize` loop. The runner does not run Trino `EXECUTE optimize`.
 """

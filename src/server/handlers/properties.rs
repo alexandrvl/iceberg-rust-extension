@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::arrow_util::{
-    PROP_PARQUET_COMPRESSION_CODEC, PROP_PARQUET_COMPRESSION_LEVEL, PROP_PARQUET_DICT_SIZE_BYTES, PROP_PARQUET_PAGE_ROW_LIMIT, PROP_PARQUET_PAGE_SIZE_BYTES,
-    PROP_PARQUET_ROW_GROUP_ROW_LIMIT, PROP_PARQUET_ROW_GROUP_SIZE_BYTES, parse_compression_codec, parse_property_usize,
+    DEFAULT_ZSTD_LEVEL, PROP_PARQUET_COMPRESSION_CODEC, PROP_PARQUET_COMPRESSION_LEVEL, PROP_PARQUET_DICT_SIZE_BYTES, PROP_PARQUET_PAGE_ROW_LIMIT,
+    PROP_PARQUET_PAGE_SIZE_BYTES, PROP_PARQUET_ROW_GROUP_ROW_LIMIT, PROP_PARQUET_ROW_GROUP_SIZE_BYTES, parse_compression_codec, parse_property_usize,
 };
 use crate::error::invalid;
 
@@ -81,6 +81,11 @@ pub async fn get_properties(State(state): State<Arc<AppState>>, Path((ns, table)
         let c = table_codec.or_else(|| yaml_cfg.and_then(|c| c.compression_codec.clone()));
         let l = table_level.or_else(|| yaml_cfg.and_then(|c| c.compression_level));
         (c.unwrap_or_else(|| "zstd".into()), l)
+    };
+    let level = match level {
+        Some(level) => Some(level),
+        None if codec.eq_ignore_ascii_case("zstd") => Some(DEFAULT_ZSTD_LEVEL as usize),
+        None => None,
     };
 
     let effective = EffectiveWriterProperties {

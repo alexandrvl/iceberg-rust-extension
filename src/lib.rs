@@ -29,14 +29,15 @@ pub mod schema;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod snapshot;
+mod splice;
 #[cfg(feature = "datafusion-sql")]
 pub mod sql;
 mod tap;
 
 pub use arrow_util::{
     PROP_PARQUET_COMPRESSION_CODEC, PROP_PARQUET_COMPRESSION_LEVEL, PROP_PARQUET_DICT_SIZE_BYTES, PROP_PARQUET_PAGE_ROW_LIMIT, PROP_PARQUET_PAGE_SIZE_BYTES,
-    PROP_PARQUET_ROW_GROUP_ROW_LIMIT, PROP_PARQUET_ROW_GROUP_SIZE_BYTES, ParquetWriterConfig, parse_compression_codec, parse_property_usize,
-    writer_properties_builder_for_metadata, writer_properties_builder_for_table, writer_properties_builder_for_table_with_config,
+    PROP_PARQUET_ROW_GROUP_ROW_LIMIT, PROP_PARQUET_ROW_GROUP_SIZE_BYTES, ParquetWriterConfig, data_file_writer_properties, parse_compression_codec,
+    parse_property_usize, writer_properties_builder_for_metadata, writer_properties_builder_for_table, writer_properties_builder_for_table_with_config,
     writer_properties_builder_with_config, writer_properties_for_table, writer_properties_for_table_with_config,
 };
 pub use commit::{CatalogSwapCommitter, CommitGuard, CommitPhase, TableChange, TableCommitter};
@@ -51,8 +52,8 @@ pub use manager::{
 };
 pub use mutate::{MutationOutcome, RowMutator, Selection, WriteMode, WriteOutcome};
 pub use optimize::{
-    FlightWindow, IndexCostEstimate, IndexCostPolicy, OptimizeAction, OptimizePolicy, TableHealth, TableHealthCache, decide, estimate_index, inspect_table,
-    recommend_index,
+    FlightWindow, HEALTH_DATA_FILES_THRESHOLD, HEALTH_MANIFESTS_THRESHOLD, IndexCostEstimate, IndexCostPolicy, MAINTAINER_MANIFEST_REWRITE_MIN, OptimizeAction,
+    OptimizePolicy, TableHealth, TableHealthCache, decide, estimate_index, inspect_table, recommend_index,
 };
 pub use query::{IndexCombine, IndexProbe, IndexedQuery, LookupResult, LookupStats};
 pub use registry::{IncludedColumn, IndexDefinition, IndexOrigin, IndexUse, PartitionSource, PartitionStrategy};

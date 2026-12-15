@@ -61,8 +61,8 @@ The soak harness is **Python only** (catalog init, index create, ingest, oracle)
      - Successor: new `surrogate_key`, new value and/or status, `active: true`.
    * If the lookup misses (lagging replica, no covering index yet), the worker still deactivates the last surrogate key it wrote for that interval.
    * Both keys stay in Iceberg; exactly one `active=true` row per `interval_id`.
-3. **Day-partitioned base table (format v2):**
-   * `meter_readings` is Iceberg format-version **2**, partitioned by `days(interval_start)` (`interval_start_day`).
+3. **Day-partitioned base table (format v3 for a new table):**
+   * A new `meter_readings` is Iceberg format-version **3**, partitioned by `days(interval_start)` (`interval_start_day`). Init leaves a table that already has a v2 snapshot; format v3 is irreversible.
    * Aligned indexes copy that partition layout so compact/rewrite stay partition-scoped.
 4. **Dynamic Random Batching:**
    * Ingestion batch sizes vary dynamically between **4,000 and 8,000** records per HTTP request.
@@ -81,7 +81,7 @@ that file or be overridden by `load-test/loadtest.env` / the environment.
 
 | YAML path | Env override | Default | Description |
 |---|---|---|---|
-| `table.*` / `indexes` | — | see YAML | Namespace, schema (v2), `days(interval_start)` partition, aligned indexes |
+| `table.*` / `indexes` | — | see YAML | Namespace, schema (new table is v3), `days(interval_start)` partition, aligned indexes |
 | `soak.duration` | `LOAD_TEST_DURATION` | `3h` | Test run duration (`30s`, `15m`, `1h`, `3h`) |
 | `soak.customers` | `SIMULATED_CUSTOMERS` | `1000000` | Size of the smart meter customer pool |
 | `soak.concurrency` | `CONCURRENCY` | `8` | Concurrent async HTTP ingestion workers |

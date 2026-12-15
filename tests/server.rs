@@ -25,7 +25,7 @@ use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_index_ext::commit::CatalogSwapCommitter;
-use iceberg_index_ext::server::{AppState, ServerConfig, expire_once, optimize_once, router};
+use iceberg_index_ext::server::{AppState, ProcessRole, ServerConfig, expire_once, optimize_once, router};
 use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexOrigin, IndexUse};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use serde_json::{Value, json};
@@ -2678,4 +2678,72 @@ async fn ring_duplicate_uses_the_existing_error_path() {
     assert_eq!(body["scope"], "request");
     assert_eq!(body["row_index"], 1);
     assert_eq!(snapshots(&env).await, before);
+}
+
+fn gauge(text: &str, name: &str, table: &str) -> i64 {
+    let needle = format!("{name}{{table=\"{table}\"}} ");
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(&needle))
+        .unwrap_or_else(|| panic!("{needle} missing in {text}"));
+    line.split_whitespace().last().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn maintainer_rewrites_a_long_manifest_list_without_compacting() {
+    let env = setup().await;
+    for id in 0..51 {
+        append(&env, &[id]).await;
+    }
+    let mut cfg = optimize_cfg();
+    cfg.server.optimize.min_files_with_deletes = 99;
+    cfg.server.optimize.min_delete_files = 99;
+    cfg.server.optimize.small_file_bytes = Some(0);
+    cfg.server.optimize.rewrite_manifests_plan_us = 0;
+    cfg.server.optimize.layout_scan_rate = 0.0;
+    cfg.server.optimize.backoff_conflicts = 99;
+    cfg.server.optimize.cooldown_ms = 0;
+    cfg.apply_role(ProcessRole::Maintain);
+    let state = Arc::new(AppState::new(
+        env.catalog.clone(),
+        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+        cfg,
+    ));
+    let app = router(Arc::clone(&state));
+
+    let table = env.catalog.load_table(&env.ident).await.unwrap();
+    let health = iceberg_index_ext::inspect_table(&table, None).await.unwrap();
+    assert!(health.manifests > iceberg_index_ext::MAINTAINER_MANIFEST_REWRITE_MIN, "{}", health.manifests);
+    assert!(health.open_partition.is_none(), "unpartitioned open partition is the whole table");
+    let files_before = health.data_files;
+
+    let action = optimize_once(&state, &env.ident).await.unwrap();
+    assert!(matches!(action, iceberg_index_ext::OptimizeAction::RewriteManifests), "{action:?}");
+    let after = env.catalog.load_table(&env.ident).await.unwrap();
+    let after_health = iceberg_index_ext::inspect_table(&after, None).await.unwrap();
+    assert_eq!(after_health.data_files, files_before, "the tick must not compact");
+    assert!(after_health.manifests < health.manifests, "{} -> {}", health.manifests, after_health.manifests);
+
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("admin-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    let table_name = "ns.orders";
+    assert_eq!(gauge(text, "iceberg_index_table_data_files", table_name), health.data_files as i64);
+    assert_eq!(gauge(text, "iceberg_index_table_mean_file_bytes", table_name), health.mean_file_bytes as i64);
+    assert_eq!(gauge(text, "iceberg_index_table_manifests", table_name), health.manifests as i64);
+    assert_eq!(gauge(text, "iceberg_index_table_snapshots", table_name), health.snapshot_count as i64);
+    assert_eq!(gauge(text, "iceberg_index_table_delete_files", table_name), health.delete_files as i64);
+    assert_eq!(
+        gauge(text, "iceberg_index_table_data_files_threshold", table_name),
+        iceberg_index_ext::HEALTH_DATA_FILES_THRESHOLD as i64
+    );
+    assert_eq!(
+        gauge(text, "iceberg_index_table_manifests_threshold", table_name),
+        iceberg_index_ext::HEALTH_MANIFESTS_THRESHOLD as i64
+    );
+    assert_eq!(gauge(text, "iceberg_index_table_delete_files_threshold", table_name), 99);
+    assert!(
+        text.contains("iceberg_index_table_open_partition{partition=\"table\",table=\"ns.orders\"} 1"),
+        "{text}"
+    );
 }

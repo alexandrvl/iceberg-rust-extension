@@ -599,14 +599,20 @@ catalog inconsistencies, query failures, or premature file deletion:
    a costly full index rebuild. `Maintenance::expire_snapshots` enforces this by executing
    `refresh_index` on all indexes *before* calling `expire`.
 3. **Always respect the retention threshold:** Orphan removal must enforce `older_than_ms`
-   (default 3 days / 72 hours) to avoid racing with active, uncommitted writers.
+   to avoid racing with active, uncommitted writers.
+
+A maintain role that is not the soak sets `expire_interval_ms` (the code default is 0),
+`orphan_max_age_ms` to 3 days (259200000), and snapshot retention longer than the longest
+reader. `expire_snapshots` refreshes indexes first. The soak keeps its 2-hour expiry and
+orphan window in the compose environment, because that bucket is a test disk.
 
 ---
 
 ### 4.2 Main (Base) Table Compaction (`compact_data_files`)
 
 `compact_data_files` addresses small files and MoR delete debt by scanning live rows with deletes
-applied and rewriting them into clean, consolidated Parquet files:
+applied and rewriting them into clean, consolidated Parquet files. Which files are chosen, when a
+pack copies compressed column chunks, and which compression level the rewrite uses are in §4.6.
 - **Bin-packing and delete flattening:** Removes old data files and every DV or position delete
   file whose covered data files have all been rewritten. Rewritten files are given full Parquet page
   and offset indexes (`EnabledStatistics::Page`).
@@ -759,6 +765,34 @@ In `iceberg-index-ext`, `Maintenance::remove_orphan_files` cleans both base and 
   `retain_last`.
 - Refreshes safeguard indexes so they never lose parent ancestry. If a synced snapshot was already
   removed externally, the index is marked invalid and automatically rebuilt on the next refresh.
+
+### 4.6 Frequent writes
+
+The hot path appends a new immutable file. It does not read and rewrite the open partition on every batch. Rewriting one growing file each commit is quadratic: over `N` steps the writer reads and writes about `(N+1)/2` times the batch. A 15-minute batch under the target size is one new file. Partial updates write a v3 deletion vector or a v2 position-delete file, not a copy of the data file. Compaction runs on the maintain role, off the request path. The load-test slowdown (write p50 rising as delete files tracked data files) was that delete debt, not the quadratic rewrite.
+
+A study of one file per `day(ts)` partition does not match these pins (`iceberg` 0.11.0, parquet 58.4, `iceberg-datafusion` 0.11.0). Its amplification figures are a single-threaded ZSTD model, not a measurement of this crate. Do not bump parquet to 60.2, do not fork compaction, and do not look for `splice_column`: parquet 58.4 copies compressed column bytes with `SerializedRowGroupWriter::append_column` and remaps offset-index page locations when the close result carries them. Deletion-vector writes are local (`src/delete_writer.rs`). `rewrite_manifests` already exists. HTTP lookups use `point_reader`, not a foreign scan planner. A bloom filter skips row groups inside a file a foreign engine scans; it does not replace `ext.index.*`. Parquet content-defined chunking stays off.
+
+**Selection.** A delete pass rewrites any file that has deletes, at any size. `small_file_bytes` only enables a size pack: `0` and `None` turn that pack off and do not turn delete compaction off. The load test leaves `small_file_bytes: 0`. Triggers stay `min_files_with_deletes` and `min_delete_files` (code default 8, soak 32). There is no deleted-row ratio on the health tick. `FileScanTask::deletes()` is paths, and `record_count` is the data file's rows, not the live rows. A ratio is in scope only when it can be read from the delete file's manifest `record_count` without opening the file. Eligible files are ordered by attached delete files (`DeletesDesc`), then capped by `max_files_per_pass` and `max_bytes_per_pass` (default 512 MiB). The first eligible file is kept even when it is larger than the byte cap. A file this pass writes has no deletes, so the next tick does not select it. The `layout_scan` rewrite of one dominant file with no offset index stays first.
+
+**Size pack.** The target is `write.target-file-size-bytes` (512 MiB when the property is absent; 128 MiB on `meter_readings`). That is one ceiling, not a 192–480 MiB band. A file is an input when `small_file_bytes` is set, its size is strictly under the target, and its `data_sequence_number` is not the current snapshot. A group stops before the next file would make the sum exceed the target. Files the current snapshot added are left alone: the next revision deletes positions in them. Revisions of older files stay on the normal conflict path. Delete-selected files ignore the target and the snapshot exclusion. Writers with no explicit roll size read the same property. A ring flush is at most 50,000 rows or 32 MiB of JSON, so the property does not roll a file inside one commit. Packing across commits is what changes the file count. The group is collected in memory. Spill is out of scope; the byte cap is the bound. A cap below the target produces a smaller pack, and that is acceptable. Index remap writes every rewritten base row again into each synced index, so a pack runs on the maintain role's cooldown, not on every health tick.
+
+**Rewrite path.** A delete-free group that shares one schema id, one compression codec, and an offset index on every column is packed by `append_column`: whole files, one output, source compression copied and not recompressed. Iceberg lower and upper bounds are rebuilt from the copied column statistics. A missing or inexact statistic clears that field's bound on the output. Bloom filters sit beside the column bytes and are not copied. New index rows are read from the index, not from the base file. A pointer `(path, pos)` becomes `(new_path, pos + row count of files concatenated before that file)`, and the sequence number is the compaction snapshot's. Copying the old data sequence breaks `compact_index_dead`, which keeps rows newer than `synced_seq`. Any delete, schema mismatch, or missing offset index stays on the decode path, including the `path_scoped_live_rows` refusal. That decode writes ZSTD level 3 when the resolved codec is ZSTD, including when `write.parquet.compression-level` is 1. Another codec stays as resolved. Ingest keeps the table property. An absent level is ZSTD 1, pinned so a future parquet default does not change it. The level is not stored in the Parquet footer. Base-table page size is unchanged. Index pages stay 64 KiB and 1,000 rows. `analytical_preset` (1 MiB pages, 20,000-row limit) stays for scan-only tables.
+
+**Format.** v2 `write_position_delete_files` uses a fresh uuid and does not merge, so two commits that delete positions in the same data file leave two position-delete files. v3 reads the existing deletion vector, merges, and writes one Puffin file. That difference shows up when `revision_rate` is non-zero. The stock soak sets `revision_rate: 0`, so the two formats write the same bytes on that run. A new `meter_readings` table is created as format v3. Init leaves a table that already exists, including one that has a v2 snapshot, because v3 is irreversible. The row model is unchanged: look up `interval_id`, deactivate the old surrogate, append the successor, and keep both rows. Exactly one `active=true` row per `interval_id`. Equality deletes are read and are not the mutation path.
+
+**Left as they are.** One `main` branch. A writer branch plus a compact branch hides deletes from readers until fast-forward, and branch or tag use on AWS S3 Tables disables `expire_snapshots` for the table. Disjoint-file rebase on 409 is the isolation: an append does not touch files a compactor is replacing, and a real overlap is re-planned. No equality-delete writes. No base-table `bucket(N, id)`. No compaction fork. No Parquet content-defined chunking. Index bucketing stays (`INDEX_BUCKET_FILE_LIMIT` = 8). A full-slice partition overwrite is not implemented. Build one only for a measured workload that replaces every row of a partition; point updates stay on deletion vectors.
+
+**Deferred until a profile shows the cost.**
+
+- Index buckets stay 8. `index_ring_depth` 16 already holds 8 buckets times 2 indexes for one commit. Writers do not stay open across commits, so 16 buckets doubles the index files per flush. Raise the count only when a recorded `index_us` shows the bucket scan dominating a point read. Aligned day partitioning stays either way.
+- Base pages on `meter_readings` stay the analytical preset (1 MiB, 20,000 rows, 64 MiB row groups). `interval_id` reads use the covering index and do not open a base page. Shrinking base pages to 128 KiB helps a full-row `surrogate_key` read and makes a Trino scan touch more pages.
+- No sort pass. The flight ring records HTTP equality lookups, not Trino scans, so it never fires for the engine a sort would serve. A sorted day of about 96,000,000 rows does not fit the compaction buffer. An external sort is a separate project. Z-order stays out: a string id with a shared prefix makes it noise.
+- No bloom on `eic_code`. The soak checks counts and gaps. `point_reader` ignores blooms. `set_bloom_filter_enabled` exists in parquet 58.4 when a Trino filter on `eic_code` is the reported cost.
+- No `ClusteredWriter` change for `day(interval_start)`. A batch on one day already opens one file under `FanoutWriter`. `ClusteredWriter` pays off when one batch spans many partitions and arrives grouped by partition.
+- Dictionary encoding on `surrogate_key` and `interval_id` waits for a profile of dictionary build time. Do not turn it off for `eic_code`: a packed day repeats each customer.
+- The spec stays `day(interval_start)`. `hour(interval_start)` is a metadata-only change for a later query shape. A base-table `bucket(N, eic_code)` multiplies files by N on every flush. At the real flush size (at most 50,000 rows), 16 buckets is on the order of 30,000 data files per day before packing.
+
+**Soak check.** `load-test/sql/invariants.sql` is one Trino statement. Expected row counts come from `AccountingOracle` in Python after the query returns `actual`. Duplicate surrogate keys, more than one active row per `interval_id`, and a gap that is not 15 minutes all expect 0. The cross-check is one `WHERE interval_id IN (...)` and one `POST /query`, 200 ids, under the `max_rows` cap of 10,000. The run fails when `failed_write_requests > 0`. The soak gate, once packing is enabled, is a line in the load-test report: one million customers plus a non-zero revision sample finish an interval inside 15 minutes, that query passes, and the file count after packing is under 100. It is not a `cargo test`. The stock soak still has `small_file_bytes: 0`.
 
 ## 5. Where this solution gives benefits (Performance & Trade-Offs)
 
@@ -984,11 +1018,11 @@ All four phases, the REST server with on-the-fly table optimization, and end-to-
 
 #### 3. On-the-Fly Table Optimization and Maintenance
 - **Autonomous Optimization:** A process with `server.optimize.enabled` compacts data on an interval. `ICEBERG_ROLE=maintain` also plans index compaction on that interval, sweeps dead pointers after a data rewrite, and (when `expire_interval_ms` and `orphan_max_age_ms` are set) expires snapshots and removes orphans. `ICEBERG_ROLE=ingest` and `query` force that loop off so those processes do not take the commit lane. Unset role keeps the single-process behavior.
-- **Lock-Free Health Inspection:** `TableHealth` checks inspect file counts, delete file ratios, and query `layout_scan` rates outside the write lock (cached by snapshot ID), acquiring the table mutex only when compaction or manifest rewrites are necessary.
+- **Lock-Free Health Inspection:** `TableHealth` checks inspect file counts, delete-file counts, and query `layout_scan` rates outside the write lock (cached by snapshot ID), acquiring the table mutex only when compaction or manifest rewrites are necessary. The tick does not open delete files to compute a deleted-row ratio.
 - **Partition-Binned Compaction:** When compaction pass size is capped (`max_files`), `keep_one_partition` ensures rewritten files remain aligned within a single partition, outputting Parquet files with full page and offset indexes.
-- **Slow Cold-Plan Manifest Rewriting:** When manifest lists exceed 30 manifests or cold planning latency rises, the optimizer triggers `rewrite_manifests` to compact the manifest tree.
+- **Slow Cold-Plan Manifest Rewriting:** When manifest lists exceed 30 manifests and a cold plan is slow, the optimizer triggers `rewrite_manifests` as its own commit. A maintain-role tick also rewrites when the list is longer than 50, with no query traffic required. Compaction still takes that tick when it is due.
 - **Dynamic Auto-Indexing:** The optimizer monitors `/query` equality patterns in a rolling flight ring. High-frequency queries trigger autonomous index creation (`IndexUse::Shadow` during initial build, graduating to `Active` after verification, or transitioning to `Disabled` if write overhead exceeds benefit). Primary key and user-created indexes are protected from auto-disabling.
-- **Prometheus Observability:** A dedicated `/metrics` endpoint exposes Prometheus-compatible histograms and counters for write stage durations (`prepare`, `lock_wait`, `mutate`), query stages (`plan`, `index`, `point_read`, `data_scan`), optimizer runs, conflicts, and cache hits.
+- **Prometheus Observability:** A dedicated `/metrics` endpoint exposes Prometheus-compatible histograms and counters for write stage durations (`prepare`, `lock_wait`, `mutate`), query stages (`plan`, `index`, `point_read`, `data_scan`), optimizer runs, conflicts, and cache hits. Table-health gauges (data files, mean file size, manifests, snapshots, delete files, open partition) and their thresholds are scrape values. This process does not alert.
 - **Partition Drops:** `Maintenance::drop_partition` drops data files and aligned index files matching an equality predicate directly from metadata without rewriting Parquet files.
 
 #### 4. Physical Parquet Layout & Property Control Planes
@@ -1049,3 +1083,4 @@ The following tasks and architectural enhancements remain open:
    - **#3134:** Sealed `TableCommit::builder` and `TransactionAction` / custom table requirements.
    - **#2678 / #2203:** Upstream `RowDelta` and official Puffin deletion vector writing APIs.
    - **#2784:** Upstream multi-table transactional commits.
+9. **Frequent-write follow-ups:** The file-layout work is implemented (§4.6). Still deferred until a profile shows the cost: index buckets above 8, smaller base pages on `meter_readings`, a sort or Z-order pass, a bloom on `eic_code`, `ClusteredWriter`, and dictionary-encoding changes. A partition overwrite for a full-slice replace is not implemented. The soak gate in §4.6 is a load-test report line, and the stock soak still sets `small_file_bytes: 0`.

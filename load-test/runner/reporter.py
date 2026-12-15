@@ -157,7 +157,7 @@ Result files in the run directory: `method.md`, `run.json`, `metrics.jsonl`, `me
 | Ingestion Batch Size | Random `[{config.get('min_batch_size', 1)}, {config.get('max_batch_size', 5000)}]` | Dynamic payload size per HTTP write request |
 | Duplicate Interval Rate | `{config.get('duplicate_rate', 0.05) * 100:.1f}%` | Rate of exact interval retransmissions |
 | Value Revision Rate | `{config.get('revision_rate', 0.03) * 100:.1f}%` | Rate of successors (value and/or ESTIMATED ↔ VALIDATED) |
-| Iceberg Format Version | `Format V2` | Uses position deletes for Merge-on-Read |
+| Iceberg Format Version | `Format V{int(config.get('format_version', 3))}` | Uses deletion vectors for Merge-on-Read on v3, position deletes on v2 |
 | Dynamic indexes | `{'ON' if config.get('dynamic_indexes') else 'OFF'}` | When ON, no `idx_interval_id`; writer must create `auto_interval_id` |
 | Table Name | `{config.get('table_name', 'metering.meter_readings')}` | Target table exposed by `iceberg-rest-server` |
 
