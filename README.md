@@ -1,8 +1,22 @@
 # iceberg-index-ext
 
+**Use a covering Iceberg index for point lookups. Leave sidecar flags off.** On the 30–31 Dec 2026
+Docker-host query soak, the covering index reached 47.90 queries per second with p95 latency
+386.4 ms. A scan without that index reached 5.22 qps, p95 2,541.5 ms. Sidecar index-data without
+the covering index reached 2.13 qps, p95 5,573.0 ms. Full numbers are in
+[docs/load-test-results.md](docs/load-test-results.md).
+
 Secondary indexes, indexed SQL, and fast merge-on-read point updates for
 [`apache/iceberg-rust`](https://github.com/apache/iceberg-rust). The crate needs **no fork**: it
 builds on the published `iceberg 0.11` crate, and each index is an ordinary Iceberg table.
+
+A covering index is a secondary Iceberg table. It stores the lookup key together with the extra
+columns a query needs (`INCLUDE`), so a matching lookup can answer from the index without reading
+every base-table row. A sidecar is optional metadata written next to each Parquet data file. A
+block candidate is one slice of that data file: the sidecar stores the slice’s first and last
+row, its minimum and maximum key, and a bloom filter. A lookup that uses sidecars skips slices
+that cannot contain the key, then scans the remaining slices and re-checks each row. A query
+soak is a timed run of repeated queries after ingest has stopped.
 
 - **Point lookups.** You get `WHERE col = x` and `col IN (..)` from an index table that is
   bucketed and sorted by key. The index returns `(file_path, pos)` pointers, and only the matching
@@ -19,9 +33,10 @@ builds on the published `iceberg 0.11` crate, and each index is an ordinary Iceb
 - **Maintenance.** Covers data compaction with pointer remapping, index compaction, snapshot
   expiry, and orphan-file cleanup.
 - **Optional Parquet sidecars.** Off by default. When enabled, each data file can carry
-  `*.sidecar` metadata: index data above the leaf, X-ray maps, and mergeable column
-  statistics. Lookups still match a plain scan. X-ray maps are stored and used for layout
-  routing. Lookups do not read X-ray byte ranges.
+  `*.sidecar` metadata: block-candidate index data, X-ray maps, and mergeable column
+  statistics. Index-data sidecars store per-block min/max and bloom filters, not lists of
+  matching row positions. Lookups still match a plain scan. X-ray maps are stored and used
+  for layout routing. Lookups do not read X-ray byte ranges.
 
 ## Install
 
@@ -150,7 +165,7 @@ in a YAML file. It does not create the table. `server.log_level` (default `info`
 is not read. Indexes are created with
 `POST /v1/tables/{ns}/{table}/indexes`, or with `IndexManager` / SQL. Appends and merge-on-read writes to one
 table can share a commit when `group_commit_linger_ms` is non-zero (default 0).
-`group_commit_max_batch_rows` defaults to 50000. `server.ingest_buffer.enabled: true` groups HTTP writes through a time window (one data file per destination when they fit); `enabled: false` commits each request alone; omitting `enabled` keeps the linger grouper. On that managed path a duplicate key is `409 duplicate_key` (`scope`, `row_index`), a changed table binding is `409 binding_changed`, and a plan that cannot fit the scratch allowance is `422 write_working_set_too_large`. A full buffer is `429 buffer_full`. A worker deadline before submission is `504 flush_not_committed`; shutdown before submission is `503 drain_aborted` (new admissions are `503 draining`). A lost commit whose snapshot cannot be found on `main` is `500 commit_unknown`. Old YAML keeps the previous `400 invalid_request` / `409 conflict` mapping. See [docs/DESIGN.md](docs/DESIGN.md) §6, “Windowed HTTP ingestion”. `index_ring_depth` (default 4, max 32) is how many
+`group_commit_max_batch_rows` defaults to 50000. `server.ingest_buffer.enabled: true` groups HTTP writes through a time window (one data file per destination when they fit); `enabled: false` commits each request alone; omitting `enabled` keeps the linger grouper. On that managed path a duplicate key is `409 duplicate_key` (`scope`, `row_index`), a changed table binding is `409 binding_changed`, and a plan that cannot fit the scratch allowance is `422 write_working_set_too_large`. A full buffer is `429 buffer_full`. A worker deadline before submission is `504 flush_not_committed`; shutdown before submission is `503 drain_aborted` (new admissions are `503 draining`). A lost commit whose snapshot cannot be found on `main` is `500 commit_unknown`. Old YAML keeps the previous `400 invalid_request` / `409 conflict` mapping. See the windowed HTTP ingestion section of [docs/DESIGN.md](docs/DESIGN.md). `index_ring_depth` (default 4, max 32) is how many
 index Parquet uploads run at once; slots are reused, so this is not one writer per bucket.
 Merge-on-write stays one request per commit. See
 [docs/REST_SERVICE_GUIDE.md](docs/REST_SERVICE_GUIDE.md) and [config.example.yaml](config.example.yaml).
@@ -212,7 +227,13 @@ lookup scans the cached plan instead of reading the index. A point read cannot f
 that file, so the index would only add bytes. A current X-ray sidecar counts as a leaf for that
 check when `ext.sidecar.xray` is on. Lookups do not use X-ray byte ranges for point-read I/O.
 
-Sidecar flags live on the base table and default to off:
+Sidecar flags live on the base table and default to off. Index-data sidecars use the
+block-candidate format: each data file is split into blocks of about `block-bytes`. Each block
+stores its first and last row, the minimum and maximum encoded key in that block, and a bloom
+filter. The sidecar does not store a list of row positions for every key. A lookup skips blocks
+whose min/max or bloom cannot contain the key, scans the remaining blocks, and re-checks each
+row against the key. If the sidecar is missing, stale, or unreadable, the lookup scans the
+whole data file.
 
 | Property | Default | Effect |
 |---|---|---|
@@ -226,7 +247,8 @@ sidecar is ignored. Bloom hits are re-checked against the key. Iceberg index tab
 default secondary-index store. A sidecar lookup does not set `used_index`. Writers store the
 sidecar before the Iceberg commit; a failed commit leaves an unreferenced `.sidecar` until
 orphan cleanup. `SidecarManager::refresh` rebuilds a sidecar when `block-bytes` or `file_id`
-no longer matches.
+no longer matches. The 30-minute load test measured the earlier sidecar format that stored
+matching row positions. It has not been rerun on the block-candidate format.
 
 For the full design, the upstream facts it relies on, and the phase status, see
 [docs/DESIGN.md](docs/DESIGN.md).
@@ -279,7 +301,7 @@ cargo check --locked --no-default-features --features full
 
 `Cargo.toml` denies `unsafe_code`. Release builds keep `overflow-checks` on. `deny.toml` is the license, advisory, ban, and source policy (`cargo deny`). `TableCommitter` is sealed; pass a committer from this crate. Sidecar flags default to off. An index lookup, including a sidecar probe, must match a plain scan.
 
-See [AGENTS.md](AGENTS.md) for the repository layout, conventions, and the sandbox workflow. The design rules are in [docs/DESIGN.md](docs/DESIGN.md) §0.
+See [AGENTS.md](AGENTS.md) for the repository layout, conventions, and the sandbox workflow. The design rules are at the start of [docs/DESIGN.md](docs/DESIGN.md).
 
 ## License
 
