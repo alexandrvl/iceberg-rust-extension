@@ -17,6 +17,7 @@ import trino
 import uvloop
 
 from config import load_spec, soak_settings
+from query_sample import key_sample_sql, scan_ran
 from verifier import TestVerifier, qualified_table
 
 SHAPES = ("interval_1", "interval_50", "pk_1", "cover_1", "part_1")
@@ -48,10 +49,7 @@ def load_keys(config: dict[str, Any], limit: int = 2000) -> list[dict[str, Any]]
     )
     cur = conn.cursor()
     try:
-        cur.execute(
-            "SELECT interval_id, surrogate_key, interval_start, value, status, active "
-            f"FROM {table} WHERE active LIMIT {int(limit)}"
-        )
+        cur.execute(key_sample_sql(table, limit))
         rows = []
         for interval_id, surrogate_key, interval_start, value, status, active in cur.fetchall():
             start = interval_start.isoformat() if hasattr(interval_start, "isoformat") else str(interval_start)
@@ -118,7 +116,7 @@ async def query_worker(
         t0 = time.time()
         ok = False
         used_index = None
-        data_scan_us = None
+        qstats: dict[str, Any] = {}
         matched = 0
         try:
             async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as resp:
@@ -128,7 +126,6 @@ async def query_worker(
                 if ok and isinstance(body, dict):
                     qstats = body.get("stats") or {}
                     used_index = qstats.get("used_index")
-                    data_scan_us = qstats.get("data_scan_us")
                     matched = int(qstats.get("matched_rows") or len(body.get("rows") or []))
                 elif not ok:
                     print(f"[Query {worker_id}] HTTP {resp.status}: {str(body)[:200]}")
@@ -148,7 +145,7 @@ async def query_worker(
                 bucket["latencies"].append(latency_ms)
                 if used_index:
                     bucket["used_index"] += 1
-                if data_scan_us:
+                if scan_ran(qstats):
                     bucket["scan"] += 1
             else:
                 bucket["fail"] += 1

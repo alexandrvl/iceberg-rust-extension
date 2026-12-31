@@ -166,7 +166,7 @@ pub(crate) async fn load_sidecar(file_io: &iceberg::io::FileIO, data_path: &str,
         return Ok(None);
     }
     match codec::decode(&bytes) {
-        Ok(sidecar) if sidecar.file_size == file_size && sidecar.row_count == row_count => Ok(Some(sidecar)),
+        Ok(sidecar) if sidecar.file_size == file_size && sidecar.row_count == row_count && sidecar.file_id == build::file_id_of(data_path) => Ok(Some(sidecar)),
         _ => Ok(None),
     }
 }
@@ -390,6 +390,39 @@ mod tests {
         assert_eq!(ids(&got.batches), scan_ids(&env, &["user3@example.com"]).await);
         assert!(!ids(&got.batches).is_empty());
         assert!(got.stats.sidecar_scan_files > 0);
+    }
+
+    #[tokio::test]
+    async fn mismatched_file_id_is_ignored_and_lookup_matches_scan() {
+        let env = setup().await;
+        append(&env, 0..40).await;
+        SidecarManager::new(env.catalog.clone())
+            .set_config(
+                &env.ident,
+                &SidecarConfig {
+                    index_data: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        SidecarManager::new(env.catalog.clone()).refresh(&env.ident).await.unwrap();
+        let files = sidecar_files(env.dir.path());
+        assert!(!files.is_empty());
+        for path in &files {
+            let bytes = std::fs::read(path).unwrap();
+            let mut sidecar = codec::decode(&bytes).unwrap();
+            sidecar.file_id ^= 1;
+            std::fs::write(path, codec::encode(&sidecar).unwrap()).unwrap();
+        }
+        let q = IndexedQuery::new(env.catalog.clone());
+        let keys = vec![Datum::string("user3@example.com")];
+        let got = q.get_by_keys(&env.ident, "email", &keys, None).await.unwrap();
+        assert_eq!(ids(&got.batches), scan_ids(&env, &["user3@example.com"]).await);
+        assert!(got.stats.sidecar_scan_files > 0);
+        assert!(!got.stats.used_index);
+        let refresh = SidecarManager::new(env.catalog.clone()).refresh(&env.ident).await.unwrap();
+        assert!(refresh.written > 0, "{refresh:?}");
     }
 
     #[tokio::test]

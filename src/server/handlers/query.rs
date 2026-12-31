@@ -105,6 +105,10 @@ pub async fn query(
             "layout_scan": result.stats.layout_scan,
             "footer_hits": result.stats.footer_hits,
             "footer_misses": result.stats.footer_misses,
+            "fallback_files": result.stats.fallback_files,
+            "sidecar_files": result.stats.sidecar_files,
+            "sidecar_scan_files": result.stats.sidecar_scan_files,
+            "xray_files": result.stats.xray_files,
         }
     })))
 }

@@ -184,7 +184,7 @@ async fn index_data_lookup_without_iceberg_index_matches_scan() {
     let got = q.get_by_keys(&env.ident, "email", &keys(&probe), None).await.unwrap();
     assert_eq!(ids(&got.batches), scan_ids(&env, &probe).await);
     assert!(got.stats.sidecar_files > 0);
-    assert!(got.stats.used_index);
+    assert!(!got.stats.used_index);
 }
 
 #[tokio::test]
@@ -347,6 +347,39 @@ async fn statistics_merge_across_files() {
     assert_eq!(id.null_count, 0);
     assert_eq!(id.value_count, 150);
     assert!(id.ndv() > 0);
+}
+
+#[tokio::test]
+async fn changing_block_bytes_rebuilds_sidecars() {
+    let env = setup(FormatVersion::V2).await;
+    append(&env, 0..80, 40).await;
+    enable(
+        &env,
+        SidecarConfig {
+            index_data: true,
+            block_bytes: 262144,
+            ..Default::default()
+        },
+    )
+    .await;
+    let first = SidecarManager::new(env.catalog.clone()).refresh(&env.ident).await.unwrap();
+    assert!(first.written > 0);
+    enable(
+        &env,
+        SidecarConfig {
+            index_data: true,
+            block_bytes: 65536,
+            ..Default::default()
+        },
+    )
+    .await;
+    let second = SidecarManager::new(env.catalog.clone()).refresh(&env.ident).await.unwrap();
+    assert!(second.written > 0, "{second:?}");
+    assert_eq!(second.skipped, 0, "{second:?}");
+    let q = IndexedQuery::new(env.catalog.clone());
+    let probe = ["user3@example.com"];
+    let got = q.get_by_keys(&env.ident, "email", &keys(&probe), None).await.unwrap();
+    assert_eq!(ids(&got.batches), scan_ids(&env, &probe).await);
 }
 
 #[tokio::test]

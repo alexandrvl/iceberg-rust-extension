@@ -61,7 +61,7 @@ pub struct LookupStats {
     /// Indexed files read with a filtered scan because the point read was estimated to
     /// read more bytes (hits spread over most pages).
     pub scan_routed_files: usize,
-    /// Whether an index was used at all.
+    /// Whether an Iceberg index table was used. A sidecar probe does not set this.
     pub used_index: bool,
     /// Whether the base snapshot's file plan came from the per-snapshot plan cache
     /// (no manifest reads).
@@ -564,6 +564,7 @@ pub(crate) async fn lookup_impl(
         let mut stream = stream;
         let mut batches = Vec::new();
         let mut rows = 0usize;
+        let scan_started = Instant::now();
         while let Some(b) = stream.try_next().await? {
             let b = recheck_probes(&normalize_file_col(&b)?, &read_schema_x, &ready, combine)?;
             rows += b.num_rows();
@@ -572,6 +573,7 @@ pub(crate) async fn lookup_impl(
                 break;
             }
         }
+        stats.data_scan_us = scan_started.elapsed().as_micros() as u64;
         return finish(batches, &out_schema_x, stats, limit);
     }
     // 1. The snapshot's unfiltered plan (cached per snapshot, see [`SnapshotPlan`]).
@@ -978,7 +980,6 @@ async fn sidecar_lookup(
     let (snap_plan, plan_source) = cache.plan(table, current).await?;
     stats.plan_cached = plan_source == PlanSource::Cached;
     stats.plan_incremental = plan_source == PlanSource::Incremental;
-    stats.used_index = true;
     let mut point = Vec::new();
     let mut scan = Vec::new();
     for (path, task) in &snap_plan.tasks {

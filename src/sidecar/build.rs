@@ -87,7 +87,7 @@ async fn build_sidecar(table: &Table, path: &str, file_size: u64, row_count: u64
     })
 }
 
-fn file_id_of(path: &str) -> u64 {
+pub(crate) fn file_id_of(path: &str) -> u64 {
     u64::from(crc32fast::hash(path.as_bytes()))
 }
 

@@ -158,14 +158,15 @@ so a table with no sidecar properties keeps the current lookup and write path.
 | Property | Default | Section |
 |---|---|---|
 | `ext.sidecar.index-data` | `false` | Index data above the leaf: `fn(predicate) => (row numbers)` |
-| `ext.sidecar.xray` | `false` | X-ray leaf: `fn(column, rows) => byte offsets` |
+| `ext.sidecar.xray` | `false` | X-ray maps stored per file. Layout routing treats a current X-ray as a leaf. |
 | `ext.sidecar.statistics` | `false` | Mergeable column sketches |
 | `ext.sidecar.block-bytes` | `262144` | Target compressed size of one index-data block |
 
 One sidecar file is written per data file as `<data-file>.sidecar`. The header stores a fingerprint
-(`file_size`, `row_count`) and a stable 64-bit `file_id` hashed from the path. A fingerprint
-mismatch, a corrupt sidecar, a sidecar larger than 64 MiB, or a sidecar that does not cover the
-probed column is ignored and the data file is scanned.
+(`file_size`, `row_count`), a stable 64-bit `file_id` hashed from the path, and the `block-bytes`
+used to build index data. A fingerprint or `file_id` mismatch, a corrupt sidecar, a sidecar larger
+than 64 MiB, or a sidecar that does not cover the probed column is ignored and the data file is
+scanned. `SidecarManager::refresh` rebuilds when `block-bytes` or `file_id` no longer matches.
 
 **Index data.** Consecutive Parquet pages are grouped into blocks of about `block-bytes`. Each
 block stores first/last row, min, max, and a bloom. Indexable columns also store inverted postings
@@ -176,19 +177,22 @@ and scans any live file whose sidecar is missing or whose point read cannot fini
 with a current sidecar are probed instead of scanned.
 
 **X-rays.** Page `(first_row, row_count, offset, compressed_size)` is copied from the Parquet
-offset index. A file with no offset index stores the column-chunk range. `xray_ranges` maps
-`(column, rows)` to coalesced byte ranges. Decode still uses parquet-rs. A current X-ray counts as
-a leaf when deciding whether a dominant file can be point-read.
+offset index. A file with no offset index stores the column-chunk range. `xray_ranges` can map
+`(column, rows)` to coalesced byte ranges for callers that ask. Lookups do not call `xray_ranges`
+and do not use those byte ranges for point-read I/O. Decode still uses parquet-rs. A current
+X-ray counts as a leaf when deciding whether a dominant file can be point-read.
 
 **Statistics.** Per column: null count, value count, min, max, and a HyperLogLog sketch. Merge is
 min/max union, count sum, and sketch union. `SidecarManager::merged_statistics` is the planner
 input. Default index-cost estimates stay unchanged unless this flag is on.
 
 `SidecarManager::set_config` writes the properties. `SidecarManager::refresh` builds missing
-sidecars for live Parquet data files. `RowMutator` and data compaction write sidecars for files
-they create when any flag is on. A sidecar of a referenced data file is referenced by orphan
-cleanup. Deletes stay on the existing V2 position-delete and V3 deletion-vector filters. No
-tombstones.
+sidecars for live Parquet data files, and rebuilds a sidecar whose `block-bytes` or `file_id`
+changed. `RowMutator` and data compaction write sidecars for files they create when any flag is
+on. Those sidecar objects are written before the Iceberg commit. A failed commit leaves
+unreferenced `.sidecar` files until orphan cleanup. A sidecar of a referenced data file is
+referenced by orphan cleanup. Deletes stay on the existing V2 position-delete and V3
+deletion-vector filters. No tombstones. A sidecar probe does not set `LookupStats::used_index`.
 
 ### Standard reader and format compatibility (v2 and v3)
 Base tables managed or updated by `iceberg-index-ext` maintain 100% specification compliance with
@@ -1018,7 +1022,8 @@ limiter-bound near 1,111 rows/s. The covering index showed up as query cost.
 
 **Do not use sidecar index-data as a substitute for that covering index.** C3 (PK only,
 `ext.sidecar.index-data=true`, block-bytes 262144) query soak: 2.13 qps, p95 5,573.0 ms.
-Interval shapes set `used_index` on every success and still ran slower than the C1 scan.
+That soak reported `used_index` on every success because sidecar lookups then set that bit.
+Sidecar lookups no longer set `used_index`. Interval shapes still ran slower than the C1 scan.
 On this host and table size, sidecar probe lost to both the covering-index path and the scan.
 
 **Leave sidecar flags off by default.** Defaults in §1 stay `false`. Enabling all three sidecar
@@ -1033,7 +1038,8 @@ The 0.18 qps gap is noise, and C5 p95 was worse than C0. C6: 42.05 qps, p95 467.
 p99 812.6 ms; C6 index tables had 1,200 data files each versus 413–523 on C4/C5. C2 query
 28.89 qps is not comparable one-for-one: the C2 layout dump ran about 6 hours after the write,
 after maintenance compaction (160 data files / 111 delete files versus ~300 / ~300 on dumps
-taken immediately after write). Keep sidecar flags off by default.
+taken immediately after write). The matrix driver now dumps layout immediately after write
+and refuses a hours-later dump as the post-write layout. Keep sidecar flags off by default.
 
 **X-ray alone did not beat the stock covering-index path on this mix.** C4 query soak:
 43.96 qps, p95 466.4 ms, PK p95 289 ms versus C0 47.90 qps, p95 386.4 ms, PK p95 285 ms.

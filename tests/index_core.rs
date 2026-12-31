@@ -321,6 +321,7 @@ async fn index_on_empty_table_and_no_index_fallback() {
     append(&env, 0..100, 100).await;
     let r = q.get_by_keys(&env.ident, "email", &keys(&["user5@example.com"]), None).await.unwrap();
     assert!(!r.stats.used_index);
+    assert!(r.stats.data_scan_us > 0, "{:?}", r.stats);
     assert_eq!(ids(&r.batches), vec![5]);
 
     // index on a long column

@@ -76,7 +76,8 @@ Sidecar object counts include leftovers from rewritten data files, so they can e
 - 1,111.1 ingest rows/s (achieved 1,080–1,093).
 - 1,111 query/s (best 48.08).
 - C2 layout immediately after write.
-- Query-response sidecar counters (`sidecar_files` is absent; sidecar use is inferred from layout and `used_index`).
+- Query-response sidecar counters on this matrix (`sidecar_files` was absent then; sidecar use was inferred from layout and `used_index`). Later query responses include `sidecar_files`, `sidecar_scan_files`, and `xray_files`, and sidecar lookups leave `used_index` false.
+- Query soak keys sampled with `ORDER BY random()` rather than the first 2000 Trino rows. `data_scan=0` is not treated as proof that a scan did not run.
 - Closed-loop capacity soak and 24-client query pass (optional, not run).
 
 Matrix finished 14:21 EET on 31 Dec 2026.

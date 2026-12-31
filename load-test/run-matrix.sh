@@ -103,7 +103,21 @@ write_complete() {
 
 layout_complete() {
   local cfg="$1"
-  [ -f "$REPORTS_HOST/matrix/${cfg}-write/layout.json" ]
+  local layout="$REPORTS_HOST/matrix/${cfg}-write/layout.json"
+  local ended
+  ended="$("${MATRIX_PY[@]}" write-ended-at "$REPORTS_HOST/matrix/${cfg}-write" "$CUSTOMERS" "$WRITE_DURATION")"
+  [ -n "$ended" ] && "${MATRIX_PY[@]}" layout-post-write "$layout" "$ended"
+}
+
+write_ended_recently() {
+  local cfg="$1"
+  local ended delay
+  ended="$("${MATRIX_PY[@]}" write-ended-at "$REPORTS_HOST/matrix/${cfg}-write" "$CUSTOMERS" "$WRITE_DURATION")"
+  [ -n "$ended" ] || return 1
+  delay="$(python3 -c 'import datetime,sys
+ended=datetime.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00"))
+print(int(datetime.datetime.now(datetime.timezone.utc).timestamp()-ended.timestamp()))' "$ended")"
+  [ "$delay" -ge 0 ] && [ "$delay" -le 900 ]
 }
 
 query_complete() {
@@ -236,10 +250,14 @@ for cfg in $CONFIGS; do
     SKIP_BUILD=1
   fi
 
-  if [ "$MATRIX_RESUME" != "1" ] || ! layout_complete "$cfg"; then
+  if layout_complete "$cfg"; then
+    echo "Keeping post-write layout dump for $cfg."
+  elif [ "$reuse_stack" = "0" ] || write_ended_recently "$cfg"; then
     run_layout "$cfg"
   else
-    echo "Keeping existing layout dump for $cfg."
+    echo "Refusing a hours-later layout dump as the post-write layout for $cfg."
+    printf '%s\n' "{\"config_id\":\"$cfg\",\"refused\":true,\"reason\":\"layout dump would not be immediately after write\"}" \
+      > "$REPORTS_HOST/matrix/${cfg}-write/layout-refused.json"
   fi
 
   if [ "$MATRIX_RESUME" != "1" ] || ! query_complete "$cfg"; then

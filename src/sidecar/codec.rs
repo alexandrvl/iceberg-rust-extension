@@ -31,7 +31,7 @@ pub(crate) struct Sidecar {
 
 impl Sidecar {
     pub fn covers(&self, cfg: &crate::sidecar::SidecarConfig) -> bool {
-        (!cfg.index_data || (self.flags & FLAG_INDEX != 0 && self.index.is_some()))
+        (!cfg.index_data || (self.flags & FLAG_INDEX != 0 && self.index.is_some() && self.block_bytes == cfg.block_bytes))
             && (!cfg.xray || (self.flags & FLAG_XRAY != 0 && self.xray.is_some()))
             && (!cfg.statistics || (self.flags & FLAG_STATS != 0 && self.stats.is_some()))
     }

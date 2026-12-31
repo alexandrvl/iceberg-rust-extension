@@ -80,6 +80,7 @@ def dump_layout() -> dict[str, Any]:
         layout = {
             "dumped_at": datetime.now(timezone.utc).isoformat(),
             "config_id": config.get("config_id"),
+            "post_write": True,
             "base": _table_layout(cur, catalog, schema, table),
             "indexes": {},
         }

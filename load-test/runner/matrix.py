@@ -47,6 +47,48 @@ def latest_write_run(root: str, customers: int, duration: str) -> str:
     return best[1] if best else ""
 
 
+LAYOUT_MAX_DELAY_SEC = 15 * 60
+
+
+def _parse_time(value: str) -> datetime.datetime | None:
+    if not value:
+        return None
+    text = value.replace("Z", "+00:00")
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed
+
+
+def layout_is_post_write(layout_path: str, write_ended_at: str, max_delay_sec: int = LAYOUT_MAX_DELAY_SEC) -> bool:
+    if not os.path.isfile(layout_path):
+        return False
+    try:
+        layout = json.load(open(layout_path, encoding="utf-8"))
+    except Exception:
+        return False
+    dumped = _parse_time(str(layout.get("dumped_at") or ""))
+    ended = _parse_time(write_ended_at)
+    if dumped is None or ended is None:
+        return False
+    delay = (dumped - ended).total_seconds()
+    return 0 <= delay <= max_delay_sec
+
+
+def write_ended_at(root: str, customers: int, duration: str) -> str:
+    path = latest_write_run(root, customers, duration)
+    if not path:
+        return ""
+    try:
+        data = json.load(open(path, encoding="utf-8"))
+    except Exception:
+        return ""
+    return str(data.get("ended_at") or "")
+
+
 def query_complete(path: str) -> bool:
     if not os.path.isfile(path):
         return False
@@ -145,6 +187,15 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("query-complete")
     p.add_argument("path")
 
+    p = sub.add_parser("write-ended-at")
+    p.add_argument("root")
+    p.add_argument("customers", type=int)
+    p.add_argument("duration")
+
+    p = sub.add_parser("layout-post-write")
+    p.add_argument("layout_path")
+    p.add_argument("write_ended_at")
+
     p = sub.add_parser("live-table-matches")
     p.add_argument("cfg")
     p.add_argument("yaml_path")
@@ -163,6 +214,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "query-complete":
         return 0 if query_complete(args.path) else 1
+    if args.cmd == "write-ended-at":
+        print(write_ended_at(args.root, args.customers, args.duration))
+        return 0
+    if args.cmd == "layout-post-write":
+        return 0 if layout_is_post_write(args.layout_path, args.write_ended_at) else 1
     if args.cmd == "live-table-matches":
         live_table_matches(args.cfg, args.yaml_path)
         return 0

@@ -19,8 +19,9 @@ builds on the published `iceberg 0.11` crate, and each index is an ordinary Iceb
 - **Maintenance.** Covers data compaction with pointer remapping, index compaction, snapshot
   expiry, and orphan-file cleanup.
 - **Optional Parquet sidecars.** Off by default. When enabled, each data file can carry
-  `*.sidecar` metadata: index data above the leaf, X-ray byte-offset maps, and mergeable
-  column statistics. Lookups still match a plain scan.
+  `*.sidecar` metadata: index data above the leaf, X-ray maps, and mergeable column
+  statistics. Lookups still match a plain scan. X-ray maps are stored and used for layout
+  routing. Lookups do not read X-ray byte ranges.
 
 ## Install
 
@@ -209,20 +210,23 @@ read time and removed by compaction. This means no tombstones are needed.
 When one file holds almost all of the snapshot and that file has no Parquet offset index, a
 lookup scans the cached plan instead of reading the index. A point read cannot fetch less than
 that file, so the index would only add bytes. A current X-ray sidecar counts as a leaf for that
-check when `ext.sidecar.xray` is on.
+check when `ext.sidecar.xray` is on. Lookups do not use X-ray byte ranges for point-read I/O.
 
 Sidecar flags live on the base table and default to off:
 
 | Property | Default | Effect |
 |---|---|---|
 | `ext.sidecar.index-data` | `false` | Write and probe per-file index data (`predicate` → row numbers). Used when no Iceberg index is usable, and for catch-up files. |
-| `ext.sidecar.xray` | `false` | Write X-ray maps from `(column, rows)` to byte offsets. |
+| `ext.sidecar.xray` | `false` | Write X-ray maps. Layout routing treats a current X-ray as a leaf. Lookups do not read those byte ranges. |
 | `ext.sidecar.statistics` | `false` | Write mergeable per-column sketches. `SidecarManager::merged_statistics` unions them. |
 | `ext.sidecar.block-bytes` | `262144` | Target size of one index-data block. |
 
 A sidecar sits next to its data file as `<data-file>.sidecar`. A missing, stale, or unreadable
 sidecar is ignored. Bloom hits are re-checked against the key. Iceberg index tables stay the
-default secondary-index store.
+default secondary-index store. A sidecar lookup does not set `used_index`. Writers store the
+sidecar before the Iceberg commit; a failed commit leaves an unreferenced `.sidecar` until
+orphan cleanup. `SidecarManager::refresh` rebuilds a sidecar when `block-bytes` or `file_id`
+no longer matches.
 
 For the full design, the upstream facts it relies on, and the phase status, see
 [docs/DESIGN.md](docs/DESIGN.md).
