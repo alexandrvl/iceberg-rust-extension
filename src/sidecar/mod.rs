@@ -188,7 +188,7 @@ pub(crate) async fn probe_file(
         return Ok(None);
     };
     match sidecar.index.as_ref() {
-        Some(index) => Ok(probe::probe_index(index, column, keys)),
+        Some(index) => Ok(probe::probe_index(index, column, keys, row_count)),
         None => Ok(None),
     }
 }

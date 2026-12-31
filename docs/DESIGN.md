@@ -157,7 +157,7 @@ so a table with no sidecar properties keeps the current lookup and write path.
 
 | Property | Default | Section |
 |---|---|---|
-| `ext.sidecar.index-data` | `false` | Index data above the leaf: `fn(predicate) => (row numbers)` |
+| `ext.sidecar.index-data` | `false` | Index data above the leaf: `fn(predicate) => matching blocks` |
 | `ext.sidecar.xray` | `false` | X-ray maps stored per file. Layout routing treats a current X-ray as a leaf. |
 | `ext.sidecar.statistics` | `false` | Mergeable column sketches |
 | `ext.sidecar.block-bytes` | `262144` | Target compressed size of one index-data block |
@@ -165,16 +165,17 @@ so a table with no sidecar properties keeps the current lookup and write path.
 One sidecar file is written per data file as `<data-file>.sidecar`. The header stores a fingerprint
 (`file_size`, `row_count`), a stable 64-bit `file_id` hashed from the path, and the `block-bytes`
 used to build index data. A fingerprint or `file_id` mismatch, a corrupt sidecar, a sidecar larger
-than 64 MiB, or a sidecar that does not cover the probed column is ignored and the data file is
-scanned. `SidecarManager::refresh` rebuilds when `block-bytes` or `file_id` no longer matches.
+than 64 MiB, an unsupported sidecar version, or a sidecar that does not cover the probed column
+is ignored and the data file is scanned. `SidecarManager::refresh` rebuilds when `block-bytes`
+or `file_id` no longer matches.
 
 **Index data.** Consecutive Parquet pages are grouped into blocks of about `block-bytes`. Each
-block stores first/last row, min, max, and a bloom. Indexable columns also store inverted postings
-from encoded value to file row numbers. Equality probe skips blocks by min/max and bloom, then
-emits candidate rows. False positives are removed by the existing key re-check. Several predicates
-intersect or union at row level. When no Iceberg index is usable, a lookup probes these sidecars
-and scans any live file whose sidecar is missing or whose point read cannot finish. Catch-up files
-with a current sidecar are probed instead of scanned.
+block stores first/last row, min, max, and a bloom. Sidecars do not store row-position lists for
+indexable columns. Equality probe skips blocks by min/max and bloom, then returns the matching
+blocks. Those blocks are scanned and re-checked against the key. Several predicates intersect or
+union at row level. When no Iceberg index is usable, a lookup probes these sidecars and scans any
+live file whose sidecar is missing or whose block scan cannot finish. Catch-up files with a
+current sidecar are probed instead of scanned.
 
 **X-rays.** Page `(first_row, row_count, offset, compressed_size)` is copied from the Parquet
 offset index. A file with no offset index stores the column-chunk range. `xray_ranges` can map

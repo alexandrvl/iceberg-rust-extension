@@ -7,7 +7,7 @@ use iceberg::Result;
 use iceberg::spec::{Datum, PrimitiveLiteral, PrimitiveType, Type};
 use iceberg::table::Table;
 
-use super::codec::{IndexColumn, IndexData, Xray};
+use super::codec::{IndexData, Xray};
 use super::config_of;
 
 /// HyperLogLog register count (`p = 12`).
@@ -25,7 +25,7 @@ pub struct ByteRange {
 /// Candidate rows of one equality probe. False positives are possible until the key re-check.
 #[derive(Debug, Clone, Default)]
 pub struct SidecarProbe {
-    /// File-relative row numbers that may match.
+    /// File-relative row numbers in blocks that may match.
     pub rows: BTreeSet<i64>,
 }
 
@@ -66,34 +66,38 @@ pub struct TableStats {
     pub columns: BTreeMap<i32, ColumnStats>,
 }
 
-pub(crate) fn probe_index(index: &IndexData, column: &str, keys: &[Datum]) -> Option<SidecarProbe> {
+pub(crate) fn probe_index(index: &IndexData, column: &str, keys: &[Datum], row_count: u64) -> Option<SidecarProbe> {
     let Some(col) = index.columns.iter().find(|c| c.name == column) else {
         // The sidecar does not cover this column. The caller must scan the file.
         return None;
     };
     let mut rows = BTreeSet::new();
+    let last_file_row = row_count.saturating_sub(1) as i64;
     for key in keys {
         let encoded = encode_datum(key)?;
-        if !blocks_may_contain(col, &encoded) {
-            continue;
-        }
-        if let Some(hit) = col.postings.get(&encoded) {
-            rows.extend(hit.iter().copied());
+        for block in &col.blocks {
+            if !block_may_contain(block, &encoded) {
+                continue;
+            }
+            let first = block.first_row.max(0);
+            let last = if row_count == 0 { block.last_row } else { block.last_row.min(last_file_row) };
+            if first > last {
+                continue;
+            }
+            rows.extend(first..=last);
         }
     }
     Some(SidecarProbe { rows })
 }
 
-fn blocks_may_contain(col: &IndexColumn, encoded: &[u8]) -> bool {
-    col.blocks.iter().any(|block| {
-        if !bloom_may_contain(&block.bloom, encoded) {
-            return false;
-        }
-        match (&block.min, &block.max) {
-            (Some(min), Some(max)) => encoded >= min.as_slice() && encoded <= max.as_slice(),
-            _ => true,
-        }
-    })
+fn block_may_contain(block: &super::codec::IndexBlock, encoded: &[u8]) -> bool {
+    if !bloom_may_contain(&block.bloom, encoded) {
+        return false;
+    }
+    match (&block.min, &block.max) {
+        (Some(min), Some(max)) => encoded >= min.as_slice() && encoded <= max.as_slice(),
+        _ => true,
+    }
 }
 
 pub(crate) fn xray_ranges(xray: &Xray, column: &str, rows: &[i64]) -> Vec<ByteRange> {
@@ -295,4 +299,53 @@ pub(crate) fn empty_hll() -> Vec<u8> {
 
 pub(crate) fn empty_bloom() -> [u8; 32] {
     [0; 32]
+}
+
+#[cfg(test)]
+mod tests {
+    use iceberg::spec::Datum;
+
+    use super::*;
+    use crate::sidecar::codec::{IndexBlock, IndexColumn, IndexData};
+
+    fn email_block(first: i64, last: i64, value: &str) -> IndexBlock {
+        let encoded = value.as_bytes();
+        let mut bloom = empty_bloom();
+        bloom_insert(&mut bloom, encoded);
+        IndexBlock {
+            first_row: first,
+            last_row: last,
+            min: Some(encoded.to_vec()),
+            max: Some(encoded.to_vec()),
+            bloom,
+        }
+    }
+
+    #[test]
+    fn probe_returns_every_row_of_matching_blocks() {
+        let index = IndexData {
+            columns: vec![IndexColumn {
+                field_id: 2,
+                name: "email".into(),
+                type_tag: 3,
+                blocks: vec![email_block(0, 3, "a@example.com"), email_block(4, 7, "z@example.com")],
+            }],
+        };
+        let hit = probe_index(&index, "email", &[Datum::string("a@example.com")], 8).unwrap();
+        assert_eq!(hit.rows, (0..=3).collect());
+    }
+
+    #[test]
+    fn probe_clamps_untrusted_block_rows_to_the_file() {
+        let index = IndexData {
+            columns: vec![IndexColumn {
+                field_id: 2,
+                name: "email".into(),
+                type_tag: 3,
+                blocks: vec![email_block(0, i64::MAX, "a@example.com")],
+            }],
+        };
+        let hit = probe_index(&index, "email", &[Datum::string("a@example.com")], 4).unwrap();
+        assert_eq!(hit.rows, (0..=3).collect());
+    }
 }

@@ -356,7 +356,14 @@ fn select(meta: &ParquetMetaData, positions: &BTreeSet<i64>) -> SelectionPlan {
             if p > cursor {
                 plan.selectors.push(RowSelector::skip((p - cursor) as usize));
             }
-            plan.selectors.push(RowSelector::select(1));
+            if let Some(last) = plan.selectors.last_mut()
+                && !last.skip
+                && p == cursor
+            {
+                last.row_count += 1;
+            } else {
+                plan.selectors.push(RowSelector::select(1));
+            }
             cursor = p + 1;
             rel.push(p - rg_start);
         }

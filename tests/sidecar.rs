@@ -349,6 +349,37 @@ async fn statistics_merge_across_files() {
     assert!(id.ndv() > 0);
 }
 
+async fn block_candidate_lookup_matches_scan(version: FormatVersion) {
+    let env = setup(version).await;
+    append(&env, 0..240, 80).await;
+    enable(
+        &env,
+        SidecarConfig {
+            index_data: true,
+            block_bytes: 64,
+            ..Default::default()
+        },
+    )
+    .await;
+    SidecarManager::new(env.catalog.clone()).refresh(&env.ident).await.unwrap();
+    let q = IndexedQuery::new(env.catalog.clone());
+    let probe = ["user3@example.com", "user11@example.com"];
+    let got = q.get_by_keys(&env.ident, "email", &keys(&probe), None).await.unwrap();
+    assert_eq!(ids(&got.batches), scan_ids(&env, &probe).await);
+    assert!(got.stats.sidecar_files > 0);
+    assert!(!got.stats.used_index);
+}
+
+#[tokio::test]
+async fn block_candidate_lookup_matches_scan_v2() {
+    block_candidate_lookup_matches_scan(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn block_candidate_lookup_matches_scan_v3() {
+    block_candidate_lookup_matches_scan(FormatVersion::V3).await;
+}
+
 #[tokio::test]
 async fn changing_block_bytes_rebuilds_sidecars() {
     let env = setup(FormatVersion::V2).await;

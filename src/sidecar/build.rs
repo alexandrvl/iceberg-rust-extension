@@ -1,5 +1,12 @@
 //! Build one sidecar from a Parquet data file.
 
+use super::codec::{IndexBlock, IndexColumn, IndexData, Sidecar, Xray, XrayColumn, XrayPage, encode};
+use super::config::SidecarConfig;
+use super::probe::{ColumnStats, bloom_insert, empty_bloom, empty_hll, hll_insert, ordered_i32, ordered_i64, ordered_i128, type_tag};
+use super::sidecar_path;
+use crate::arrow_util::field_id;
+use crate::error::{ext, unexpected};
+use crate::schema::check_indexable;
 use arrow_array::{
     Array, BinaryArray, Date32Array, Decimal128Array, FixedSizeBinaryArray, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch,
     StringArray, TimestampMicrosecondArray,
@@ -14,15 +21,6 @@ use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::file::metadata::PageIndexPolicy;
-use std::collections::BTreeMap;
-
-use super::codec::{IndexBlock, IndexColumn, IndexData, Sidecar, Xray, XrayColumn, XrayPage, encode};
-use super::config::SidecarConfig;
-use super::probe::{ColumnStats, bloom_insert, empty_bloom, empty_hll, hll_insert, ordered_i32, ordered_i64, ordered_i128, type_tag};
-use super::sidecar_path;
-use crate::arrow_util::field_id;
-use crate::error::{ext, unexpected};
-use crate::schema::check_indexable;
 
 pub(crate) async fn write_sidecar(table: &Table, path: &str, file_size: u64, row_count: u64, cfg: &SidecarConfig) -> Result<()> {
     let sidecar = build_sidecar(table, path, file_size, row_count, cfg).await?;
@@ -232,18 +230,11 @@ fn build_index(
             continue;
         }
         let blocks = blocks_for_column(col, block_bytes, meta, schema)?;
-        let mut postings: BTreeMap<Vec<u8>, Vec<i64>> = BTreeMap::new();
-        for (row, value) in col.values.iter().enumerate() {
-            if let Some(encoded) = value {
-                postings.entry(encoded.clone()).or_default().push(row as i64);
-            }
-        }
         columns.push(IndexColumn {
             field_id: col.field_id,
             name: col.name.clone(),
             type_tag: type_tag(&col.ty),
             blocks,
-            postings,
         });
     }
     Ok(columns)

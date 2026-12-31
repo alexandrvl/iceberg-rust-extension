@@ -216,7 +216,7 @@ Sidecar flags live on the base table and default to off:
 
 | Property | Default | Effect |
 |---|---|---|
-| `ext.sidecar.index-data` | `false` | Write and probe per-file index data (`predicate` → row numbers). Used when no Iceberg index is usable, and for catch-up files. |
+| `ext.sidecar.index-data` | `false` | Write and probe per-file block min/max/bloom. Matching blocks are scanned and re-checked. Used when no Iceberg index is usable, and for catch-up files. |
 | `ext.sidecar.xray` | `false` | Write X-ray maps. Layout routing treats a current X-ray as a leaf. Lookups do not read those byte ranges. |
 | `ext.sidecar.statistics` | `false` | Write mergeable per-column sketches. `SidecarManager::merged_statistics` unions them. |
 | `ext.sidecar.block-bytes` | `262144` | Target size of one index-data block. |

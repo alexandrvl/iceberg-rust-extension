@@ -1,12 +1,10 @@
 //! Binary sidecar layout. One file holds every enabled section for one Parquet data file.
 
-use std::collections::BTreeMap;
-
 use crate::error::{invalid, unexpected};
 use crate::sidecar::probe::ColumnStats;
 
 pub(crate) const MAGIC: &[u8; 4] = b"IXSC";
-pub(crate) const VERSION: u16 = 1;
+pub(crate) const VERSION: u16 = 2;
 
 const FLAG_INDEX: u8 = 1;
 const FLAG_XRAY: u8 = 2;
@@ -37,7 +35,7 @@ impl Sidecar {
     }
 }
 
-/// Per-file index above the leaf: 256 KiB blocks plus optional inverted postings.
+/// Per-file index above the leaf: blocks with min, max, and a bloom.
 #[derive(Debug, Clone)]
 pub(crate) struct IndexData {
     pub columns: Vec<IndexColumn>,
@@ -49,7 +47,6 @@ pub(crate) struct IndexColumn {
     pub name: String,
     pub type_tag: u8,
     pub blocks: Vec<IndexBlock>,
-    pub postings: BTreeMap<Vec<u8>, Vec<i64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,14 +180,6 @@ fn encode_index(index: &IndexData) -> iceberg::Result<Vec<u8>> {
             put_opt_bytes(&mut out, block.max.as_deref())?;
             out.extend_from_slice(&block.bloom);
         }
-        put_u32(&mut out, u32_len(col.postings.len())?);
-        for (key, rows) in &col.postings {
-            put_bytes(&mut out, key)?;
-            put_u32(&mut out, u32_len(rows.len())?);
-            for row in rows {
-                put_i64(&mut out, *row);
-            }
-        }
     }
     Ok(out)
 }
@@ -216,26 +205,11 @@ fn decode_index(bytes: &[u8]) -> iceberg::Result<IndexData> {
                 bloom: cur.bloom()?,
             });
         }
-        let npost = cur.u32()? as usize;
-        // Each posting is at least a u32 key length plus a u32 row count.
-        cur.need(npost, 4 + 4)?;
-        let mut postings = BTreeMap::new();
-        for _ in 0..npost {
-            let key = cur.bytes()?;
-            let nrows = cur.u32()? as usize;
-            cur.need(nrows, 8)?;
-            let mut rows = Vec::new();
-            for _ in 0..nrows {
-                rows.push(cur.i64()?);
-            }
-            postings.insert(key, rows);
-        }
         columns.push(IndexColumn {
             field_id,
             name,
             type_tag,
             blocks,
-            postings,
         });
     }
     Ok(IndexData { columns })
@@ -468,21 +442,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_index_rejects_untrusted_row_count_before_reading_rows() {
-        let mut payload = Vec::new();
-        put_u16(&mut payload, 1);
-        put_i32(&mut payload, 1);
-        put_str(&mut payload, "id").unwrap();
-        payload.push(1);
-        put_u32(&mut payload, 0);
-        put_u32(&mut payload, 1);
-        put_bytes(&mut payload, b"k").unwrap();
-        put_u32(&mut payload, u32::MAX);
-        let err = decode_index(&payload).unwrap_err();
-        assert!(err.to_string().contains("truncated"), "{err}");
-    }
-
-    #[test]
     fn encode_decode_roundtrip_keeps_index_columns() {
         let sidecar = Sidecar {
             flags: FLAG_INDEX,
@@ -502,7 +461,6 @@ mod tests {
                         max: None,
                         bloom: [0; 32],
                     }],
-                    postings: BTreeMap::from([(b"k".to_vec(), vec![0, 1])]),
                 }],
             }),
             xray: None,
@@ -511,5 +469,40 @@ mod tests {
         let bytes = encode(&sidecar).unwrap();
         let decoded = decode(&bytes).unwrap();
         assert_eq!(decoded.index.unwrap().columns[0].name, "id");
+    }
+
+    #[test]
+    fn decode_rejects_sidecar_version_1() {
+        let sidecar = Sidecar {
+            flags: FLAG_INDEX,
+            file_size: 10,
+            row_count: 2,
+            file_id: 3,
+            block_bytes: 262144,
+            index: Some(IndexData {
+                columns: vec![IndexColumn {
+                    field_id: 1,
+                    name: "id".into(),
+                    type_tag: 1,
+                    blocks: vec![IndexBlock {
+                        first_row: 0,
+                        last_row: 1,
+                        min: None,
+                        max: None,
+                        bloom: [0; 32],
+                    }],
+                }],
+            }),
+            xray: None,
+            stats: None,
+        };
+        let mut bytes = encode(&sidecar).unwrap();
+        bytes[4] = 1;
+        bytes[5] = 0;
+        let crc = crc32fast::hash(&bytes[..bytes.len() - 4]);
+        let end = bytes.len();
+        bytes[end - 4..].copy_from_slice(&crc.to_le_bytes());
+        let err = decode(&bytes).unwrap_err();
+        assert!(err.to_string().contains("unsupported sidecar version"), "{err}");
     }
 }
