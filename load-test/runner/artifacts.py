@@ -80,6 +80,8 @@ def method_doc(config: dict[str, Any], heading: bool = True) -> str:
 | Customers | `{config.get('simulated_customers'):,}` |
 | Duplicate rate | `{float(config.get('duplicate_rate', 0)) * 100:.1f}%` |
 | Revision rate | `{float(config.get('revision_rate', 0)) * 100:.1f}%` |
+| Target ingest rate | `{float(config.get('target_rate_rows_per_sec') or 0):.1f} rows/s` (0 = closed-loop) |
+| Config id | `{config.get('config_id', 'stock')}` |
 | Dynamic indexes | {dynamic} |
 | YAML indexes | {indexes} |
 | Spec file | `{config.get('config_path')}` |

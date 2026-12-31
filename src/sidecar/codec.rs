@@ -1,0 +1,439 @@
+//! Binary sidecar layout. One file holds every enabled section for one Parquet data file.
+
+use std::collections::BTreeMap;
+
+use crate::error::{invalid, unexpected};
+use crate::sidecar::probe::ColumnStats;
+
+pub(crate) const MAGIC: &[u8; 4] = b"IXSC";
+pub(crate) const VERSION: u16 = 1;
+
+const FLAG_INDEX: u8 = 1;
+const FLAG_XRAY: u8 = 2;
+const FLAG_STATS: u8 = 4;
+
+const SECTION_INDEX: u8 = 1;
+const SECTION_XRAY: u8 = 2;
+const SECTION_STATS: u8 = 3;
+
+/// Decoded sidecar. A section is `None` when that flag was off at build time.
+#[derive(Debug, Clone)]
+pub(crate) struct Sidecar {
+    pub flags: u8,
+    pub file_size: u64,
+    pub row_count: u64,
+    pub file_id: u64,
+    pub block_bytes: u32,
+    pub index: Option<IndexData>,
+    pub xray: Option<Xray>,
+    pub stats: Option<Vec<ColumnStats>>,
+}
+
+impl Sidecar {
+    pub fn covers(&self, cfg: &crate::sidecar::SidecarConfig) -> bool {
+        (!cfg.index_data || (self.flags & FLAG_INDEX != 0 && self.index.is_some()))
+            && (!cfg.xray || (self.flags & FLAG_XRAY != 0 && self.xray.is_some()))
+            && (!cfg.statistics || (self.flags & FLAG_STATS != 0 && self.stats.is_some()))
+    }
+}
+
+/// Per-file index above the leaf: 256 KiB blocks plus optional inverted postings.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexData {
+    pub columns: Vec<IndexColumn>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IndexColumn {
+    pub field_id: i32,
+    pub name: String,
+    pub type_tag: u8,
+    pub blocks: Vec<IndexBlock>,
+    pub postings: BTreeMap<Vec<u8>, Vec<i64>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IndexBlock {
+    pub first_row: i64,
+    pub last_row: i64,
+    pub min: Option<Vec<u8>>,
+    pub max: Option<Vec<u8>>,
+    pub bloom: [u8; 32],
+}
+
+/// Leaf map from column pages to byte ranges.
+#[derive(Debug, Clone)]
+pub(crate) struct Xray {
+    pub columns: Vec<XrayColumn>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct XrayColumn {
+    pub field_id: i32,
+    pub name: String,
+    pub pages: Vec<XrayPage>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct XrayPage {
+    pub first_row: i64,
+    pub row_count: i32,
+    pub offset: i64,
+    pub compressed_size: i32,
+}
+
+pub(crate) fn encode(sidecar: &Sidecar) -> iceberg::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    body.extend_from_slice(MAGIC);
+    put_u16(&mut body, VERSION);
+    let mut flags = 0u8;
+    if sidecar.index.is_some() {
+        flags |= FLAG_INDEX;
+    }
+    if sidecar.xray.is_some() {
+        flags |= FLAG_XRAY;
+    }
+    if sidecar.stats.is_some() {
+        flags |= FLAG_STATS;
+    }
+    body.push(flags);
+    put_u64(&mut body, sidecar.file_size);
+    put_u64(&mut body, sidecar.row_count);
+    put_u64(&mut body, sidecar.file_id);
+    put_u32(&mut body, sidecar.block_bytes);
+    if let Some(index) = &sidecar.index {
+        put_section(&mut body, SECTION_INDEX, &encode_index(index)?)?;
+    }
+    if let Some(xray) = &sidecar.xray {
+        put_section(&mut body, SECTION_XRAY, &encode_xray(xray)?)?;
+    }
+    if let Some(stats) = &sidecar.stats {
+        put_section(&mut body, SECTION_STATS, &encode_stats(stats)?)?;
+    }
+    let crc = crc32fast::hash(&body);
+    put_u32(&mut body, crc);
+    Ok(body)
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> iceberg::Result<Sidecar> {
+    if bytes.len() < 4 + 2 + 1 + 8 + 8 + 8 + 4 + 4 {
+        return Err(invalid("sidecar is truncated"));
+    }
+    let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
+    let mut crc_arr = [0u8; 4];
+    crc_arr.copy_from_slice(crc_bytes);
+    if crc32fast::hash(body) != u32::from_le_bytes(crc_arr) {
+        return Err(invalid("sidecar checksum mismatch"));
+    }
+    let mut cur = Cursor { bytes: body, pos: 0 };
+    let magic = cur.take(4)?;
+    if magic != MAGIC {
+        return Err(invalid("sidecar magic mismatch"));
+    }
+    let version = cur.u16()?;
+    if version != VERSION {
+        return Err(invalid(format!("unsupported sidecar version {version}")));
+    }
+    let flags = cur.u8()?;
+    let file_size = cur.u64()?;
+    let row_count = cur.u64()?;
+    let file_id = cur.u64()?;
+    let block_bytes = cur.u32()?;
+    let mut index = None;
+    let mut xray = None;
+    let mut stats = None;
+    while cur.remaining() > 0 {
+        let kind = cur.u8()?;
+        let len = cur.u32()? as usize;
+        let payload = cur.take(len)?;
+        match kind {
+            SECTION_INDEX => index = Some(decode_index(payload)?),
+            SECTION_XRAY => xray = Some(decode_xray(payload)?),
+            SECTION_STATS => stats = Some(decode_stats(payload)?),
+            _ => return Err(invalid(format!("unknown sidecar section {kind}"))),
+        }
+    }
+    if flags & FLAG_INDEX != 0 && index.is_none() {
+        return Err(invalid("sidecar index flag set without a section"));
+    }
+    Ok(Sidecar {
+        flags,
+        file_size,
+        row_count,
+        file_id,
+        block_bytes,
+        index,
+        xray,
+        stats,
+    })
+}
+
+fn encode_index(index: &IndexData) -> iceberg::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    put_u16(&mut out, u16_len(index.columns.len())?);
+    for col in &index.columns {
+        put_i32(&mut out, col.field_id);
+        put_str(&mut out, &col.name)?;
+        out.push(col.type_tag);
+        put_u32(&mut out, u32_len(col.blocks.len())?);
+        for block in &col.blocks {
+            put_i64(&mut out, block.first_row);
+            put_i64(&mut out, block.last_row);
+            put_opt_bytes(&mut out, block.min.as_deref())?;
+            put_opt_bytes(&mut out, block.max.as_deref())?;
+            out.extend_from_slice(&block.bloom);
+        }
+        put_u32(&mut out, u32_len(col.postings.len())?);
+        for (key, rows) in &col.postings {
+            put_bytes(&mut out, key)?;
+            put_u32(&mut out, u32_len(rows.len())?);
+            for row in rows {
+                put_i64(&mut out, *row);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_index(bytes: &[u8]) -> iceberg::Result<IndexData> {
+    let mut cur = Cursor { bytes, pos: 0 };
+    let ncols = cur.u16()? as usize;
+    let mut columns = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let field_id = cur.i32()?;
+        let name = cur.string()?;
+        let type_tag = cur.u8()?;
+        let nblocks = cur.u32()? as usize;
+        let mut blocks = Vec::with_capacity(nblocks);
+        for _ in 0..nblocks {
+            blocks.push(IndexBlock {
+                first_row: cur.i64()?,
+                last_row: cur.i64()?,
+                min: cur.opt_bytes()?,
+                max: cur.opt_bytes()?,
+                bloom: cur.bloom()?,
+            });
+        }
+        let npost = cur.u32()? as usize;
+        let mut postings = BTreeMap::new();
+        for _ in 0..npost {
+            let key = cur.bytes()?;
+            let nrows = cur.u32()? as usize;
+            let mut rows = Vec::with_capacity(nrows);
+            for _ in 0..nrows {
+                rows.push(cur.i64()?);
+            }
+            postings.insert(key, rows);
+        }
+        columns.push(IndexColumn {
+            field_id,
+            name,
+            type_tag,
+            blocks,
+            postings,
+        });
+    }
+    Ok(IndexData { columns })
+}
+
+fn encode_xray(xray: &Xray) -> iceberg::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    put_u16(&mut out, u16_len(xray.columns.len())?);
+    for col in &xray.columns {
+        put_i32(&mut out, col.field_id);
+        put_str(&mut out, &col.name)?;
+        put_u32(&mut out, u32_len(col.pages.len())?);
+        for page in &col.pages {
+            put_i64(&mut out, page.first_row);
+            put_i32(&mut out, page.row_count);
+            put_i64(&mut out, page.offset);
+            put_i32(&mut out, page.compressed_size);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_xray(bytes: &[u8]) -> iceberg::Result<Xray> {
+    let mut cur = Cursor { bytes, pos: 0 };
+    let ncols = cur.u16()? as usize;
+    let mut columns = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let field_id = cur.i32()?;
+        let name = cur.string()?;
+        let npages = cur.u32()? as usize;
+        let mut pages = Vec::with_capacity(npages);
+        for _ in 0..npages {
+            pages.push(XrayPage {
+                first_row: cur.i64()?,
+                row_count: cur.i32()?,
+                offset: cur.i64()?,
+                compressed_size: cur.i32()?,
+            });
+        }
+        columns.push(XrayColumn { field_id, name, pages });
+    }
+    Ok(Xray { columns })
+}
+
+fn encode_stats(stats: &[ColumnStats]) -> iceberg::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    put_u16(&mut out, u16_len(stats.len())?);
+    for col in stats {
+        put_i32(&mut out, col.field_id);
+        put_str(&mut out, &col.name)?;
+        out.push(col.type_tag);
+        put_u64(&mut out, col.null_count);
+        put_u64(&mut out, col.value_count);
+        put_opt_bytes(&mut out, col.min.as_deref())?;
+        put_opt_bytes(&mut out, col.max.as_deref())?;
+        out.extend_from_slice(&col.hll);
+    }
+    Ok(out)
+}
+
+fn decode_stats(bytes: &[u8]) -> iceberg::Result<Vec<ColumnStats>> {
+    let mut cur = Cursor { bytes, pos: 0 };
+    let ncols = cur.u16()? as usize;
+    let mut stats = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let field_id = cur.i32()?;
+        let name = cur.string()?;
+        let type_tag = cur.u8()?;
+        let null_count = cur.u64()?;
+        let value_count = cur.u64()?;
+        let min = cur.opt_bytes()?;
+        let max = cur.opt_bytes()?;
+        let hll = cur.hll()?;
+        stats.push(ColumnStats {
+            field_id,
+            name,
+            type_tag,
+            null_count,
+            value_count,
+            min,
+            max,
+            hll,
+        });
+    }
+    Ok(stats)
+}
+
+fn put_section(out: &mut Vec<u8>, kind: u8, payload: &[u8]) -> iceberg::Result<()> {
+    out.push(kind);
+    put_u32(out, u32_len(payload.len())?);
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_str(out: &mut Vec<u8>, s: &str) -> iceberg::Result<()> {
+    put_bytes(out, s.as_bytes())
+}
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> iceberg::Result<()> {
+    put_u32(out, u32_len(bytes.len())?);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+fn put_opt_bytes(out: &mut Vec<u8>, bytes: Option<&[u8]>) -> iceberg::Result<()> {
+    match bytes {
+        Some(b) => {
+            out.push(1);
+            put_bytes(out, b)
+        }
+        None => {
+            out.push(0);
+            Ok(())
+        }
+    }
+}
+
+fn u16_len(n: usize) -> iceberg::Result<u16> {
+    u16::try_from(n).map_err(|_| unexpected("sidecar length exceeds u16"))
+}
+fn u32_len(n: usize) -> iceberg::Result<u32> {
+    u32::try_from(n).map_err(|_| unexpected("sidecar length exceeds u32"))
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+    fn take(&mut self, n: usize) -> iceberg::Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or_else(|| invalid("sidecar overflow"))?;
+        if end > self.bytes.len() {
+            return Err(invalid("sidecar is truncated"));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> iceberg::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> iceberg::Result<u16> {
+        let mut b = [0u8; 2];
+        b.copy_from_slice(self.take(2)?);
+        Ok(u16::from_le_bytes(b))
+    }
+    fn u32(&mut self) -> iceberg::Result<u32> {
+        let mut b = [0u8; 4];
+        b.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(b))
+    }
+    fn u64(&mut self) -> iceberg::Result<u64> {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(b))
+    }
+    fn i32(&mut self) -> iceberg::Result<i32> {
+        let mut b = [0u8; 4];
+        b.copy_from_slice(self.take(4)?);
+        Ok(i32::from_le_bytes(b))
+    }
+    fn i64(&mut self) -> iceberg::Result<i64> {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(self.take(8)?);
+        Ok(i64::from_le_bytes(b))
+    }
+    fn bytes(&mut self) -> iceberg::Result<Vec<u8>> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn string(&mut self) -> iceberg::Result<String> {
+        String::from_utf8(self.bytes()?).map_err(|_| invalid("sidecar string is not utf-8"))
+    }
+    fn opt_bytes(&mut self) -> iceberg::Result<Option<Vec<u8>>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.bytes()?)),
+            _ => Err(invalid("sidecar optional tag")),
+        }
+    }
+    fn bloom(&mut self) -> iceberg::Result<[u8; 32]> {
+        let mut b = [0u8; 32];
+        b.copy_from_slice(self.take(32)?);
+        Ok(b)
+    }
+    fn hll(&mut self) -> iceberg::Result<Vec<u8>> {
+        Ok(self.take(crate::sidecar::probe::HLL_REGS)?.to_vec())
+    }
+}

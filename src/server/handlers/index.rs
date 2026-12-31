@@ -80,7 +80,7 @@ pub async fn create(
     let row_group_size_bytes = body.row_group_size_bytes.or_else(|| table_defaults.and_then(|d| d.row_group_size_bytes));
     let row_group_row_limit = body.row_group_row_limit.or_else(|| table_defaults.and_then(|d| d.row_group_row_limit));
 
-    let _gate = state.write_locks.acquire(&key).await;
+    let _gate = state.write_locks.acquire(&key).await?;
     let def = state
         .index_manager()
         .create_index(

@@ -220,6 +220,7 @@ impl std::fmt::Debug for Maintenance {
 }
 
 impl Maintenance {
+    /// Maintenance helper that commits through `committer`.
     pub fn new(catalog: Arc<dyn Catalog>, committer: Arc<dyn TableCommitter>) -> Self {
         Self {
             catalog,
@@ -266,6 +267,11 @@ impl Maintenance {
     /// mid-commit on a non-atomic committer leaves stale pointers (safely ignored at read
     /// time) rather than missing pointers for live base files. `RestCommitter` sends all
     /// table changes in one atomic request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `column` is not an exact-drop partition source, a catalog read
+    /// fails, or the commit conflicts after retries or leaves the commit state unknown.
     pub async fn drop_partition(&self, base: &TableIdent, column: &str, value: Datum) -> Result<PartitionDrop> {
         self.retry(|| self.drop_partition_once(base, column, &value)).await
     }
@@ -436,6 +442,10 @@ impl Maintenance {
 
     /// Rewrite every index of `base`, up to [`INDEX_MAINT_CONCURRENCY`] at a time.
     /// Each index commits on its own; a conflict retries that index only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when indexes cannot be listed or an index rewrite fails.
     pub async fn compact_indexes(&self, base: &TableIdent) -> Result<BTreeMap<String, IndexCompaction>> {
         let names: Vec<String> = IndexManager::new(self.catalog.clone())
             .list_indexes(base)
@@ -457,6 +467,11 @@ impl Maintenance {
     /// Rewrite buckets of index `name` that already have more than [`INDEX_BUCKET_FILE_LIMIT`]
     /// files. Dead pointers in those buckets are dropped. Other buckets keep their paths.
     /// No commit when every bucket is at or under the limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index is missing, a file read fails, or the commit
+    /// conflicts after retries or leaves the commit state unknown.
     pub async fn compact_index(&self, base: &TableIdent, name: &str) -> Result<IndexCompaction> {
         self.retry(|| self.compact_index_once(base, name, IndexRewrite::FatBuckets)).await
     }
@@ -464,6 +479,11 @@ impl Maintenance {
     /// Rewrite buckets of index `name` that contain a pointer dead at the synced snapshot.
     /// Pass 1 reads `(file_path, pos, seq)` and does not keep the batches. Pass 2 rewrites
     /// only the dirty buckets. No commit when every pointer is live or newer than the sync point.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index is missing, a file read fails, or the commit
+    /// conflicts after retries or leaves the commit state unknown.
     pub async fn compact_index_dead(&self, base: &TableIdent, name: &str) -> Result<IndexCompaction> {
         self.retry(|| self.compact_index_once(base, name, IndexRewrite::DeadSweep)).await
     }
@@ -606,12 +626,22 @@ impl Maintenance {
 
     /// Rewrite data files with deletes (and optionally small files) of `base`, remapping
     /// synced indexes to the new files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table cannot be loaded, a rewrite fails, or the commit
+    /// conflicts after retries or leaves the commit state unknown.
     pub async fn compact_data_files(&self, base: &TableIdent, opts: DataCompactionOptions) -> Result<DataCompaction> {
         self.retry(|| self.compact_data_once(base, &opts)).await
     }
 
     /// Pack small manifests of `base` into fewer list entries. No data-file rewrite.
     /// No-op when the list is at most [`MANIFEST_BINPACK_MIN_MANIFESTS`] long.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table cannot be loaded, manifests cannot be rewritten, or
+    /// the commit conflicts after retries or leaves the commit state unknown.
     pub async fn rewrite_manifests(&self, base: &TableIdent) -> Result<ManifestRewrite> {
         self.retry(|| self.rewrite_manifests_once(base)).await
     }
@@ -819,6 +849,7 @@ impl Maintenance {
             let parquet_cfg = self.parquet_configs.get(base);
             write_data_files_with_config(&table, batches, true, None, parquet_cfg, true).await?
         };
+        crate::sidecar::write_new_files(&table, &new_files).await?;
 
         let mut snap = SnapshotBuilder::new(&table);
         let snapshot_id = snap.snapshot_id();
@@ -854,6 +885,10 @@ impl Maintenance {
     // ---------------------------------------------------------------- snapshot expiry
 
     /// Refresh every index of `base`, then expire old snapshots of `base` and its index tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an index refresh, catalog read, or snapshot expiry fails.
     pub async fn expire_snapshots(&self, base: &TableIdent, opts: ExpireOptions) -> Result<ExpireOutcome> {
         let mut out = ExpireOutcome::default();
         let mgr = IndexManager::new(self.catalog.clone());
@@ -899,6 +934,11 @@ pub struct ListedFile {
 /// Recursive file listing under a location (`FileIO` has no list operation in iceberg 0.11).
 #[async_trait::async_trait]
 pub trait FileLister: Send + Sync + std::fmt::Debug {
+    /// List files under `location`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `location` cannot be listed.
     async fn list(&self, location: &str) -> Result<Vec<ListedFile>>;
 }
 
@@ -1154,6 +1194,10 @@ pub struct OrphanOutcome {
 
 impl Maintenance {
     /// Delete unreferenced files under the locations of `base` and of every index table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table cannot be loaded, listing fails, or a delete fails.
     pub async fn remove_orphan_files(&self, base: &TableIdent, lister: &(impl FileLister + ?Sized), opts: OrphanOptions) -> Result<OrphanOutcome> {
         let table = self.catalog.load_table(base).await?;
         let mut tables = vec![table.clone()];
@@ -1237,7 +1281,9 @@ async fn referenced_files(table: &Table) -> Result<HashSet<String>> {
         .buffer_unordered(DELETE_RESOLVE_CONCURRENCY)
         .try_collect::<Vec<_>>()
         .await?;
+    let data_paths: Vec<String> = entries.iter().flatten().cloned().collect();
     out.extend(entries.into_iter().flatten());
+    out.extend(crate::sidecar::referenced_sidecar_paths(data_paths).into_iter().map(|p| normalize_path(&p)));
     Ok(out)
 }
 

@@ -62,7 +62,7 @@ pub struct PgConfig {
 impl PgConfig {
     pub fn from_path(path: &Path) -> iceberg::Result<Self> {
         let text = std::fs::read_to_string(path).map_err(ext("read postgres config"))?;
-        let mut config: Self = serde_yaml::from_str(&text).map_err(ext("parse postgres config"))?;
+        let mut config: Self = serde_saphyr::from_str(&text).map_err(ext("parse postgres config"))?;
         config.expand(|name| std::env::var(name).ok())?;
         config.validate()?;
         Ok(config)
@@ -146,4 +146,51 @@ fn expand_with(input: &str, get: &impl Fn(&str) -> Option<String>) -> iceberg::R
     }
     out.push_str(rest);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_pg_yaml_parses() {
+        let text = r#"
+pg:
+  listen: "0.0.0.0:5432"
+  catalog_name: ice
+  schema: metering
+  group_commit_linger_ms: 500
+  group_commit_max_batch_rows: 50000
+catalog:
+  type: rest
+  uri: "http://polaris:8181/api/catalog"
+  warehouse: "${CATALOG_NAME}"
+  prefix: "${CATALOG_NAME}"
+  token: "${CATALOG_TOKEN}"
+  storage:
+    type: s3
+    endpoint: "http://seaweedfs:8333"
+    access_key_id: "${AWS_ACCESS_KEY_ID}"
+    secret_access_key: "${AWS_SECRET_ACCESS_KEY}"
+    region: "us-east-1"
+    path_style_access: true
+read_tokens: ["${READ_TOKEN}"]
+write_tokens: ["${WRITE_TOKEN}"]
+admin_tokens: ["${ADMIN_TOKEN}"]
+"#;
+        let mut config: PgConfig = serde_saphyr::from_str(text).unwrap();
+        config
+            .expand(|name| match name {
+                "CATALOG_NAME" | "CATALOG_TOKEN" | "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY" | "READ_TOKEN" | "WRITE_TOKEN" | "ADMIN_TOKEN" => {
+                    Some(format!("test-{name}"))
+                }
+                _ => None,
+            })
+            .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.pg.listen, "0.0.0.0:5432");
+        assert_eq!(config.pg.schema, "metering");
+        assert_eq!(config.catalog.warehouse.as_deref(), Some("test-CATALOG_NAME"));
+        assert_eq!(config.read_tokens, vec!["test-READ_TOKEN".to_string()]);
+    }
 }

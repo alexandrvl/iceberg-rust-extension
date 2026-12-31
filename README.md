@@ -18,6 +18,9 @@ builds on the published `iceberg 0.11` crate, and each index is an ordinary Iceb
   `Idempotency-Key` and conflict retry.
 - **Maintenance.** Covers data compaction with pointer remapping, index compaction, snapshot
   expiry, and orphan-file cleanup.
+- **Optional Parquet sidecars.** Off by default. When enabled, each data file can carry
+  `*.sidecar` metadata: index data above the leaf, X-ray byte-offset maps, and mergeable
+  column statistics. Lookups still match a plain scan.
 
 ## Install
 
@@ -35,7 +38,7 @@ iceberg-index-ext = { path = "...", features = ["full"] }
 | `pg` | `iceberg-pg-server`: Postgres wire (`psql`, JDBC). Separate from `server`, so the HTTP binary stays free of DataFusion |
 | `full` | `datafusion-sql` and `rest-multi-commit` |
 
-Toolchain: Rust 1.95+ (edition 2024), arrow/parquet 58.4, DataFusion 54.
+Toolchain: Rust 1.95+ (edition 2024), arrow/parquet 58.4, DataFusion 54. The crate is MIT-licensed.
 
 ## Usage
 
@@ -78,12 +81,27 @@ maint.drop_partition(&ident, "ts", day).await?; // aligned index files for that 
 // Unreferenced files older than 3 days, in the base and index tables (local paths; implement
 // `FileLister` for object stores, since `FileIO` cannot list in iceberg 0.11).
 maint.remove_orphan_files(&ident, &LocalFileLister, OrphanOptions::default()).await?;
+
+// Opt-in sidecars. All flags default to false, so existing tables keep the current path.
+let sidecars = SidecarManager::new(catalog.clone());
+sidecars.set_config(&ident, &SidecarConfig {
+    index_data: true,
+    xray: true,
+    statistics: true,
+    ..Default::default()
+}).await?;
+sidecars.refresh(&ident).await?;
+let _ = sidecars.merged_statistics(&ident).await?;
 ```
 
 Committers:
+- `TableCommitter` is sealed. Pass `RestCommitter` or `CatalogSwapCommitter` as
+  `Arc<dyn TableCommitter>`. Wrap one with `InterceptingCommitter` to observe a commit or inject
+  a fault.
 - `RestCommitter::new(url, prefix).with_token(..)` is the production choice. It commits the base
   table and its index tables atomically.
 - `CatalogSwapCommitter` is for tests and single-writer setups only.
+- Native Postgres, Glue, and Hive Metastore committers will ship in this crate.
 
 ### SQL
 
@@ -190,7 +208,21 @@ read time and removed by compaction. This means no tombstones are needed.
 
 When one file holds almost all of the snapshot and that file has no Parquet offset index, a
 lookup scans the cached plan instead of reading the index. A point read cannot fetch less than
-that file, so the index would only add bytes.
+that file, so the index would only add bytes. A current X-ray sidecar counts as a leaf for that
+check when `ext.sidecar.xray` is on.
+
+Sidecar flags live on the base table and default to off:
+
+| Property | Default | Effect |
+|---|---|---|
+| `ext.sidecar.index-data` | `false` | Write and probe per-file index data (`predicate` → row numbers). Used when no Iceberg index is usable, and for catch-up files. |
+| `ext.sidecar.xray` | `false` | Write X-ray maps from `(column, rows)` to byte offsets. |
+| `ext.sidecar.statistics` | `false` | Write mergeable per-column sketches. `SidecarManager::merged_statistics` unions them. |
+| `ext.sidecar.block-bytes` | `262144` | Target size of one index-data block. |
+
+A sidecar sits next to its data file as `<data-file>.sidecar`. A missing, stale, or unreadable
+sidecar is ignored. Bloom hits are re-checked against the key. Iceberg index tables stay the
+default secondary-index store.
 
 For the full design, the upstream facts it relies on, and the phase status, see
 [docs/DESIGN.md](docs/DESIGN.md).
@@ -207,7 +239,7 @@ both base and index tables (see [docs/DESIGN.md](docs/DESIGN.md)).
 
 Still open:
 - Cross-checking generated Puffin deletion vectors directly against Apache Spark and `iceberg-java` readers.
-- Native multi-table committers for PostgreSQL (`SqlCatalog`), AWS Glue (`GlueCatalog`), and Hive Metastore (`HmsCatalog`); production multi-table transactions currently require an Iceberg REST catalog (see [docs/CATALOG_SUPPORT_IMPROVEMENTS.md](docs/CATALOG_SUPPORT_IMPROVEMENTS.md)).
+- Native multi-table committers for PostgreSQL (`SqlCatalog`), AWS Glue (`GlueCatalog`), and Hive Metastore (`HmsCatalog`), implemented in this crate; production multi-table transactions currently require an Iceberg REST catalog (see [docs/CATALOG_SUPPORT_IMPROVEMENTS.md](docs/CATALOG_SUPPORT_IMPROVEMENTS.md)).
 - Automatic lockstep partition spec evolution across base and aligned index tables (a changed partition spec currently requires an index rebuild).
 
 Encrypted tables are rejected across snapshot generation, delete writing, and point reads.
@@ -218,13 +250,33 @@ Some internals will be replaced by upstream APIs when they land in `apache/icebe
 ## Development
 
 ```sh
-cargo test --all-features
-ICEBERG_REST_URI=http://localhost:8181 cargo test --all-features --test rest_catalog
-cargo clippy --all-features --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-features --all-targets -- -D warnings
+cargo deny --all-features check
+cargo test --locked --all-features
+cargo test --locked --doc --all-features
+ICEBERG_REST_URI=http://localhost:8181 cargo test --locked --all-features --test rest_catalog
+cargo check --locked --all-features --all-targets   # MSRV job uses Rust 1.95
 ```
 
-See [AGENTS.md](AGENTS.md) for the repository layout, conventions, and the sandbox workflow.
+Each feature must compile alone:
+
+```sh
+cargo check --locked --no-default-features --features index-core
+cargo check --locked --no-default-features --features datafusion-sql
+cargo check --locked --no-default-features --features rest-multi-commit
+cargo check --locked --no-default-features --features opendal-s3
+cargo check --locked --no-default-features --features catalog-io
+cargo check --locked --no-default-features --features server
+cargo check --locked --no-default-features --features pg
+cargo check --locked --no-default-features --features full
+```
+
+`Cargo.toml` denies `unsafe_code`. Release builds keep `overflow-checks` on. `deny.toml` is the license, advisory, ban, and source policy (`cargo deny`). `TableCommitter` is sealed; pass a committer from this crate. Sidecar flags default to off. An index lookup, including a sidecar probe, must match a plain scan.
+
+See [AGENTS.md](AGENTS.md) for the repository layout, conventions, and the sandbox workflow. The design rules are in [docs/DESIGN.md](docs/DESIGN.md) §0.
 
 ## License
 
-MIT license.
+MIT. Dependency licenses accepted by this crate are listed in `deny.toml`.

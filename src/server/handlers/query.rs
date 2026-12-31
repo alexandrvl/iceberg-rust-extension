@@ -83,7 +83,7 @@ pub async fn query(
         .query
         .get_probes(&loaded, &[probe], crate::query::IndexCombine::And, projection.as_deref(), Some(cap))
         .await?;
-    state.metrics.record_query(&format!("{ns}.{table}"), &body.column, &keys, &result.stats);
+    state.metrics.record_query(&format!("{ns}.{table}"), &body.column, &keys, &result.stats)?;
     let files_scanned = result.stats.point_read_files + result.stats.fallback_files + result.stats.scan_routed_files + result.stats.catchup_files;
     let micros = result.stats.plan_us + result.stats.index_us + result.stats.point_read_us + result.stats.data_scan_us;
     let rows = batches_to_json(&result.batches, cap)?;

@@ -135,6 +135,10 @@ impl ParquetWriterConfig {
     }
 
     /// Validate that all configured integer properties are strictly greater than 0 and codecs are valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a size or level is zero or the compression codec is unsupported.
     pub fn validate(&self) -> Result<()> {
         if self.page_size_bytes == Some(0) {
             return Err(invalid("page_size_bytes must be greater than 0"));
@@ -195,6 +199,10 @@ impl ParquetWriterConfig {
     }
 
     /// Apply these properties to an active table [`Transaction`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the property update cannot be applied to `tx`.
     pub fn apply_to_transaction(&self, tx: Transaction) -> Result<Transaction> {
         let mut action = tx.update_table_properties();
         for (k, v) in self.to_properties() {
@@ -359,17 +367,33 @@ pub fn writer_properties_for_table_with_config(
 
 /// Materialize a string-like column (Utf8, LargeUtf8 or RunEndEncoded<_, Utf8>) as a plain
 /// `StringArray`. Iceberg emits the `_file` metadata column run-end encoded.
+///
+/// # Errors
+///
+/// Returns an error when `col` is not a supported string encoding.
 pub fn to_string_array(col: &ArrayRef) -> Result<StringArray> {
     fn from_iter<'a>(it: impl Iterator<Item = Option<&'a str>>) -> StringArray {
         it.collect()
     }
     match col.data_type() {
-        DataType::Utf8 => Ok(col.as_any().downcast_ref::<StringArray>().unwrap().clone()),
-        DataType::LargeUtf8 => Ok(from_iter(col.as_any().downcast_ref::<LargeStringArray>().unwrap().iter())),
+        DataType::Utf8 => Ok(col
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| unexpected("utf8 column downcast failed"))?
+            .clone()),
+        DataType::LargeUtf8 => Ok(from_iter(
+            col.as_any()
+                .downcast_ref::<LargeStringArray>()
+                .ok_or_else(|| unexpected("large utf8 column downcast failed"))?
+                .iter(),
+        )),
         DataType::RunEndEncoded(re, _) => {
             macro_rules! ree {
                 ($t:ty) => {{
-                    let run = col.as_any().downcast_ref::<RunArray<$t>>().unwrap();
+                    let run = col
+                        .as_any()
+                        .downcast_ref::<RunArray<$t>>()
+                        .ok_or_else(|| unexpected("run-end encoded column downcast failed"))?;
                     let typed = run
                         .downcast::<StringArray>()
                         .ok_or_else(|| unexpected("run-end encoded column is not utf8"))?;
@@ -397,6 +421,10 @@ pub fn field_id(field: &arrow_schema::Field) -> Option<i32> {
 }
 
 /// Reshape `batch` to `target`: pick columns by field id (falling back to name), cast types.
+///
+/// # Errors
+///
+/// Returns an error when a target column is missing or a cast fails.
 pub fn conform(batch: &RecordBatch, target: &ArrowSchemaRef) -> Result<RecordBatch> {
     let src = batch.schema();
     let cols = target
@@ -441,6 +469,10 @@ pub(crate) fn repeated_pointer_columns(path: &str, pos0: i64, n: usize, seq: i64
 }
 
 /// Boolean mask of rows whose `key_col` value equals one of `keys`.
+///
+/// # Errors
+///
+/// Returns an error when `key_col` is missing or the column cannot be converted to Iceberg literals.
 pub fn key_mask(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Datum]) -> Result<BooleanArray> {
     let idx = batch.schema().index_of(key_col).map_err(ext("key column"))?;
     let lits = arrow_primitive_to_literal(batch.column(idx), key_type)?;
@@ -449,6 +481,7 @@ pub fn key_mask(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Dat
 }
 
 /// Map a SQL shorthand (`page_size_bytes`) onto the Iceberg writer property key.
+#[cfg(any(feature = "datafusion-sql", feature = "server"))]
 pub fn normalize_property_key(key: &str) -> String {
     let unquoted = key.trim_matches('\'').trim_matches('"');
     match unquoted {
@@ -465,6 +498,11 @@ pub fn normalize_property_key(key: &str) -> String {
 
 /// Reject a zero or an unknown codec for the known Parquet writer properties.
 /// Other keys are stored as given.
+///
+/// # Errors
+///
+/// Returns an error when a known writer property is zero, unparsable, or an unsupported codec.
+#[cfg(any(feature = "datafusion-sql", feature = "server"))]
 pub fn validate_table_property(key: &str, val: &str) -> Result<()> {
     match key {
         PROP_PARQUET_PAGE_SIZE_BYTES
@@ -487,6 +525,10 @@ pub fn validate_table_property(key: &str, val: &str) -> Result<()> {
 }
 
 /// Keep rows whose `key_col` value equals one of `keys` (exact re-check of index hits).
+///
+/// # Errors
+///
+/// Returns an error when `key_col` is missing, the column cannot be converted, or the filter fails.
 pub fn filter_by_keys(batch: &RecordBatch, key_col: &str, key_type: &Type, keys: &[Datum]) -> Result<RecordBatch> {
     let mask = key_mask(batch, key_col, key_type, keys)?;
     arrow_select::filter::filter_record_batch(batch, &mask).map_err(ext("filter batch"))

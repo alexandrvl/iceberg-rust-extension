@@ -165,6 +165,10 @@ def soak_settings(spec: dict[str, Any]) -> dict[str, Any]:
         "reports_dir": env_or("REPORTS_DIR", "/reports"),
         "dynamic_indexes": env_flag("DYNAMIC_INDEXES"),
         "indexes": spec.get("indexes") or [],
+        "target_rate_rows_per_sec": float(env_or("TARGET_RATE_ROWS_PER_SEC", str(soak.get("target_rate_rows_per_sec", 0)))),
+        "query_concurrency": int(env_or("QUERY_CONCURRENCY", str(soak.get("query_concurrency", soak.get("concurrency", 8))))),
+        "table_properties": dict(table.get("properties") or {}),
+        "config_id": env_or("LOADTEST_CONFIG_ID", str(spec.get("id") or "stock")),
     }
 
 

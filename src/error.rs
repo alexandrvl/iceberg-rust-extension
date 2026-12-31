@@ -24,3 +24,8 @@ pub(crate) fn feature(msg: impl Into<String>) -> Error {
 pub(crate) fn ext<E: std::error::Error + Send + Sync + 'static>(ctx: &str) -> impl FnOnce(E) -> Error + '_ {
     move |e| Error::new(ErrorKind::Unexpected, ctx.to_string()).with_source(e)
 }
+
+/// Lock `mutex`, mapping poison to an iceberg error.
+pub(crate) fn mutex_lock<'a, T>(mutex: &'a std::sync::Mutex<T>, what: &str) -> iceberg::Result<std::sync::MutexGuard<'a, T>> {
+    mutex.lock().map_err(|_| unexpected(format!("{what} mutex poisoned")))
+}

@@ -613,7 +613,7 @@ impl ServerConfig {
     }
 
     fn from_yaml_with(text: &str, get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut cfg: Self = serde_yaml::from_str(text).map_err(ext("parse config"))?;
+        let mut cfg: Self = serde_saphyr::from_str(text).map_err(ext("parse config"))?;
         cfg.expand(&get)?;
         cfg.validate()?;
         Ok(cfg)
@@ -750,18 +750,22 @@ impl ServerConfig {
     /// `ICEBERG_EXPIRE=0|false` forces `optimize.expire_interval_ms = 0`.
     /// A millisecond count belongs to [`Self::apply_process_env`].
     pub fn apply_optimize_env(&mut self) {
-        match std::env::var("ICEBERG_OPTIMIZE") {
-            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.enabled = false,
-            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => self.server.optimize.enabled = true,
+        self.apply_optimize_env_from(|name| std::env::var(name).ok());
+    }
+
+    fn apply_optimize_env_from(&mut self, get: impl Fn(&str) -> Option<String>) {
+        match get("ICEBERG_OPTIMIZE").as_deref() {
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.enabled = false,
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => self.server.optimize.enabled = true,
             _ => {}
         }
-        match std::env::var("ICEBERG_AUTO_INDEX") {
-            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.auto_index = false,
-            Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => self.server.optimize.auto_index = true,
+        match get("ICEBERG_AUTO_INDEX").as_deref() {
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.auto_index = false,
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => self.server.optimize.auto_index = true,
             _ => {}
         }
-        match std::env::var("ICEBERG_EXPIRE") {
-            Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.expire_interval_ms = 0,
+        match get("ICEBERG_EXPIRE").as_deref() {
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => self.server.optimize.expire_interval_ms = 0,
             _ => {}
         }
     }
@@ -774,14 +778,18 @@ impl ServerConfig {
     /// Explicit `ICEBERG_OPTIMIZE` / `ICEBERG_AUTO_INDEX` apply before the role lock,
     /// so a split role cannot be talked out of its job by the shared YAML.
     pub fn apply_process_env(&mut self) -> Result<()> {
-        let role = match std::env::var("ICEBERG_ROLE") {
-            Err(_) => ProcessRole::All,
-            Ok(value) => ProcessRole::parse(&value)?,
+        self.apply_process_env_from(|name| std::env::var(name).ok())
+    }
+
+    fn apply_process_env_from(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+        let role = match get("ICEBERG_ROLE") {
+            None => ProcessRole::All,
+            Some(value) => ProcessRole::parse(&value)?,
         };
         self.apply_role(role);
-        self.apply_optimize_env();
-        self.apply_maintenance_numbers()?;
-        if let Some(workers) = env_u64("ICEBERG_WORKERS")? {
+        self.apply_optimize_env_from(&get);
+        self.apply_maintenance_numbers_from(&get)?;
+        if let Some(workers) = env_u64_from("ICEBERG_WORKERS", &get)? {
             if workers == 0 {
                 return Err(invalid("ICEBERG_WORKERS must be >= 1"));
             }
@@ -830,41 +838,41 @@ impl ServerConfig {
         }
     }
 
-    fn apply_maintenance_numbers(&mut self) -> Result<()> {
-        if let Some(ms) = env_u64("ICEBERG_EXPIRE")? {
+    fn apply_maintenance_numbers_from(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+        if let Some(ms) = env_u64_from("ICEBERG_EXPIRE", &get)? {
             self.server.optimize.expire_interval_ms = ms;
         }
-        if let Some(ms) = env_u64("ICEBERG_EXPIRE_MAX_AGE_MS")? {
+        if let Some(ms) = env_u64_from("ICEBERG_EXPIRE_MAX_AGE_MS", &get)? {
             self.server.optimize.expire_max_age_ms = Some(ms);
         }
-        if let Some(n) = env_u64("ICEBERG_EXPIRE_RETAIN_LAST")? {
+        if let Some(n) = env_u64_from("ICEBERG_EXPIRE_RETAIN_LAST", &get)? {
             self.server.optimize.expire_retain_last = Some(n as usize);
         }
-        if let Some(ms) = env_u64("ICEBERG_ORPHAN_MAX_AGE_MS")? {
+        if let Some(ms) = env_u64_from("ICEBERG_ORPHAN_MAX_AGE_MS", &get)? {
             self.server.optimize.orphan_max_age_ms = Some(ms);
         }
-        if let Some(bytes) = env_u64("ICEBERG_SMALL_FILE_BYTES")? {
+        if let Some(bytes) = env_u64_from("ICEBERG_SMALL_FILE_BYTES", &get)? {
             self.server.optimize.small_file_bytes = Some(bytes);
         }
-        if let Some(ms) = env_u64("ICEBERG_OPTIMIZE_INTERVAL_MS")? {
+        if let Some(ms) = env_u64_from("ICEBERG_OPTIMIZE_INTERVAL_MS", &get)? {
             if ms < 1000 {
                 return Err(invalid("ICEBERG_OPTIMIZE_INTERVAL_MS must be >= 1000"));
             }
             self.server.optimize.interval_ms = ms;
         }
-        if let Some(ms) = env_u64("ICEBERG_OPTIMIZE_COOLDOWN_MS")? {
+        if let Some(ms) = env_u64_from("ICEBERG_OPTIMIZE_COOLDOWN_MS", &get)? {
             self.server.optimize.cooldown_ms = ms;
         }
-        if let Some(n) = env_u64("ICEBERG_OPTIMIZE_MAX_FILES")? {
+        if let Some(n) = env_u64_from("ICEBERG_OPTIMIZE_MAX_FILES", &get)? {
             if n == 0 {
                 return Err(invalid("ICEBERG_OPTIMIZE_MAX_FILES must be >= 1"));
             }
             self.server.optimize.max_files_per_pass = n as usize;
         }
-        if let Some(bytes) = env_u64("ICEBERG_OPTIMIZE_MAX_BYTES")? {
+        if let Some(bytes) = env_u64_from("ICEBERG_OPTIMIZE_MAX_BYTES", &get)? {
             self.server.optimize.max_bytes_per_pass = Some(bytes);
         }
-        if let Some(depth) = env_u64("ICEBERG_INDEX_RING_DEPTH")? {
+        if let Some(depth) = env_u64_from("ICEBERG_INDEX_RING_DEPTH", &get)? {
             if depth == 0 || depth > MAX_INDEX_RING_DEPTH as u64 {
                 return Err(invalid(format!("ICEBERG_INDEX_RING_DEPTH must be between 1 and {MAX_INDEX_RING_DEPTH}")));
             }
@@ -881,8 +889,8 @@ impl ServerConfig {
 
 /// Integer environment values. Empty, `true`, and `false` are ignored so boolean
 /// forms of `ICEBERG_EXPIRE` stay with [`ServerConfig::apply_optimize_env`].
-fn env_u64(name: &str) -> Result<Option<u64>> {
-    let Ok(raw) = std::env::var(name) else {
+fn env_u64_from(name: &str, get: &impl Fn(&str) -> Option<String>) -> Result<Option<u64>> {
+    let Some(raw) = get(name) else {
         return Ok(None);
     };
     let value = raw.trim();
@@ -941,41 +949,8 @@ fn expand_with(input: &str, get: &impl Fn(&str) -> Option<String>) -> Result<Str
 mod tests {
     use super::*;
 
-    /// Restore process environment after a test. `set_var` is process-wide.
-    struct EnvGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        saved: Vec<(&'static str, Option<String>)>,
-    }
-
-    fn env_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        &LOCK
-    }
-
-    impl EnvGuard {
-        fn set(pairs: &[(&'static str, &str)]) -> Self {
-            let lock = env_lock().lock().unwrap();
-            let saved = pairs.iter().map(|(key, _)| (*key, std::env::var(key).ok())).collect();
-            for (key, value) in pairs {
-                // Edition 2024 makes set_var unsafe because it races other threads.
-                // The mutex above is the only caller in this module.
-                unsafe { std::env::set_var(key, value) };
-            }
-            Self { _lock: lock, saved }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (key, previous) in &self.saved {
-                unsafe {
-                    match previous {
-                        Some(value) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
+    fn env_map<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_string())
     }
 
     fn rest_shell(tables: &str) -> String {
@@ -1190,7 +1165,9 @@ tables:
     ingest_buffer:
       enabled: true
 "#;
-        let _env = EnvGuard::set(&[
+        let mut cfg = ServerConfig::from_yaml(yaml).unwrap();
+        assert!(cfg.server.optimize.enabled);
+        cfg.apply_process_env_from(env_map(&[
             ("ICEBERG_ROLE", "ingest"),
             ("ICEBERG_OPTIMIZE", "true"),
             ("ICEBERG_AUTO_INDEX", "1"),
@@ -1199,10 +1176,8 @@ tables:
             ("ICEBERG_EXPIRE_RETAIN_LAST", "20"),
             ("ICEBERG_ORPHAN_MAX_AGE_MS", "3600000"),
             ("ICEBERG_SMALL_FILE_BYTES", "33554432"),
-        ]);
-        let mut cfg = ServerConfig::from_yaml(yaml).unwrap();
-        assert!(cfg.server.optimize.enabled);
-        cfg.apply_process_env().unwrap();
+        ]))
+        .unwrap();
         assert_eq!(cfg.role, ProcessRole::Ingest);
         assert!(!cfg.server.optimize.enabled);
         assert!(!cfg.server.optimize.auto_index);
@@ -1239,7 +1214,8 @@ tables:
     ingest_buffer:
       enabled: true
 "#;
-        let _env = EnvGuard::set(&[
+        let mut cfg = ServerConfig::from_yaml(yaml).unwrap();
+        cfg.apply_process_env_from(env_map(&[
             ("ICEBERG_ROLE", "maintain"),
             ("ICEBERG_OPTIMIZE_INTERVAL_MS", "300000"),
             ("ICEBERG_OPTIMIZE_COOLDOWN_MS", "300000"),
@@ -1250,9 +1226,8 @@ tables:
             ("ICEBERG_EXPIRE_MAX_AGE_MS", "7200000"),
             ("ICEBERG_EXPIRE_RETAIN_LAST", "100"),
             ("ICEBERG_ORPHAN_MAX_AGE_MS", "7200000"),
-        ]);
-        let mut cfg = ServerConfig::from_yaml(yaml).unwrap();
-        cfg.apply_process_env().unwrap();
+        ]))
+        .unwrap();
         assert_eq!(cfg.role, ProcessRole::Maintain);
         assert!(cfg.server.optimize.enabled);
         assert!(!cfg.server.optimize.auto_index);
@@ -1403,5 +1378,23 @@ tables:
 
         let bad_codec = text.replace("compression_codec: zstd", "compression_codec: nonexistent_codec");
         assert!(ServerConfig::from_yaml(&bad_codec).is_err());
+    }
+
+    #[test]
+    fn example_config_yaml_parses() {
+        let text = include_str!("../../config.example.yaml");
+        let cfg = ServerConfig::from_yaml_with(text, |name| match name {
+            "CATALOG_TOKEN" | "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY" | "ADMIN_TOKEN" => Some(format!("test-{name}")),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.server.listen, "0.0.0.0:8080");
+        assert_eq!(cfg.server.log_level, LogLevel::Info);
+        assert_eq!(cfg.catalog.kind, crate::catalog_io::CatalogKind::Rest);
+        assert_eq!(cfg.catalog.token.as_deref(), Some("test-CATALOG_TOKEN"));
+        assert_eq!(cfg.admin_tokens, vec!["test-ADMIN_TOKEN".to_string()]);
+        let table = cfg.tables.get("analytics.clickstream").unwrap();
+        assert_eq!(table.write_mode, WriteMode::Append);
+        assert_eq!(table.primary_key.as_deref(), Some(["id".to_string()].as_slice()));
     }
 }

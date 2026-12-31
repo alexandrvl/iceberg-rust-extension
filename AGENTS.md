@@ -35,7 +35,7 @@ query, mutation, or commit logic.
 | `src/deletes.rs` | DV (roaring + Puffin) and v2 position-delete decode/encode |
 | `src/delete_writer.rs` | Writes v3 DVs (merging any existing ones) and v2 position delete files |
 | `src/snapshot.rs` | `SnapshotBuilder`: manifests, manifest list, row lineage, requirements |
-| `src/commit.rs` | `TableCommitter` trait, `CatalogSwapCommitter` (tests/single writer) |
+| `src/commit.rs` | Sealed `TableCommitter` trait, `CatalogSwapCommitter` (tests/single writer), `InterceptingCommitter` |
 | `src/rest_commit.rs` | `RestCommitter` (feature `rest-multi-commit`) |
 | `src/mutate.rs` | `RowMutator` DELETE/UPDATE, `commit_with_indexes`, conflict retry |
 | `src/maintenance.rs` | Data and index compaction (with pointer remap), snapshot expiry, orphan files |
@@ -47,12 +47,21 @@ query, mutation, or commit logic.
 ## Commands (run through the sandbox)
 
 ```sh
-mp-env.sh -c 'cd ~/iceberg-rust-extension && CARGO_TARGET_DIR=~/target/iceberg-index-ext cargo test --all-features'
-mp-env.sh -c '... cargo test --all-features --test mutate conflict_is_retried'
-mp-env.sh -c '... cargo clippy --all-features --all-targets -- -D warnings'
-mp-env.sh -c '... cargo fmt --check'
-mp-env.sh -c '... cargo check --no-default-features --features index-core'   # feature matrix
-mp-env.sh -c '... cargo check --no-default-features --features server'
+mp-env.sh -c 'cd ~/iceberg-rust-extension && CARGO_TARGET_DIR=~/target/iceberg-index-ext cargo test --locked --all-features'
+mp-env.sh -c '... cargo test --locked --all-features --test mutate conflict_is_retried'
+mp-env.sh -c '... cargo test --locked --doc --all-features'
+mp-env.sh -c '... cargo clippy --locked --all-targets -- -D warnings'
+mp-env.sh -c '... cargo clippy --locked --all-features --all-targets -- -D warnings'
+mp-env.sh -c '... cargo fmt --all -- --check'
+mp-env.sh -c '... cargo deny --all-features check'
+mp-env.sh -c '... cargo check --locked --no-default-features --features index-core'   # feature matrix
+mp-env.sh -c '... cargo check --locked --no-default-features --features datafusion-sql'
+mp-env.sh -c '... cargo check --locked --no-default-features --features rest-multi-commit'
+mp-env.sh -c '... cargo check --locked --no-default-features --features opendal-s3'
+mp-env.sh -c '... cargo check --locked --no-default-features --features catalog-io'
+mp-env.sh -c '... cargo check --locked --no-default-features --features server'
+mp-env.sh -c '... cargo check --locked --no-default-features --features pg'
+mp-env.sh -c '... cargo check --locked --no-default-features --features full'
 ```
 
 `CARGO_TARGET_DIR` must be on VM-local disk; builds on the host mount are very slow.
@@ -74,16 +83,17 @@ mp-env.sh -c '... cargo check --no-default-features --features server'
 
 ## When you finish a change
 
-1. Run `cargo fmt`, clippy with `-D warnings`, and `cargo test --all-features` in the sandbox. All
+1. Run `cargo fmt --all -- --check`, clippy `--locked -D warnings` on default and `--all-features`,
+   `cargo deny --all-features check`, and `cargo test --locked --all-features` in the sandbox. All
    must pass.
 2. Update the phase status and "Still open" lists in `docs/DESIGN.md` when you close or find a gap.
 3. Do not commit, push, or bump dependencies unless the user asks.
 
 ## Project skills and commands
 
-- `.kilo/skills/sandbox-cargo`: how to build and test in the VM.
-- `.kilo/skills/iceberg-api-check`: how to check upstream crate APIs and versions from source.
-- `.kilo/skills/write-integration-test`: test scaffolding and the oracle pattern.
-- `/verify` (`.kilo/command/verify.md`): full fmt + clippy + test + feature-matrix gate.
-- `/review-correctness` (`.kilo/command/review-correctness.md`): review a diff against the
+- `.agents/skills/sandbox-cargo`: how to build and test in the VM.
+- `.agents/skills/iceberg-api-check`: how to check upstream crate APIs and versions from source.
+- `.agents/skills/write-integration-test`: test scaffolding and the oracle pattern.
+- `/verify` (`.agents/command/verify.md`): full fmt + clippy + test + feature-matrix gate.
+- `/review-correctness` (`.agents/command/review-correctness.md`): review a diff against the
   correctness rules above.

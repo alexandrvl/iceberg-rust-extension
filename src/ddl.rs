@@ -21,6 +21,7 @@ use iceberg_datafusion::to_datafusion_error;
 
 use crate::arrow_util::{normalize_property_key, validate_table_property};
 use crate::commit::TableCommitter;
+use crate::error::mutex_lock;
 use crate::manager::IndexManager;
 use crate::registry::IndexUse;
 use crate::runtime::{PROP_PRIMARY_KEY, PROP_WRITE_MODE, parse_write_mode};
@@ -66,7 +67,7 @@ pub fn register_session_fns(ctx: &SessionContext, catalog_name: &str, schema: Ar
         DataType::Utf8,
         Volatility::Stable,
         Arc::new(move |_| {
-            let name = schema.lock().unwrap().clone();
+            let name = mutex_lock(&schema, "schema slot").map_err(df)?.clone();
             Ok(datafusion::logical_expr::ColumnarValue::Scalar(ScalarValue::Utf8(Some(name))))
         }),
     ));
@@ -469,12 +470,13 @@ impl AdminTable {
             .committer
             .clone()
             .ok_or_else(|| plan_err("maintenance functions need IndexedSession::with_committer"))?;
-        let ident = resolve_table(&self.args[0], &self.schema_slot.lock().unwrap());
+        let schema = mutex_lock(&self.schema_slot, "schema slot").map_err(df)?.clone();
+        let ident = resolve_table(&self.args[0], &schema);
         #[cfg(feature = "pg")]
         {
             if self.kind == AdminKind::SetUseState {
                 let _guard = match &self.locks {
-                    Some(locks) => Some(locks.acquire(&ident.to_string()).await),
+                    Some(locks) => Some(locks.acquire(&ident.to_string()).await.map_err(df)?),
                     None => None,
                 };
                 return self.execute(&committer, &ident).await;
@@ -482,7 +484,7 @@ impl AdminTable {
             let committer = committer.clone();
             let table = ident.to_string();
             let (out, _) = crate::write_lock::with_commit_table(table, async move {
-                let _guard = crate::write_lock::fresh_merge_guard(committer.as_ref()).await;
+                let _guard = crate::write_lock::fresh_merge_guard(committer.as_ref()).await.map_err(df)?;
                 self.execute(&committer, &ident).await
             })
             .await;

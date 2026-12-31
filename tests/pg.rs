@@ -11,9 +11,10 @@ use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::spec::FormatVersion;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
-use iceberg_index_ext::catalog_io::{CatalogKind, CatalogSection, StorageKind, StorageSection};
 use iceberg_index_ext::pg::{PgConfig, PgSection, serve_on};
-use iceberg_index_ext::{CatalogSwapCommitter, PartitionStrategy, TableChange, TableCommitter, registry};
+use iceberg_index_ext::{
+    CatalogKind, CatalogSection, CatalogSwapCommitter, CommitInterceptor, InterceptingCommitter, PartitionStrategy, StorageKind, StorageSection, TableChange,
+};
 use tokio::net::TcpListener;
 use tokio_postgres::{Client, NoTls};
 
@@ -27,27 +28,26 @@ struct Boot {
 
 #[derive(Debug)]
 struct Observe {
-    inner: CatalogSwapCommitter,
     commits: Arc<AtomicUsize>,
     conflicts: Arc<AtomicUsize>,
 }
 
 #[async_trait]
-impl TableCommitter for Observe {
-    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+impl CommitInterceptor for Observe {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
         self.commits.fetch_add(1, Ordering::SeqCst);
-        match self.inner.commit(changes).await {
+        Ok(())
+    }
+
+    async fn after_commit(&self, _changes: &[TableChange], result: iceberg::Result<()>) -> iceberg::Result<()> {
+        match result {
             Ok(()) => Ok(()),
-            Err(err) if iceberg_index_ext::commit::is_conflict(&err) => {
+            Err(err) if iceberg_index_ext::is_conflict(&err) => {
                 self.conflicts.fetch_add(1, Ordering::SeqCst);
                 Err(err)
             }
             Err(err) => Err(err),
         }
-    }
-
-    fn atomic_multi_table(&self) -> bool {
-        false
     }
 }
 
@@ -97,11 +97,13 @@ async fn boot_with(linger_ms: u64, max_rows: u64) -> Boot {
     let served = Arc::clone(&catalog);
     let commits = Arc::new(AtomicUsize::new(0));
     let conflicts = Arc::new(AtomicUsize::new(0));
-    let committer = Arc::new(Observe {
-        inner: CatalogSwapCommitter::new(Arc::clone(&catalog)),
-        commits: Arc::clone(&commits),
-        conflicts: Arc::clone(&conflicts),
-    });
+    let committer = Arc::new(InterceptingCommitter::new(
+        Arc::new(CatalogSwapCommitter::new(Arc::clone(&catalog))),
+        Arc::new(Observe {
+            commits: Arc::clone(&commits),
+            conflicts: Arc::clone(&conflicts),
+        }),
+    ));
     tokio::spawn(async move {
         if let Err(err) = serve_on(listener, config, served, committer).await {
             eprintln!("pg server: {err}");
@@ -282,7 +284,7 @@ async fn pg_aligned_index_drop_and_expire() {
 
     let ident = TableIdent::new(NamespaceIdent::new("ns".to_string()), "events".to_string());
     let table = boot.catalog.load_table(&ident).await.unwrap();
-    let def = registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(table.metadata(), "idx_email").unwrap().unwrap();
     assert_eq!(def.strategy, PartitionStrategy::Aligned);
     let index_ident = TableIdent::new(ident.namespace().clone(), def.index_table.clone());
 
@@ -341,6 +343,34 @@ async fn concurrent_merge_inserts_do_not_conflict_v2() {
 #[tokio::test]
 async fn concurrent_merge_inserts_do_not_conflict_v3() {
     concurrent_mor_inserts(FormatVersion::V3).await;
+}
+
+#[test]
+fn pg_yaml_file_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pg.yaml");
+    std::fs::write(
+        &path,
+        r#"
+pg:
+  listen: "127.0.0.1:5432"
+  catalog_name: ice
+  schema: ns
+catalog:
+  type: memory
+  storage:
+    type: local
+    warehouse_path: "/tmp/iceberg-pg-yaml"
+read_tokens: ["read-secret"]
+admin_tokens: ["secret"]
+"#,
+    )
+    .unwrap();
+    let cfg = PgConfig::from_path(&path).unwrap();
+    assert_eq!(cfg.pg.listen, "127.0.0.1:5432");
+    assert_eq!(cfg.pg.schema, "ns");
+    assert_eq!(cfg.catalog.kind, CatalogKind::Memory);
+    assert_eq!(cfg.read_tokens, vec!["read-secret".to_string()]);
 }
 
 #[tokio::test]

@@ -11,9 +11,6 @@
 //! Merge-on-write streams decoded batches only when a scratch ceiling is set. Without one,
 //! and for the JSON reader tape, the decoded size is still not known before allocation.
 
-// `/write` connects this in I07; until then only tests construct a ledger.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -121,8 +118,18 @@ impl Inner {
         if table_next.is_none_or(|next| next > self.tables[table].limit) || global_next.is_none_or(|next| next > self.retained_limit) {
             return Err(refuse(AdmitCode::BufferFull, format!("{table} retained pool")));
         }
-        self.tables.get_mut(table).expect("table checked").used = table_next.unwrap();
-        self.retained_used = global_next.unwrap();
+        let Some(table_next) = table_next else {
+            return Err(refuse(AdmitCode::BufferFull, format!("{table} retained pool")));
+        };
+        let Some(global_next) = global_next else {
+            return Err(refuse(AdmitCode::BufferFull, format!("{table} retained pool")));
+        };
+        let credit = self
+            .tables
+            .get_mut(table)
+            .ok_or_else(|| invalid(format!("{table} retained credit is missing")))?;
+        credit.used = table_next;
+        self.retained_used = global_next;
         self.retained_high_water = self.retained_high_water.max(self.retained_used);
         Ok(())
     }
@@ -139,6 +146,7 @@ impl Inner {
         self.retained_used = self.retained_used.saturating_sub(bytes);
     }
 
+    #[cfg(test)]
     fn is_idle(&self) -> bool {
         self.decode_used == 0
             && self.decoders == 0
@@ -205,26 +213,32 @@ impl Budget {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
         self.lock().is_idle()
     }
 
+    #[cfg(test)]
     pub(crate) fn retained_used(&self) -> u64 {
         self.lock().retained_used
     }
 
+    #[cfg(test)]
     pub(crate) fn decode_used(&self) -> u64 {
         self.lock().decode_used
     }
 
+    #[cfg(test)]
     pub(crate) fn decoders(&self) -> u64 {
         self.lock().decoders
     }
 
+    #[cfg(test)]
     pub(crate) fn flush_slots(&self) -> u64 {
         self.lock().flush_slots
     }
 
+    #[cfg(test)]
     pub(crate) fn flush_used(&self) -> u64 {
         self.lock().flush_used
     }
@@ -279,6 +293,7 @@ impl Budget {
     }
 
     /// Bytes of scratch held at the busiest moment. Releasing a permit does not lower it.
+    #[cfg(test)]
     pub(crate) fn scratch_high_water(&self) -> u64 {
         self.lock().scratch_high_water
     }
@@ -342,11 +357,13 @@ impl std::fmt::Debug for DecodePermit {
 }
 
 impl DecodePermit {
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
 
     /// Charge the next chunk. Oversize (cannot fit idle) is distinct from a temporarily full pool.
+    #[cfg(test)]
     pub(crate) fn push(&mut self, chunk: u64) -> Result<()> {
         if chunk == 0 {
             return Ok(());

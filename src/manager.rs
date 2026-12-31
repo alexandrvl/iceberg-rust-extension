@@ -70,9 +70,6 @@ pub const DEFAULT_INDEX_RING_DEPTH: usize = 4;
 /// A slot holds one bucket's Parquet buffers, so this stays far below one writer per bucket.
 pub const MAX_INDEX_RING_DEPTH: usize = 32;
 
-/// Same value as [`DEFAULT_INDEX_RING_DEPTH`]. Kept so existing references still compile.
-pub const INDEX_WRITE_CONCURRENCY: usize = DEFAULT_INDEX_RING_DEPTH;
-
 /// `depth` clamped to `1..=MAX_INDEX_RING_DEPTH`.
 pub(crate) fn clamp_index_ring_depth(depth: usize) -> usize {
     depth.clamp(1, MAX_INDEX_RING_DEPTH)
@@ -191,6 +188,7 @@ pub struct IndexManager {
 }
 
 impl IndexManager {
+    /// Manager for indexes of tables in `catalog`.
     pub fn new(catalog: Arc<dyn Catalog>) -> Self {
         Self {
             catalog,
@@ -205,11 +203,17 @@ impl IndexManager {
         self
     }
 
+    /// Catalog this manager reads and writes.
     pub fn catalog(&self) -> &Arc<dyn Catalog> {
         &self.catalog
     }
 
     /// Create index `name` on `column` of `base` and build it from the current snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name or options are invalid, the column cannot be indexed,
+    /// the index already exists, or the catalog cannot load or commit the tables.
     pub async fn create_index(&self, base: &TableIdent, name: &str, column: &str, opts: CreateIndexOptions) -> Result<IndexDefinition> {
         registry::validate_index_name(name)?;
         if opts.buckets == 0 {
@@ -258,6 +262,11 @@ impl IndexManager {
     }
 
     /// Bring the index up to the base table's current snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index is missing, a catalog read or commit fails, or
+    /// conflict retries are exhausted.
     pub async fn refresh_index(&self, base: &TableIdent, name: &str) -> Result<RefreshOutcome> {
         let outcomes = self.refresh_some(base, Some(name)).await?;
         outcomes
@@ -270,6 +279,10 @@ impl IndexManager {
     /// Refresh every maintained index and write their registry entries in one base commit.
     /// Disabled indexes are skipped. Shadow indexes are refreshed and stay off the planner.
     /// A rebuild, when the synced snapshot is no longer an ancestor, stays one index at a time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a catalog read or commit fails, or conflict retries are exhausted.
     pub async fn refresh_indexes(&self, base: &TableIdent) -> Result<Vec<(String, RefreshOutcome)>> {
         self.refresh_some(base, None).await
     }
@@ -394,6 +407,10 @@ impl IndexManager {
     }
 
     /// Drop the index table and its definition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index is missing or a catalog read, commit, or drop fails.
     pub async fn drop_index(&self, base: &TableIdent, name: &str) -> Result<()> {
         let table = self.catalog.load_table(base).await?;
         let def = self.definition(&table, name)?;
@@ -408,12 +425,20 @@ impl IndexManager {
     }
 
     /// Definitions of all indexes of `base`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table cannot be loaded or a stored definition is invalid.
     pub async fn list_indexes(&self, base: &TableIdent) -> Result<Vec<IndexDefinition>> {
         let table = self.catalog.load_table(base).await?;
         Ok(registry::list_indexes(table.metadata())?.into_values().collect())
     }
 
     /// Property-only update of [`IndexDefinition::use_state`]. Does not rewrite the index table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index is missing or the catalog cannot load or commit the table.
     pub async fn set_use_state(&self, base: &TableIdent, name: &str, use_state: IndexUse) -> Result<IndexDefinition> {
         let table = self.catalog.load_table(base).await?;
         let mut def = self.definition(&table, name)?;
@@ -807,8 +832,15 @@ async fn write_index_entries(
         let key = batch
             .column_by_name(&def.column)
             .ok_or_else(|| invalid("indexed column missing in scan output"))?;
-        let files: StringArray = to_string_array(batch.column_by_name(RESERVED_COL_NAME_FILE).unwrap())?;
-        let pos = batch.column_by_name(RESERVED_COL_NAME_POS).unwrap().clone();
+        let files: StringArray = to_string_array(
+            batch
+                .column_by_name(RESERVED_COL_NAME_FILE)
+                .ok_or_else(|| invalid("file metadata column missing in scan output"))?,
+        )?;
+        let pos = batch
+            .column_by_name(RESERVED_COL_NAME_POS)
+            .ok_or_else(|| invalid("pos metadata column missing in scan output"))?
+            .clone();
         let seq: Int64Array = files
             .iter()
             .map(|f| f.and_then(|f| seq_by_file.get(f).copied()).unwrap_or(0))
@@ -1449,7 +1481,6 @@ mod tests {
         assert_eq!(clamp_index_ring_depth(DEFAULT_INDEX_RING_DEPTH), DEFAULT_INDEX_RING_DEPTH);
         assert_eq!(clamp_index_ring_depth(MAX_INDEX_RING_DEPTH), MAX_INDEX_RING_DEPTH);
         assert_eq!(clamp_index_ring_depth(MAX_INDEX_RING_DEPTH + 1), MAX_INDEX_RING_DEPTH);
-        assert_eq!(INDEX_WRITE_CONCURRENCY, DEFAULT_INDEX_RING_DEPTH);
     }
 
     #[test]

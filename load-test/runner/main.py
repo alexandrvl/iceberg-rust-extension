@@ -12,6 +12,7 @@ import trino
 from artifacts import RunArtifacts
 from config import load_spec, soak_settings
 from generator import SmartMeterDataGenerator
+from pace import RowPacer
 from indexes import ensure_indexes
 from oracle import AccountingOracle
 from prom import interval_stages, merge_prom_samples, parse_prom_samples, server_snapshot, without_raw
@@ -60,6 +61,7 @@ async def worker_loop(
     config: Dict[str, Any],
     generator: SmartMeterDataGenerator,
     oracle: AccountingOracle,
+    pacer: RowPacer,
 ):
     rest_url = config["rest_url"]
     table_ns = config["table_ns"]
@@ -78,7 +80,9 @@ async def worker_loop(
 
     while not stop_event.is_set():
         target_size = random.randint(min_batch, max_batch)
-        
+        if not await pacer.acquire(target_size, stop_event):
+            break
+
         # Generate batch with duplicates & revisions (using REST lookups where applicable)
         try:
             records, fresh, dups, revs, deacts, samples = await generator.generate_batch(
@@ -355,6 +359,11 @@ async def main_async():
     print(f"Workers (Concurrency): {concurrency}")
     print(f"Batch Range: [{min_batch}, {max_batch}] rows")
     print(f"Duplicate Rate: {duplicate_rate * 100:.1f}%, Revision Rate: {revision_rate * 100:.1f}%")
+    target_rate = float(config.get("target_rate_rows_per_sec") or 0)
+    if target_rate > 0:
+        print(f"Paced ingest: {target_rate:.1f} rows/s (TARGET_RATE_ROWS_PER_SEC)")
+    else:
+        print("Paced ingest: OFF (closed-loop)")
     if config["managed_ingest"]:
         print("Ingest: windowed ring (retry conflict and buffer_full only; do not replay a lost response)")
     else:
@@ -370,6 +379,7 @@ async def main_async():
     artifacts.write_manifest(config)
     print(f"Writing run artifacts to {artifacts.dir}")
 
+    pacer = RowPacer(float(config.get("target_rate_rows_per_sec") or 0))
     connector = aiohttp.TCPConnector(limit=concurrency * 2, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
         print("Ensuring secondary indexes via iceberg-rest-server HTTP...")
@@ -399,6 +409,7 @@ async def main_async():
                         revision_rate=revision_rate,
                     ),
                     oracle,
+                    pacer,
                 )
             )
             for i in range(concurrency)
@@ -457,6 +468,7 @@ async def main_async():
             expected_metrics=expected_metrics,
             sample_records=sample_records,
             dynamic_indexes=dynamic_indexes,
+            expected_indexes=[idx.get("name") for idx in config.get("indexes") or [] if idx.get("name")],
         )
         trino_invariants = verification["trino_invariants"]
         cross_validation = verification["cross_validation"]

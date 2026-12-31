@@ -31,7 +31,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataR
 use parquet::file::statistics::Statistics;
 
 use crate::arrow_util::{conform, field_id};
-use crate::error::{ext, unexpected};
+use crate::error::{ext, mutex_lock, unexpected};
 
 /// Outcome of a point read.
 pub enum PointRead {
@@ -93,22 +93,22 @@ impl MetadataCache {
         self.misses.load(Ordering::Relaxed)
     }
 
-    fn get(&self, path: &str) -> Option<ArrowReaderMetadata> {
-        let found = self.inner.lock().unwrap().map.get(path).map(|(m, _)| m.clone());
+    fn get(&self, path: &str) -> Result<Option<ArrowReaderMetadata>> {
+        let found = mutex_lock(&self.inner, "parquet metadata cache")?.map.get(path).map(|(m, _)| m.clone());
         if found.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
-        found
+        Ok(found)
     }
 
-    fn insert(&self, path: &str, meta: ArrowReaderMetadata) {
+    fn insert(&self, path: &str, meta: ArrowReaderMetadata) -> Result<()> {
         let size = meta.metadata().memory_size();
         if size > self.max_bytes {
-            return;
+            return Ok(());
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = mutex_lock(&self.inner, "parquet metadata cache")?;
         if g.map.contains_key(path) {
-            return;
+            return Ok(());
         }
         while g.bytes + size > self.max_bytes {
             let Some(old) = g.order.pop_front() else { break };
@@ -119,15 +119,7 @@ impl MetadataCache {
         g.bytes += size;
         g.order.push_back(path.to_string());
         g.map.insert(path.to_string(), (meta, size));
-    }
-
-    /// Number of cached files (for tests).
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().map.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        Ok(())
     }
 }
 
@@ -149,13 +141,7 @@ pub struct ScanRouting<'a> {
     pub margin_bytes: i64,
 }
 
-/// Read `positions` (file-relative, sorted, de-duplicated) of `path`, projecting the columns
-/// of `target` (matched by Iceberg field id).
-pub async fn read_positions(file_io: &FileIO, path: &str, file_size: u64, positions: &BTreeSet<i64>, target: &ArrowSchemaRef) -> Result<PointRead> {
-    read_positions_with(file_io, path, file_size, positions, target, PointReadOptions::default()).await
-}
-
-/// [`read_positions`] with a metadata cache. Point-read vs scan routing is decided before
+/// Read `positions` with a metadata cache. Point-read vs scan routing is decided before
 /// the read, with [`should_scan`].
 pub async fn read_positions_with(
     file_io: &FileIO,
@@ -269,7 +255,9 @@ pub async fn should_scan(
 async fn open(file_io: &FileIO, path: &str, file_size: u64, cache: Option<&MetadataCache>) -> Result<(ArrowFileReader, ArrowReaderMetadata)> {
     let input = file_io.new_input(path)?;
     let mut reader = ArrowFileReader::new(FileMetadata { size: file_size }, input.reader().await?);
-    if let Some(m) = cache.and_then(|c| c.get(path)) {
+    if let Some(cache) = cache
+        && let Some(m) = cache.get(path)?
+    {
         return Ok((reader, m));
     }
     // Only the offset index (page locations) is used: row selection and the routing estimate
@@ -283,7 +271,7 @@ async fn open(file_io: &FileIO, path: &str, file_size: u64, cache: Option<&Metad
         .map_err(ext("open parquet data file"))?;
     if let Some(c) = cache {
         c.misses.fetch_add(1, Ordering::Relaxed);
-        c.insert(path, m.clone());
+        c.insert(path, m.clone())?;
     }
     Ok((reader, m))
 }

@@ -8,6 +8,7 @@ use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, Result, TableIdent};
 
 use crate::commit::{CommitPhase, TableCommitter};
+use crate::error::mutex_lock;
 use crate::maintenance::{INDEX_BUCKET_FILE_LIMIT, Maintenance};
 use crate::manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
 use crate::mutate::RowMutator;
@@ -47,7 +48,12 @@ pub struct AppState {
 impl AppState {
     /// Build state around an already opened catalog. Tests use this with `MemoryCatalog`.
     /// Does not start the optimizer loop; call [`spawn_optimizer`] or [`optimize_once`].
-    pub fn new(catalog: Arc<dyn Catalog>, committer: Arc<dyn TableCommitter>, config: ServerConfig) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when ingest is enabled and the validated plan cannot build a ring hub,
+    /// or when Prometheus metric registration fails.
+    pub fn new(catalog: Arc<dyn Catalog>, committer: Arc<dyn TableCommitter>, config: ServerConfig) -> Result<Self> {
         let write_locks = TableWriteLocks::default();
         let locking = Arc::new(LockingCommitter::new(committer, write_locks.clone()));
         let plan = config.resolve_ingest().unwrap_or(IngestPlan {
@@ -67,25 +73,23 @@ impl AppState {
         let catalog = runtime.catalog;
         let committer = runtime.committer;
         let committer_dyn: Arc<dyn crate::commit::TableCommitter> = committer.clone();
-        let metrics = Arc::new(FlightRing::default());
-        let ingest = plan.pools.as_ref().map(|_| {
-            Arc::new(
-                IngestHub::new(
-                    &plan,
-                    config.server.max_json_bytes as u64,
-                    catalog.clone(),
-                    Arc::clone(&mutator),
-                    committer_dyn.clone(),
-                    Arc::clone(&metrics),
-                )
-                .expect("validated ingest plan builds a ring hub"),
-            )
-        });
+        let metrics = Arc::new(FlightRing::new()?);
+        let ingest = match plan.pools.as_ref() {
+            Some(_) => Some(Arc::new(IngestHub::new(
+                &plan,
+                config.server.max_json_bytes as u64,
+                catalog.clone(),
+                Arc::clone(&mutator),
+                committer_dyn.clone(),
+                Arc::clone(&metrics),
+            )?)),
+            None => None,
+        };
         let mut groups = WriteGroups::new(config.server.group_commit_linger_ms, config.server.group_commit_max_batch_rows, locking);
         if let Some(hub) = ingest.as_ref() {
             groups = groups.with_budget(hub.budget.clone());
         }
-        Self {
+        Ok(Self {
             catalog,
             committer,
             query,
@@ -103,7 +107,7 @@ impl AppState {
             stale_high_since: Mutex::new(HashMap::new()),
             health_cache: TableHealthCache::default(),
             auto_index: Mutex::new(AutoIndexTracker::default()),
-        }
+        })
     }
 
     /// Open the catalog named in `config`. Starts the optimizer loop when it is enabled.
@@ -116,7 +120,7 @@ impl AppState {
 
     pub async fn connect(config: ServerConfig) -> iceberg::Result<Arc<Self>> {
         let (catalog, committer) = config.connect().await?;
-        let state = Arc::new(Self::new(catalog, committer, config));
+        let state = Arc::new(Self::new(catalog, committer, config)?);
         spawn_optimizer(Arc::clone(&state));
         spawn_expire(Arc::clone(&state));
         Ok(state)
@@ -150,36 +154,36 @@ struct IndexCompactor {
 impl IndexCompactor {
     /// `true` when the caller should spawn the task. A table that is already compacting
     /// only records that another pass is needed.
-    fn begin(&self, key: &str) -> bool {
-        let mut jobs = self.jobs.lock().unwrap();
+    fn begin(&self, key: &str) -> Result<bool> {
+        let mut jobs = mutex_lock(&self.jobs, "index compact jobs")?;
         let job = jobs.entry(key.to_string()).or_default();
         if job.running {
             job.again = true;
-            false
+            Ok(false)
         } else {
             job.running = true;
             job.again = false;
-            true
+            Ok(true)
         }
     }
 
     /// After one pass: `true` when another pass was requested while this one ran.
-    fn again(&self, key: &str) -> bool {
-        let mut jobs = self.jobs.lock().unwrap();
+    fn again(&self, key: &str) -> Result<bool> {
+        let mut jobs = mutex_lock(&self.jobs, "index compact jobs")?;
         let Some(job) = jobs.get_mut(key) else {
-            return false;
+            return Ok(false);
         };
         if job.again {
             job.again = false;
-            true
+            Ok(true)
         } else {
             job.running = false;
-            false
+            Ok(false)
         }
     }
 
-    fn is_running(&self, key: &str) -> bool {
-        self.jobs.lock().unwrap().get(key).is_some_and(|job| job.running)
+    fn is_running(&self, key: &str) -> Result<bool> {
+        Ok(mutex_lock(&self.jobs, "index compact jobs")?.get(key).is_some_and(|job| job.running))
     }
 }
 
@@ -204,7 +208,16 @@ pub(crate) fn schedule_index_compaction(state: &Arc<AppState>, table: &Table, id
         return;
     }
     let uuid = table.metadata().uuid().to_string();
-    let over = state.query.cached_index_bucket_over(&uuid, INDEX_BUCKET_FILE_LIMIT) || state.mutator.cached_index_bucket_over(&uuid, INDEX_BUCKET_FILE_LIMIT);
+    let over = match (
+        state.query.cached_index_bucket_over(&uuid, INDEX_BUCKET_FILE_LIMIT),
+        state.mutator.cached_index_bucket_over(&uuid, INDEX_BUCKET_FILE_LIMIT),
+    ) {
+        (Ok(query_over), Ok(mutate_over)) => query_over || mutate_over,
+        (Err(err), _) | (_, Err(err)) => {
+            tracing::error!(table = %ident, error = %err, "index bucket cache lock failed");
+            return;
+        }
+    };
     if !over {
         return;
     }
@@ -222,25 +235,40 @@ fn schedule_planned_index_compaction(state: &Arc<AppState>, ident: &TableIdent) 
 
 fn spawn_index_compaction(state: &Arc<AppState>, ident: &TableIdent) {
     let key = ident.to_string();
-    if state
-        .last_index_compact
-        .lock()
-        .unwrap()
-        .get(&key)
-        .is_some_and(|t| t.elapsed() < INDEX_COMPACT_COOLDOWN)
-    {
+    match mutex_lock(&state.last_index_compact, "index compact cooldown") {
+        Ok(last) if last.get(&key).is_some_and(|t| t.elapsed() < INDEX_COMPACT_COOLDOWN) => return,
+        Ok(_) => {}
+        Err(err) => {
+            tracing::error!(table = %ident, error = %err, "index compact cooldown lock failed");
+            return;
+        }
+    }
+    match state.compactor.begin(&key) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => {
+            tracing::error!(table = %ident, error = %err, "index compact job lock failed");
+            return;
+        }
+    }
+    if let Err(err) = mutex_lock(&state.last_index_compact, "index compact cooldown").map(|mut last| {
+        last.insert(key.clone(), Instant::now());
+    }) {
+        tracing::error!(table = %ident, error = %err, "index compact cooldown lock failed");
         return;
     }
-    if !state.compactor.begin(&key) {
-        return;
-    }
-    state.last_index_compact.lock().unwrap().insert(key.clone(), Instant::now());
     let state = Arc::clone(state);
     let ident = ident.clone();
     tokio::spawn(async move {
         with_commit_table(key.clone(), async {
             // Same lock MoR holds for lookup→commit. Plan under it or every pass 409s.
-            let _guard = state.committer.acquire_commit_guard(CommitPhase::Rebase).await;
+            let _guard = match state.committer.acquire_commit_guard(CommitPhase::Rebase).await {
+                Ok(guard) => guard,
+                Err(err) => {
+                    tracing::error!(table = %ident, error = %err, "commit guard failed");
+                    return;
+                }
+            };
             loop {
                 let maint = state.maintenance();
                 let started = Instant::now();
@@ -259,8 +287,13 @@ fn spawn_index_compaction(state: &Arc<AppState>, ident: &TableIdent) {
                         tracing::warn!("background index compaction of {ident} failed: {e}");
                     }
                 }
-                if !state.compactor.again(&key) {
-                    break;
+                match state.compactor.again(&key) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(err) => {
+                        tracing::error!(table = %ident, error = %err, "index compact job lock failed");
+                        break;
+                    }
                 }
             }
         })
@@ -274,8 +307,13 @@ pub(crate) fn schedule_optimize(state: &Arc<AppState>, ident: &TableIdent) {
         return;
     }
     let key = ident.to_string();
-    if !state.optimizer.begin(&key) {
-        return;
+    match state.optimizer.begin(&key) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => {
+            tracing::error!(table = %ident, error = %err, "optimize job lock failed");
+            return;
+        }
     }
     let state = Arc::clone(state);
     let ident = ident.clone();
@@ -284,8 +322,13 @@ pub(crate) fn schedule_optimize(state: &Arc<AppState>, ident: &TableIdent) {
             if let Err(e) = optimize_once(&state, &ident).await {
                 tracing::warn!("background optimize of {ident} failed: {e}");
             }
-            if !state.optimizer.again(&key) {
-                break;
+            match state.optimizer.again(&key) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) => {
+                    tracing::error!(table = %ident, error = %err, "optimize job lock failed");
+                    break;
+                }
             }
         }
     });
@@ -347,7 +390,7 @@ pub async fn optimize_once(state: &Arc<AppState>, ident: &TableIdent) -> Result<
     let key = ident.to_string();
     let cooldown = Duration::from_millis(state.config.server.optimize.cooldown_ms);
     if cooldown > Duration::ZERO {
-        let last = state.last_optimize.lock().unwrap().get(&key).copied();
+        let last = mutex_lock(&state.last_optimize, "optimize cooldown")?.get(&key).copied();
         if last.is_some_and(|t| t.elapsed() < cooldown) {
             return Ok(OptimizeAction::Skip);
         }
@@ -356,10 +399,10 @@ pub async fn optimize_once(state: &Arc<AppState>, ident: &TableIdent) -> Result<
     let policy = optimize_policy(state);
     let health = state.health_cache.get_or_inspect(&table, policy.small_file_bytes).await?;
     record_health(state, ident, &health);
-    let flight = state.metrics.window(&key);
+    let flight = state.metrics.window(&key)?;
     let action = decide(&health, &policy, &flight);
     let refresh_due = capped_refresh_due(state, ident, &table, &flight).await?;
-    let needs_lock = !matches!(action, OptimizeAction::Skip) || state.config.server.optimize.auto_index || dead_sweep_due(state, &key, &flight) || refresh_due;
+    let needs_lock = !matches!(action, OptimizeAction::Skip) || state.config.server.optimize.auto_index || dead_sweep_due(state, &key, &flight)? || refresh_due;
     if !needs_lock {
         state.metrics.record_optimize(&key, true, true, 0, 0);
         return Ok(OptimizeAction::Skip);
@@ -379,9 +422,9 @@ pub async fn optimize_once(state: &Arc<AppState>, ident: &TableIdent) -> Result<
 async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, cooldown: Duration) -> Result<OptimizeAction> {
     // Wait for any in-flight MoR/append commit, then load fresh metadata. Planning a
     // compact against a snapshot that another local writer is about to replace always 409s.
-    let _guard = state.committer.acquire_commit_guard(CommitPhase::Rebase).await;
+    let _guard = state.committer.acquire_commit_guard(CommitPhase::Rebase).await?;
     if cooldown > Duration::ZERO {
-        let last = state.last_optimize.lock().unwrap().get(key).copied();
+        let last = mutex_lock(&state.last_optimize, "optimize cooldown")?.get(key).copied();
         if last.is_some_and(|t| t.elapsed() < cooldown) {
             return Ok(OptimizeAction::Skip);
         }
@@ -390,14 +433,14 @@ async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, c
     let policy = optimize_policy(state);
     let health = state.health_cache.get_or_inspect(&table, policy.small_file_bytes).await?;
     record_health(state, ident, &health);
-    let flight = state.metrics.window(key);
+    let flight = state.metrics.window(key)?;
     let action = decide(&health, &policy, &flight);
     match action.clone() {
         OptimizeAction::CompactData(opts) => {
             refresh_lagging(state, ident, health.snapshot_id).await?;
             let maint = state.maintenance();
             let compact = maint.compact_data_files(ident, opts).await?;
-            state.last_optimize.lock().unwrap().insert(key.to_string(), Instant::now());
+            mutex_lock(&state.last_optimize, "optimize cooldown")?.insert(key.to_string(), Instant::now());
             if compact.files_removed > 0 {
                 tracing::info!(
                     table = %ident,
@@ -414,7 +457,7 @@ async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, c
         OptimizeAction::RewriteManifests => {
             let maint = state.maintenance();
             let packed = maint.rewrite_manifests(ident).await?;
-            state.last_optimize.lock().unwrap().insert(key.to_string(), Instant::now());
+            mutex_lock(&state.last_optimize, "optimize cooldown")?.insert(key.to_string(), Instant::now());
             if packed.committed {
                 tracing::info!(
                     table = %ident,
@@ -426,7 +469,7 @@ async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, c
             Ok(action)
         }
         OptimizeAction::Skip => {
-            if dead_sweep_due(state, key, &flight) && !state.compactor.is_running(key) {
+            if dead_sweep_due(state, key, &flight)? && !state.compactor.is_running(key)? {
                 sweep_dead_indexes(state, ident, key).await?;
             }
             if capped_refresh_due(state, ident, &table, &flight).await? {
@@ -442,35 +485,33 @@ async fn optimize_locked(state: &Arc<AppState>, ident: &TableIdent, key: &str, c
 
 /// True when the stale-pointer rate has stayed at or above [`STALE_SWEEP_RATE`] for
 /// [`INDEX_COMPACT_COOLDOWN`], and a file-count fold is not in its cooldown or running.
-fn dead_sweep_due(state: &AppState, key: &str, flight: &crate::optimize::FlightWindow) -> bool {
+fn dead_sweep_due(state: &AppState, key: &str, flight: &crate::optimize::FlightWindow) -> Result<bool> {
     if !state.config.server.optimize.enabled {
-        return false;
+        return Ok(false);
     }
     let high = flight.queries >= STALE_SWEEP_MIN_QUERIES && flight.stale_query_rate() >= STALE_SWEEP_RATE;
-    let mut since = state.stale_high_since.lock().unwrap();
+    let mut since = mutex_lock(&state.stale_high_since, "stale sweep")?;
     if !high {
         since.remove(key);
-        return false;
+        return Ok(false);
     }
     let started = since.entry(key.to_string()).or_insert_with(Instant::now);
     if started.elapsed() < INDEX_COMPACT_COOLDOWN {
-        return false;
+        return Ok(false);
     }
-    if state.compactor.is_running(key) {
-        return false;
+    drop(since);
+    if state.compactor.is_running(key)? {
+        return Ok(false);
     }
-    !state
-        .last_index_compact
-        .lock()
-        .unwrap()
+    Ok(!mutex_lock(&state.last_index_compact, "index compact cooldown")?
         .get(key)
-        .is_some_and(|t| t.elapsed() < INDEX_COMPACT_COOLDOWN)
+        .is_some_and(|t| t.elapsed() < INDEX_COMPACT_COOLDOWN))
 }
 
 /// Dead-pointer sweep for every maintained index. Does not fold thin buckets that are still live.
 async fn sweep_dead_indexes(state: &AppState, ident: &TableIdent, key: &str) -> Result<()> {
-    state.stale_high_since.lock().unwrap().remove(key);
-    state.last_index_compact.lock().unwrap().insert(key.to_string(), Instant::now());
+    mutex_lock(&state.stale_high_since, "stale sweep")?.remove(key);
+    mutex_lock(&state.last_index_compact, "index compact cooldown")?.insert(key.to_string(), Instant::now());
     let maint = state.maintenance();
     let names: Vec<String> = state
         .index_manager()
@@ -560,7 +601,7 @@ pub async fn expire_once(state: &Arc<AppState>, ident: &TableIdent) -> Result<()
     let maint = state.maintenance();
     let older_than_ms = expire_cutoff_ms(opt.expire_max_age_ms);
     let out = {
-        let _gate = state.write_locks.acquire(&key).await;
+        let _gate = state.write_locks.acquire(&key).await?;
         maint
             .expire_snapshots(
                 ident,
@@ -738,7 +779,7 @@ async fn auto_index_tick(
         return Ok(());
     }
     let indexed: HashSet<String> = live.iter().map(|d| d.column.clone()).collect();
-    for (column, n) in state.metrics.query_columns(key) {
+    for (column, n) in state.metrics.query_columns(key)? {
         if n < opt.min_query_samples {
             continue;
         }
@@ -755,7 +796,7 @@ async fn auto_index_tick(
         if schema::check_indexable(field.field_type.as_ref()).is_err() {
             continue;
         }
-        let hist = state.metrics.column_history(key, &column);
+        let hist = state.metrics.column_history(key, &column)?;
         if hist.median_keys() > crate::query::UNION_MAX_POINTERS {
             continue;
         }
@@ -783,9 +824,9 @@ async fn auto_index_tick(
             .await?;
         let tk = tracker_key(key, &created.name);
         if let Some(p50) = flight.write_p50_ms {
-            state.auto_index.lock().unwrap().write_p50_at_create.insert(tk, p50);
+            mutex_lock(&state.auto_index, "auto index")?.write_p50_at_create.insert(tk, p50);
         }
-        state.last_optimize.lock().unwrap().insert(key.to_string(), Instant::now());
+        mutex_lock(&state.last_optimize, "optimize cooldown")?.insert(key.to_string(), Instant::now());
         tracing::info!(table = %ident, index = %created.name, column = %column, "auto-index created in shadow");
         break;
     }
@@ -804,7 +845,7 @@ async fn evaluate_auto_index(
     def: &IndexDefinition,
 ) -> Result<()> {
     let opt = &state.config.server.optimize;
-    let hist = state.metrics.column_history(key, &def.column);
+    let hist = state.metrics.column_history(key, &def.column)?;
     let need = opt.shadow_samples.max(1);
     if hist.queries < need {
         return Ok(());
@@ -843,12 +884,12 @@ async fn evaluate_auto_index(
         }
     }
     let half = (replay_n as u32).div_ceil(2);
-    let regress = write_regressed(state, key, &def.name, flight, opt.write_regress_pct);
+    let regress = write_regressed(state, key, &def.name, flight, opt.write_regress_pct)?;
     let faster = should_promote(p50_u64(&index_us), p50_u64(&scan_us), opt.promote_factor);
     let good = rows_ok && layout < half && catchup < half && routed < half && faster && !regress;
     let tk = tracker_key(key, &def.name);
     if good {
-        state.auto_index.lock().unwrap().bad_windows.remove(&tk);
+        mutex_lock(&state.auto_index, "auto index")?.bad_windows.remove(&tk);
         if def.use_state == IndexUse::Shadow {
             mgr.set_use_state(ident, &def.name, IndexUse::Active).await?;
             tracing::info!(table = %ident, index = %def.name, "auto-index promoted to active");
@@ -856,14 +897,14 @@ async fn evaluate_auto_index(
         return Ok(());
     }
     let bad = {
-        let mut t = state.auto_index.lock().unwrap();
+        let mut t = mutex_lock(&state.auto_index, "auto index")?;
         let n = t.bad_windows.entry(tk.clone()).or_insert(0);
         *n += 1;
         *n
     };
     if bad >= opt.disable_windows {
         mgr.set_use_state(ident, &def.name, IndexUse::Disabled).await?;
-        let mut t = state.auto_index.lock().unwrap();
+        let mut t = mutex_lock(&state.auto_index, "auto index")?;
         t.bad_windows.remove(&tk);
         t.last_disable.insert(tk, Instant::now());
         tracing::info!(table = %ident, index = %def.name, "auto-index disabled");
@@ -884,12 +925,12 @@ async fn maybe_reenable(
     let tk = tracker_key(key, &def.name);
     let cool = Duration::from_millis(opt.auto_index_cooldown_ms);
     if cool > Duration::ZERO {
-        let last = state.auto_index.lock().unwrap().last_disable.get(&tk).copied();
+        let last = mutex_lock(&state.auto_index, "auto index")?.last_disable.get(&tk).copied();
         if last.is_none_or(|t| t.elapsed() < cool) {
             return Ok(());
         }
     }
-    let hist = state.metrics.column_history(key, &def.column);
+    let hist = state.metrics.column_history(key, &def.column)?;
     let Some(sample) = hist.replay.last() else {
         return Ok(());
     };
@@ -907,7 +948,7 @@ async fn maybe_reenable(
     }
     mgr.set_use_state(ident, &def.name, IndexUse::Shadow).await?;
     mgr.refresh_index(ident, &def.name).await?;
-    state.auto_index.lock().unwrap().last_disable.remove(&tk);
+    mutex_lock(&state.auto_index, "auto index")?.last_disable.remove(&tk);
     tracing::info!(table = %ident, index = %def.name, "auto-index re-entered shadow");
     Ok(())
 }
@@ -928,13 +969,13 @@ fn p50_u64(v: &[u64]) -> u64 {
     s[s.len() / 2]
 }
 
-fn write_regressed(state: &AppState, table: &str, name: &str, flight: &crate::optimize::FlightWindow, pct: f64) -> bool {
+fn write_regressed(state: &AppState, table: &str, name: &str, flight: &crate::optimize::FlightWindow, pct: f64) -> Result<bool> {
     let Some(now) = flight.write_p50_ms else {
-        return false;
+        return Ok(false);
     };
     let tk = tracker_key(table, name);
-    let Some(before) = state.auto_index.lock().unwrap().write_p50_at_create.get(&tk).copied() else {
-        return false;
+    let Some(before) = mutex_lock(&state.auto_index, "auto index")?.write_p50_at_create.get(&tk).copied() else {
+        return Ok(false);
     };
-    before > 0.0 && (now - before) / before * 100.0 > pct
+    Ok(before > 0.0 && (now - before) / before * 100.0 > pct)
 }

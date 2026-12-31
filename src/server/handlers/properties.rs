@@ -105,7 +105,7 @@ pub async fn patch_properties(
 
     let ident = ident(&ns, &table)?;
     let key = format!("{ns}.{table}");
-    let _gate = state.write_locks.acquire(&key).await;
+    let _gate = state.write_locks.acquire(&key).await?;
 
     let t = state.catalog.load_table(&ident).await?;
     let tx = Transaction::new(&t);

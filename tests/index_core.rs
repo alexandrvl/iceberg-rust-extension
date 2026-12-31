@@ -384,10 +384,18 @@ async fn orphan_index_table_is_replaced_foreign_is_kept() {
     append(&env, 0..100, 100).await;
     let mgr = IndexManager::new(env.catalog.clone());
     let ns = env.ident.namespace().clone();
-    let mk = |name: &str, props: Vec<(String, String)>| {
-        let schema = iceberg_index_ext::schema::index_schema(&Type::Primitive(PrimitiveType::String)).unwrap();
-        TableCreation::builder().name(name.into()).schema(schema).properties(props).build()
-    };
+    let seed = mgr.create_index(&env.ident, "seed", "email", Default::default()).await.unwrap();
+    let schema = env
+        .catalog
+        .load_table(&seed.index_ident().unwrap())
+        .await
+        .unwrap()
+        .metadata()
+        .current_schema()
+        .as_ref()
+        .clone();
+    mgr.drop_index(&env.ident, "seed").await.unwrap();
+    let mk = |name: &str, props: Vec<(String, String)>| TableCreation::builder().name(name.into()).schema(schema.clone()).properties(props).build();
 
     // leftover of a failed create
     env.catalog
@@ -395,10 +403,7 @@ async fn orphan_index_table_is_replaced_foreign_is_kept() {
             &ns,
             mk(
                 "orders__idx_a",
-                vec![
-                    (iceberg_index_ext::manager::PROP_BASE_TABLE.into(), env.ident.to_string()),
-                    (iceberg_index_ext::manager::PROP_INDEX_NAME.into(), "a".into()),
-                ],
+                vec![("ext.index.base-table".into(), env.ident.to_string()), ("ext.index.name".into(), "a".into())],
             ),
         )
         .await
@@ -535,7 +540,7 @@ async fn promote_then_lookup_uses_index() {
 
 async fn index_rows(env: &Env, name: &str) -> u64 {
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), name).unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), name).unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let batches: Vec<RecordBatch> = idx
         .scan()
@@ -576,20 +581,16 @@ async fn refresh_retry_does_not_append_twice() {
     mgr.refresh_index(&env.ident, "idx_email").await.unwrap();
     assert_eq!(index_rows(&env, "idx_email").await, rows);
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), "idx_email").unwrap().unwrap();
     let current = base.metadata().current_snapshot_id().unwrap();
     assert_eq!(def.synced_snapshot_id, Some(current));
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
-    let covered = idx
-        .metadata()
-        .properties()
-        .get(iceberg_index_ext::manager::COVERED_SNAPSHOT_PROP)
-        .and_then(|v| v.parse().ok());
+    let covered = idx.metadata().properties().get("ext.index.covered-snapshot-id").and_then(|v| v.parse().ok());
     assert_eq!(covered, Some(current));
 
     // The mark and the registry are both behind: one append, then a second refresh adds nothing.
     set_prop(&env, &env.ident, def.property_key(), old.to_property_value().unwrap()).await;
-    clear_prop(&env, &def.index_ident().unwrap(), iceberg_index_ext::manager::COVERED_SNAPSHOT_PROP).await;
+    clear_prop(&env, &def.index_ident().unwrap(), "ext.index.covered-snapshot-id").await;
     mgr.refresh_index(&env.ident, "idx_email").await.unwrap();
     let once = index_rows(&env, "idx_email").await;
     assert!(once > rows, "clearing the covered-snapshot mark must append once");
@@ -618,7 +619,7 @@ async fn refresh_indexes_commits_the_registry_once() {
     assert_eq!(base.metadata().metadata_log().len(), before_log + 1, "both registry entries land in one commit");
     let current = base.metadata().current_snapshot_id().unwrap();
     for name in ["idx_email", "idx_id"] {
-        let def = iceberg_index_ext::registry::get_index(base.metadata(), name).unwrap().unwrap();
+        let def = iceberg_index_ext::get_index(base.metadata(), name).unwrap().unwrap();
         assert_eq!(def.synced_snapshot_id, Some(current));
     }
     let again = env.catalog.load_table(&env.ident).await.unwrap().metadata().metadata_log().len();
@@ -626,7 +627,7 @@ async fn refresh_indexes_commits_the_registry_once() {
     assert_eq!(env.catalog.load_table(&env.ident).await.unwrap().metadata().metadata_log().len(), again);
 
     mgr.set_use_state(&env.ident, "idx_id", IndexUse::Disabled).await.unwrap();
-    let disabled = iceberg_index_ext::registry::get_index(env.catalog.load_table(&env.ident).await.unwrap().metadata(), "idx_id")
+    let disabled = iceberg_index_ext::get_index(env.catalog.load_table(&env.ident).await.unwrap().metadata(), "idx_id")
         .unwrap()
         .unwrap();
     let disabled_index = env.catalog.load_table(&disabled.index_ident().unwrap()).await.unwrap();
@@ -634,8 +635,8 @@ async fn refresh_indexes_commits_the_registry_once() {
     append(&env, 40..50, 10).await;
     mgr.refresh_indexes(&env.ident).await.unwrap();
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let email = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email").unwrap().unwrap();
-    let id = iceberg_index_ext::registry::get_index(base.metadata(), "idx_id").unwrap().unwrap();
+    let email = iceberg_index_ext::get_index(base.metadata(), "idx_email").unwrap().unwrap();
+    let id = iceberg_index_ext::get_index(base.metadata(), "idx_id").unwrap().unwrap();
     assert_eq!(email.synced_snapshot_id, base.metadata().current_snapshot_id());
     assert_eq!(id.synced_snapshot_id, disabled.synced_snapshot_id);
     let id_table = env.catalog.load_table(&id.index_ident().unwrap()).await.unwrap();
@@ -651,7 +652,7 @@ async fn refresh_does_not_rewind_synced_snapshot_id() {
     let rows = index_rows(&env, "idx_email").await;
     let base = env.catalog.load_table(&env.ident).await.unwrap();
     let n = base.metadata().current_snapshot_id().unwrap();
-    let idx_ident = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email")
+    let idx_ident = iceberg_index_ext::get_index(base.metadata(), "idx_email")
         .unwrap()
         .unwrap()
         .index_ident()
@@ -663,7 +664,7 @@ async fn refresh_does_not_rewind_synced_snapshot_id() {
         .unwrap()
         .metadata()
         .properties()
-        .get(iceberg_index_ext::manager::COVERED_SNAPSHOT_PROP)
+        .get("ext.index.covered-snapshot-id")
         .and_then(|v| v.parse().ok());
     assert_eq!(covered, Some(n));
 
@@ -671,7 +672,7 @@ async fn refresh_does_not_rewind_synced_snapshot_id() {
     let newer = env.catalog.load_table(&env.ident).await.unwrap();
     let m = newer.metadata().current_snapshot_id().unwrap();
     assert_ne!(m, n);
-    let mut def = iceberg_index_ext::registry::get_index(newer.metadata(), "idx_email").unwrap().unwrap();
+    let mut def = iceberg_index_ext::get_index(newer.metadata(), "idx_email").unwrap().unwrap();
     def.synced_snapshot_id = Some(m);
     def.synced_sequence_number = newer.metadata().current_snapshot().unwrap().sequence_number();
     set_prop(&env, &env.ident, def.property_key(), def.to_property_value().unwrap()).await;
@@ -679,7 +680,7 @@ async fn refresh_does_not_rewind_synced_snapshot_id() {
     mgr.refresh_index(&env.ident, "idx_email").await.unwrap();
     assert_eq!(index_rows(&env, "idx_email").await, rows);
     let after = env.catalog.load_table(&env.ident).await.unwrap();
-    let stored = iceberg_index_ext::registry::get_index(after.metadata(), "idx_email").unwrap().unwrap();
+    let stored = iceberg_index_ext::get_index(after.metadata(), "idx_email").unwrap().unwrap();
     let synced = stored.synced_snapshot_id.unwrap();
     assert_ne!(synced, n);
     let current = after.metadata().current_snapshot_id().unwrap();
@@ -773,7 +774,7 @@ async fn refresh_conflict_retries_the_index_that_lost() {
     let current = base.metadata().current_snapshot_id().unwrap();
     let base_rows = 40u64;
     for name in ["idx_email", "idx_id"] {
-        let def = iceberg_index_ext::registry::get_index(base.metadata(), name).unwrap().unwrap();
+        let def = iceberg_index_ext::get_index(base.metadata(), name).unwrap().unwrap();
         assert_eq!(def.synced_snapshot_id, Some(current));
         assert_eq!(index_rows(&env, name).await, base_rows);
     }
@@ -790,7 +791,7 @@ fn bucket_of(buckets: u32, email: &str) -> i32 {
 
 async fn index_tasks_by_bucket(env: &Env, name: &str) -> BTreeMap<i32, usize> {
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), name).unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), name).unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let tasks: Vec<iceberg::scan::FileScanTask> = idx.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
     let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
@@ -811,7 +812,7 @@ async fn index_tasks_by_bucket(env: &Env, name: &str) -> BTreeMap<i32, usize> {
 
 async fn stored_paths(env: &Env, name: &str) -> Vec<String> {
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), name).unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), name).unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let batches: Vec<RecordBatch> = idx
         .scan()

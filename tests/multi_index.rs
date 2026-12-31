@@ -19,11 +19,9 @@ use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator,
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
-use iceberg_index_ext::commit::CatalogSwapCommitter;
-use iceberg_index_ext::mutate::UpdateFn;
-use iceberg_index_ext::query::{IndexCombine, IndexProbe};
-use iceberg_index_ext::registry::IndexDefinition;
-use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexedQuery, RowMutator, Selection, WriteMode};
+use iceberg_index_ext::{
+    CatalogSwapCommitter, CreateIndexOptions, IndexCombine, IndexDefinition, IndexManager, IndexProbe, IndexedQuery, RowMutator, Selection, UpdateFn, WriteMode,
+};
 use parquet::file::properties::WriterProperties;
 
 struct Env {
@@ -130,7 +128,7 @@ async fn scan_pred(env: &Env, pred: iceberg::expr::Predicate) -> Vec<i64> {
 }
 
 fn def_for(table: &Table, column: &str) -> IndexDefinition {
-    iceberg_index_ext::registry::list_indexes(table.metadata())
+    iceberg_index_ext::list_indexes(table.metadata())
         .unwrap()
         .into_values()
         .find(|d| d.column == column)

@@ -25,7 +25,7 @@ use parquet::file::statistics::Statistics;
 use roaring::RoaringTreemap;
 
 use crate::arrow_util::{conform, field_id, to_string_array};
-use crate::error::{ext, feature, invalid};
+use crate::error::{ext, feature, invalid, mutex_lock};
 
 /// `deletion-vector-v1` magic bytes.
 pub const DV_MAGIC: [u8; 4] = [0xD1, 0xD3, 0x39, 0x64];
@@ -142,6 +142,7 @@ impl DvCache {
     }
 
     /// Blobs returned from the cache.
+    #[cfg(test)]
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }
@@ -151,38 +152,41 @@ impl DvCache {
         self.loads.load(Ordering::Relaxed)
     }
 
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().map.len()
+    #[cfg(test)]
+    pub fn len(&self) -> Result<usize> {
+        Ok(mutex_lock(&self.inner, "deletion vector cache")?.map.len())
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    #[cfg(test)]
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self.len()? == 0)
     }
 
     /// Cached bytes, counted with [`RoaringTreemap::serialized_size`].
-    pub fn bytes(&self) -> usize {
-        self.inner.lock().unwrap().bytes
+    #[cfg(test)]
+    pub fn bytes(&self) -> Result<usize> {
+        Ok(mutex_lock(&self.inner, "deletion vector cache")?.bytes)
     }
 
-    fn lookup(&self, key: &DvKey) -> Option<Arc<RoaringTreemap>> {
-        let found = self.inner.lock().unwrap().map.get(key).map(|(b, _)| Arc::clone(b));
+    fn lookup(&self, key: &DvKey) -> Result<Option<Arc<RoaringTreemap>>> {
+        let found = mutex_lock(&self.inner, "deletion vector cache")?.map.get(key).map(|(b, _)| Arc::clone(b));
         if found.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
-        found
+        Ok(found)
     }
 
-    fn store(&self, key: DvKey, bitmap: Arc<RoaringTreemap>) {
+    fn store(&self, key: DvKey, bitmap: Arc<RoaringTreemap>) -> Result<()> {
         if self.max_bytes == 0 {
-            return;
+            return Ok(());
         }
         let size = bitmap.serialized_size().max(1);
         if size > self.max_bytes {
-            return;
+            return Ok(());
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = mutex_lock(&self.inner, "deletion vector cache")?;
         if g.map.contains_key(&key) {
-            return;
+            return Ok(());
         }
         while g.bytes + size > self.max_bytes {
             let Some(old) = g.order.pop_front() else { break };
@@ -193,6 +197,7 @@ impl DvCache {
         g.bytes += size;
         g.order.push_back(key.clone());
         g.map.insert(key, (bitmap, size));
+        Ok(())
     }
 
     /// Return the cached bitmap or decode it with `loader`. Callers that need to modify the
@@ -203,13 +208,13 @@ impl DvCache {
         Fut: std::future::Future<Output = Result<RoaringTreemap>>,
     {
         if self.max_bytes > 0
-            && let Some(hit) = self.lookup(&key)
+            && let Some(hit) = self.lookup(&key)?
         {
             return Ok(hit);
         }
         self.loads.fetch_add(1, Ordering::Relaxed);
         let bitmap = Arc::new(loader().await?);
-        self.store(key, Arc::clone(&bitmap));
+        self.store(key, Arc::clone(&bitmap))?;
         Ok(bitmap)
     }
 }
@@ -406,12 +411,12 @@ pub fn decode_deletion_vector(blob: &[u8]) -> Result<RoaringTreemap> {
     if blob.len() < 12 {
         return Err(invalid("deletion vector blob too short"));
     }
-    let len = u32::from_be_bytes(blob[0..4].try_into().unwrap()) as usize;
+    let len = u32::from_be_bytes(blob[0..4].try_into().map_err(|_| invalid("deletion vector length prefix is not 4 bytes"))?) as usize;
     if len.checked_add(8) != Some(blob.len()) {
         return Err(invalid("deletion vector length prefix mismatch"));
     }
     let body = &blob[4..4 + len];
-    let crc = u32::from_be_bytes(blob[4 + len..].try_into().unwrap());
+    let crc = u32::from_be_bytes(blob[4 + len..].try_into().map_err(|_| invalid("deletion vector crc is not 4 bytes"))?);
     if crc32fast::hash(body) != crc {
         return Err(invalid("deletion vector crc mismatch"));
     }
@@ -481,13 +486,41 @@ pub(crate) async fn read_equality_deletes(file_io: &FileIO, d: &FileScanTaskDele
             .field_ids
             .iter()
             .enumerate()
-            .map(|(i, id)| arrow_primitive_to_literal(b.column(i), &schema.field_by_id(*id).unwrap().field_type))
+            .map(|(i, id)| {
+                let field = schema
+                    .field_by_id(*id)
+                    .ok_or_else(|| invalid(format!("equality delete field {id} is missing from the table schema")))?;
+                arrow_primitive_to_literal(b.column(i), &field.field_type)
+            })
             .collect::<Result<Vec<_>>>()?;
         for r in 0..b.num_rows() {
             set.keys.insert(cols.iter().map(|c| c[r].clone()).collect());
         }
     }
     Ok(set)
+}
+
+/// Whether a position-delete row group can contain one of `wanted`. Missing or non-UTF-8
+/// stats keep the group. Byte-wise UTF-8 order matches `str` order.
+fn position_delete_group_wanted(statistics: Option<&Statistics>, wanted: &BTreeSet<String>) -> bool {
+    match statistics {
+        Some(Statistics::ByteArray(s)) => match (s.min_bytes_opt(), s.max_bytes_opt()) {
+            (Some(min), Some(max)) => match (std::str::from_utf8(min), std::str::from_utf8(max)) {
+                (Ok(min), Ok(max)) => wanted
+                    .range::<str, _>((std::ops::Bound::Included(min), std::ops::Bound::Unbounded))
+                    .next()
+                    .is_some_and(|w| w.as_str() <= max),
+                _ => true,
+            },
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// A position-delete row is kept only when the path is present and names a wanted data file.
+fn position_delete_row_wanted(valid: bool, path: &str, wanted: &BTreeSet<String>) -> bool {
+    valid && wanted.contains(path)
 }
 
 /// Read a v2 positional delete file, keeping positions only for `wanted` data files.
@@ -507,20 +540,7 @@ pub(crate) async fn read_position_deletes(file_io: &FileIO, d: &FileScanTaskDele
         .row_groups()
         .iter()
         .enumerate()
-        .filter(|(_, rg)| match rg.column(path_idx).statistics() {
-            Some(Statistics::ByteArray(s)) => match (s.min_bytes_opt(), s.max_bytes_opt()) {
-                // Byte-wise order of UTF-8 equals `str` order. Non-UTF-8 stats: don't prune.
-                (Some(min), Some(max)) => match (std::str::from_utf8(min), std::str::from_utf8(max)) {
-                    (Ok(min), Ok(max)) => wanted
-                        .range::<str, _>((std::ops::Bound::Included(min), std::ops::Bound::Unbounded))
-                        .next()
-                        .is_some_and(|w| w.as_str() <= max),
-                    _ => true,
-                },
-                _ => true,
-            },
-            _ => true,
-        })
+        .filter(|(_, rg)| position_delete_group_wanted(rg.column(path_idx).statistics(), wanted))
         .map(|(i, _)| i)
         .collect();
     if row_groups.is_empty() {
@@ -534,16 +554,20 @@ pub(crate) async fn read_position_deletes(file_io: &FileIO, d: &FileScanTaskDele
         .build()
         .map_err(ext("read position deletes"))?;
     while let Some(batch) = stream.try_next().await.map_err(ext("read position deletes"))? {
-        let paths = to_string_array(batch.column_by_name("file_path").unwrap())?;
+        let paths = to_string_array(
+            batch
+                .column_by_name("file_path")
+                .ok_or_else(|| invalid("position delete file_path column is missing"))?,
+        )?;
         let pos = batch
             .column_by_name("pos")
-            .unwrap()
+            .ok_or_else(|| invalid("position delete pos column is missing"))?
             .as_any()
             .downcast_ref::<Int64Array>()
             .ok_or_else(|| invalid("position delete pos is not int64"))?
             .clone();
         for i in 0..batch.num_rows() {
-            if paths.is_valid(i) && wanted.contains(paths.value(i)) {
+            if position_delete_row_wanted(paths.is_valid(i), paths.value(i), wanted) {
                 out.entry(paths.value(i).to_string()).or_default().insert(pos.value(i));
             }
         }
@@ -625,7 +649,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(tiny.loads(), 2);
-            assert!(tiny.is_empty());
+            assert!(tiny.is_empty().unwrap());
 
             let one = {
                 let mut b = RoaringTreemap::new();
@@ -639,24 +663,28 @@ mod tests {
             let b_size = other.serialized_size().max(1);
             let budget = a_size + b_size - 1;
             let bounded = DvCache::with_budget(budget);
-            bounded.store(
-                DvKey {
-                    path: "a".into(),
-                    offset: 0,
-                    len: 12,
-                },
-                Arc::new(one.clone()),
-            );
-            bounded.store(
-                DvKey {
-                    path: "b".into(),
-                    offset: 0,
-                    len: 12,
-                },
-                Arc::new(other),
-            );
-            assert_eq!(bounded.len(), 1, "budget evicts the older blob");
-            assert!(bounded.bytes() <= budget);
+            bounded
+                .store(
+                    DvKey {
+                        path: "a".into(),
+                        offset: 0,
+                        len: 12,
+                    },
+                    Arc::new(one.clone()),
+                )
+                .unwrap();
+            bounded
+                .store(
+                    DvKey {
+                        path: "b".into(),
+                        offset: 0,
+                        len: 12,
+                    },
+                    Arc::new(other),
+                )
+                .unwrap();
+            assert_eq!(bounded.len().unwrap(), 1, "budget evicts the older blob");
+            assert!(bounded.bytes().unwrap() <= budget);
         });
     }
 
@@ -690,5 +718,258 @@ mod tests {
         assert!(err.to_string().contains("working_set_too_large"), "{err}");
         let missing = ensure_dv_fits(None, Some(scratch)).unwrap_err();
         assert!(missing.to_string().contains("working_set_too_large"), "{missing}");
+    }
+
+    fn scan_schema() -> Arc<Schema> {
+        Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    Arc::new(iceberg::spec::NestedField::required(
+                        1,
+                        "id",
+                        iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Long),
+                    )),
+                    Arc::new(iceberg::spec::NestedField::optional(
+                        2,
+                        "attrs",
+                        iceberg::spec::Type::Struct(iceberg::spec::StructType::new(vec![Arc::new(iceberg::spec::NestedField::optional(
+                            3,
+                            "k",
+                            iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::String),
+                        ))])),
+                    )),
+                ])
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn delete_file(format: DataFileFormat, ids: Option<Vec<i32>>) -> FileScanTaskDeleteFile {
+        FileScanTaskDeleteFile::builder()
+            .with_file_path("eq.parquet".into())
+            .with_file_size_in_bytes(1)
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(format)
+            .with_partition_spec_id(0)
+            .with_equality_ids(ids)
+            .build()
+    }
+
+    fn task_with(schema: Arc<Schema>, deletes: Vec<FileScanTaskDeleteFile>) -> FileScanTask {
+        FileScanTask::builder()
+            .with_file_size_in_bytes(1)
+            .with_start(0)
+            .with_length(1)
+            .with_data_file_path("data.parquet".into())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema)
+            .with_project_field_ids(vec![1])
+            .with_case_sensitive(true)
+            .with_deletes(deletes)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn point_read_requires_parquet_primitive_equality_deletes() {
+        let schema = scan_schema();
+        assert!(supports_point_read(&task_with(schema.clone(), vec![]), &schema));
+        assert!(supports_point_read(
+            &task_with(schema.clone(), vec![delete_file(DataFileFormat::Parquet, Some(vec![1]))]),
+            &schema
+        ));
+        assert!(!supports_point_read(
+            &task_with(schema.clone(), vec![delete_file(DataFileFormat::Avro, Some(vec![1]))]),
+            &schema
+        ));
+        assert!(!supports_point_read(
+            &task_with(schema.clone(), vec![delete_file(DataFileFormat::Parquet, Some(vec![]))]),
+            &schema
+        ));
+        assert!(!supports_point_read(
+            &task_with(schema.clone(), vec![delete_file(DataFileFormat::Parquet, Some(vec![2]))]),
+            &schema
+        ));
+        assert!(!supports_point_read(
+            &task_with(schema.clone(), vec![delete_file(DataFileFormat::Parquet, None)]),
+            &schema
+        ));
+        let mixed = task_with(
+            schema.clone(),
+            vec![
+                delete_file(DataFileFormat::Parquet, Some(vec![1])),
+                delete_file(DataFileFormat::Avro, Some(vec![1])),
+            ],
+        );
+        assert!(
+            !supports_point_read(&mixed, &schema),
+            "one unreadable equality delete blocks the point-read path"
+        );
+    }
+
+    #[test]
+    fn equality_field_ids_keeps_every_declared_id() {
+        let schema = scan_schema();
+        let task = task_with(schema, vec![delete_file(DataFileFormat::Parquet, Some(vec![1, 4]))]);
+        assert_eq!(equality_field_ids(&task), BTreeSet::from([1, 4]));
+        let skipped = task_with(
+            scan_schema(),
+            vec![
+                FileScanTaskDeleteFile::builder()
+                    .with_file_path("pos.parquet".into())
+                    .with_file_size_in_bytes(1)
+                    .with_file_type(DataContentType::PositionDeletes)
+                    .with_file_format(DataFileFormat::Parquet)
+                    .with_partition_spec_id(0)
+                    .with_equality_ids(Some(vec![9]))
+                    .build(),
+            ],
+        );
+        assert!(equality_field_ids(&skipped).is_empty());
+    }
+
+    #[test]
+    fn dv_cache_keeps_a_blob_that_exactly_fills_the_budget() {
+        let mut bitmap = RoaringTreemap::new();
+        bitmap.insert(1);
+        bitmap.insert(2);
+        let size = bitmap.serialized_size().max(1);
+        let cache = DvCache::with_budget(size);
+        cache
+            .store(
+                DvKey {
+                    path: "a".into(),
+                    offset: 0,
+                    len: 12,
+                },
+                Arc::new(bitmap.clone()),
+            )
+            .unwrap();
+        assert_eq!(cache.len().unwrap(), 1);
+        assert_eq!(cache.bytes().unwrap(), size);
+
+        let mut other = RoaringTreemap::new();
+        other.insert(3);
+        other.insert(4);
+        let other_size = other.serialized_size().max(1);
+        let exact = DvCache::with_budget(size + other_size);
+        exact
+            .store(
+                DvKey {
+                    path: "a".into(),
+                    offset: 0,
+                    len: 12,
+                },
+                Arc::new(bitmap),
+            )
+            .unwrap();
+        exact
+            .store(
+                DvKey {
+                    path: "b".into(),
+                    offset: 0,
+                    len: 12,
+                },
+                Arc::new(other),
+            )
+            .unwrap();
+        assert_eq!(exact.len().unwrap(), 2, "two blobs that fill the budget stay cached");
+        assert_eq!(exact.bytes().unwrap(), size + other_size);
+
+        let mut oversized = RoaringTreemap::new();
+        oversized.insert(1);
+        oversized.insert(2);
+        oversized.insert(3);
+        let oversized_size = oversized.serialized_size().max(1);
+        let tiny = DvCache::with_budget(oversized_size - 1);
+        tiny.store(
+            DvKey {
+                path: "big".into(),
+                offset: 0,
+                len: 12,
+            },
+            Arc::new(oversized),
+        )
+        .unwrap();
+        assert!(tiny.is_empty().unwrap(), "a blob larger than the budget is not cached");
+    }
+
+    #[test]
+    fn dv_cache_zero_budget_never_hits() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut bitmap = RoaringTreemap::new();
+            bitmap.insert(7);
+            let cache = DvCache::with_budget(0);
+            let key = DvKey {
+                path: "z".into(),
+                offset: 0,
+                len: 12,
+            };
+            let loads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let load = |loads: Arc<std::sync::atomic::AtomicU64>, bitmap: RoaringTreemap| {
+                move || {
+                    let loads = Arc::clone(&loads);
+                    let bitmap = bitmap.clone();
+                    async move {
+                        loads.fetch_add(1, Ordering::Relaxed);
+                        Ok(bitmap)
+                    }
+                }
+            };
+            cache.get_or_load(key.clone(), load(loads.clone(), bitmap.clone())).await.unwrap();
+            cache.get_or_load(key, load(loads.clone(), bitmap)).await.unwrap();
+            assert_eq!(loads.load(Ordering::Relaxed), 2);
+            assert_eq!(cache.hits(), 0);
+            assert!(cache.is_empty().unwrap());
+        });
+    }
+
+    #[test]
+    fn ensure_dv_fits_accepts_zero_and_the_exact_scratch_limit() {
+        assert!(ensure_dv_fits(Some(0), Some(0)).is_ok());
+        assert!(ensure_dv_fits(Some(12), Some(12)).is_ok());
+        assert!(ensure_dv_fits(Some(-1), Some(12)).is_err());
+        assert!(ensure_dv_fits(Some(13), Some(12)).is_err());
+    }
+
+    #[test]
+    fn decode_deletion_vector_rejects_short_and_accepts_a_twelve_byte_prefix_check() {
+        for short in [&[][..], &[0; 3][..], &[0; 11][..]] {
+            let err = decode_deletion_vector(short).unwrap_err();
+            assert!(err.to_string().contains("too short"), "{err}");
+        }
+        let twelve = decode_deletion_vector(&[0; 12]).unwrap_err();
+        assert!(!twelve.to_string().contains("too short"), "a 12-byte blob is long enough to parse: {twelve}");
+        let empty = encode_deletion_vector(&RoaringTreemap::new()).unwrap();
+        assert_eq!(decode_deletion_vector(&empty).unwrap(), RoaringTreemap::new());
+        let mut empty = RoaringTreemap::new();
+        empty.insert(1);
+        let blob = encode_deletion_vector(&empty).unwrap();
+        assert!(blob.len() >= 12);
+        assert_eq!(decode_deletion_vector(&blob).unwrap(), empty);
+    }
+
+    #[test]
+    fn position_delete_row_group_prunes_only_when_stats_exclude_wanted_paths() {
+        let wanted = BTreeSet::from(["b.parquet".to_string()]);
+        let inside = Statistics::byte_array(Some(b"a.parquet".to_vec().into()), Some(b"c.parquet".to_vec().into()), None, Some(0), false);
+        let outside = Statistics::byte_array(Some(b"x.parquet".to_vec().into()), Some(b"z.parquet".to_vec().into()), None, Some(0), false);
+        let no_min = Statistics::byte_array(None, Some(b"c.parquet".to_vec().into()), None, Some(0), false);
+        assert!(position_delete_group_wanted(Some(&inside), &wanted));
+        assert!(!position_delete_group_wanted(Some(&outside), &wanted));
+        assert!(position_delete_group_wanted(Some(&no_min), &wanted));
+        assert!(position_delete_group_wanted(None, &wanted));
+        let edge = Statistics::byte_array(Some(b"b.parquet".to_vec().into()), Some(b"b.parquet".to_vec().into()), None, Some(0), false);
+        assert!(position_delete_group_wanted(Some(&edge), &wanted), "a max equal to the wanted path is kept");
+    }
+
+    #[test]
+    fn position_delete_row_requires_a_valid_wanted_path() {
+        let wanted = BTreeSet::from(["keep.parquet".to_string()]);
+        assert!(position_delete_row_wanted(true, "keep.parquet", &wanted));
+        assert!(!position_delete_row_wanted(true, "skip.parquet", &wanted));
+        assert!(!position_delete_row_wanted(false, "keep.parquet", &wanted));
+        assert!(!position_delete_row_wanted(false, "skip.parquet", &wanted));
     }
 }

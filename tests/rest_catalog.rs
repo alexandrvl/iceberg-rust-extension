@@ -33,10 +33,8 @@ use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder};
-use iceberg_index_ext::commit::TableCommitter;
-use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
-use iceberg_index_ext::rest_commit::RestCommitter;
 use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexedQuery, Maintenance, RefreshOutcome, RowMutator, Selection};
+use iceberg_index_ext::{RestCommitter, RowFilter, TableCommitter, UpdateFn};
 use parquet::file::properties::WriterProperties;
 
 struct Env {

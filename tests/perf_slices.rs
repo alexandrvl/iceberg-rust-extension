@@ -23,9 +23,7 @@ use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator,
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
-use iceberg_index_ext::commit::{CatalogSwapCommitter, TableCommitter};
-use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
-use iceberg_index_ext::snapshot::SnapshotBuilder;
+use iceberg_index_ext::{CatalogSwapCommitter, RowFilter, SnapshotBuilder, TableCommitter, UpdateFn};
 use iceberg_index_ext::{CreateIndexOptions, IndexCombine, IndexManager, IndexProbe, IndexedQuery, RowMutator, Selection, WriteMode};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::reader::{FileReader, SerializedFileReader};
@@ -650,7 +648,7 @@ async fn covering_read_scans_the_index_once(version: FormatVersion) {
     let tx = Transaction::new(&idx);
     let tx = tx
         .update_table_properties()
-        .remove(iceberg_index_ext::manager::COVERED_SNAPSHOT_PROP.to_string())
+        .remove("ext.index.covered-snapshot-id".to_string())
         .apply(tx)
         .unwrap();
     tx.commit(env.catalog.as_ref()).await.unwrap();
@@ -696,7 +694,7 @@ async fn covering_read_scans_the_index_once(version: FormatVersion) {
         .await
         .unwrap();
     let table = env.catalog.load_table(&env.ident).await.unwrap();
-    let fresh = iceberg_index_ext::registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
+    let fresh = iceberg_index_ext::get_index(table.metadata(), "idx_email").unwrap().unwrap();
     let limited = IndexedQuery::new(env.catalog.clone())
         .get_by_keys_on_with_limit(&table, Some(&fresh), "email", &dup, Some(&["email", "amount"]), Some(1))
         .await
@@ -730,8 +728,8 @@ async fn covering_read_scans_the_index_once(version: FormatVersion) {
     .await
     .unwrap();
     let table = env.catalog.load_table(&env.ident).await.unwrap();
-    let email_def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
-    let id_def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_id").unwrap().unwrap();
+    let email_def = iceberg_index_ext::get_index(table.metadata(), "idx_email").unwrap().unwrap();
+    let id_def = iceberg_index_ext::get_index(table.metadata(), "idx_id").unwrap().unwrap();
     let both = IndexedQuery::new(env.catalog.clone())
         .get_probes(
             &table,

@@ -10,15 +10,21 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(feature = "pg")]
+use std::time::Duration;
+use std::time::Instant;
 
+#[cfg(feature = "pg")]
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use iceberg::spec::MAIN_BRANCH;
 use iceberg::{Error, ErrorKind, Result, TableIdent, TableRequirement, TableUpdate};
+#[cfg(feature = "pg")]
 use tokio::sync::{oneshot, watch};
 
-use crate::commit::{CommitGuard, CommitPhase, TableChange, TableCommitter};
+use crate::commit::{CommitGuard, CommitPhase, TableChange, TableCommitter, private};
+use crate::error::mutex_lock;
+#[cfg(feature = "pg")]
 use crate::mutate::{RowMutator, WriteMode, WriteOutcome};
 
 /// Table name plus the commit-lock wait and re-entrant guard depth on this task.
@@ -78,10 +84,12 @@ impl LockingCommitter {
 
     /// Skip the superseded-snapshot hint if metadata will be loaded *after* taking the lock.
     /// In particular, an external rollback can legitimately restore a superseded snapshot.
-    async fn guard(&self, fresh: bool) -> Option<CommitGuard> {
-        let scope = COMMIT_SCOPE.try_with(|scope| scope.clone()).ok()?;
+    async fn guard(&self, fresh: bool) -> Result<Option<CommitGuard>> {
+        let Ok(scope) = COMMIT_SCOPE.try_with(|scope| scope.clone()) else {
+            return Ok(None);
+        };
         let lock = if scope.held.load(Ordering::Acquire) == 0 {
-            let (guard, waited) = self.locks.acquire_timed(&scope.table).await;
+            let (guard, waited) = self.locks.acquire_timed(&scope.table).await?;
             scope.wait_us.fetch_add(waited, Ordering::Relaxed);
             Some(guard)
         } else {
@@ -92,11 +100,11 @@ impl LockingCommitter {
             scope.fresh_depth.fetch_add(1, Ordering::AcqRel);
             Arc::clone(&scope.fresh_depth)
         });
-        Some(CommitGuard::new(ScopedLockGuard {
+        Ok(Some(CommitGuard::new(ScopedLockGuard {
             _lock: lock,
             held: scope.held,
             fresh_depth,
-        }))
+        })))
     }
 }
 
@@ -106,6 +114,8 @@ impl std::fmt::Debug for LockingCommitter {
     }
 }
 
+impl private::Sealed for LockingCommitter {}
+
 #[async_trait]
 impl TableCommitter for LockingCommitter {
     async fn commit(&self, changes: Vec<TableChange>) -> Result<()> {
@@ -113,13 +123,13 @@ impl TableCommitter for LockingCommitter {
         let fresh = scope.as_ref().is_some_and(|s| s.fresh_depth.load(Ordering::Acquire) > 0);
         let _guard = match scope {
             Some(ref scope) if scope.held.load(Ordering::Acquire) == 0 => {
-                let (guard, waited) = self.locks.acquire_timed(&scope.table).await;
+                let (guard, waited) = self.locks.acquire_timed(&scope.table).await?;
                 scope.wait_us.fetch_add(waited, Ordering::Relaxed);
                 Some(guard)
             }
             _ => None,
         };
-        if !fresh && self.locks.has_superseded(&changes) {
+        if !fresh && self.locks.has_superseded(&changes)? {
             return Err(Error::new(
                 ErrorKind::CatalogCommitConflicts,
                 "commit conflict: expected snapshot was superseded by a local commit",
@@ -129,7 +139,7 @@ impl TableCommitter for LockingCommitter {
         let transitions = extract_main_transitions(&changes);
         let out = self.inner.commit(changes).await;
         if out.is_ok() {
-            self.locks.record_transitions(&transitions);
+            self.locks.record_transitions(&transitions)?;
         }
         out
     }
@@ -138,7 +148,7 @@ impl TableCommitter for LockingCommitter {
         self.inner.atomic_multi_table()
     }
 
-    async fn acquire_commit_guard(&self, phase: CommitPhase) -> Option<CommitGuard> {
+    async fn acquire_commit_guard(&self, phase: CommitPhase) -> Result<Option<CommitGuard>> {
         self.guard(phase == CommitPhase::Rebase).await
     }
 }
@@ -155,22 +165,22 @@ pub(crate) struct TableWriteLocks {
 }
 
 impl TableWriteLocks {
-    pub(crate) async fn acquire(&self, table: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        self.acquire_timed(table).await.0
+    pub(crate) async fn acquire(&self, table: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        Ok(self.acquire_timed(table).await?.0)
     }
 
-    pub(crate) async fn acquire_timed(&self, table: &str) -> (tokio::sync::OwnedMutexGuard<()>, u64) {
+    pub(crate) async fn acquire_timed(&self, table: &str) -> Result<(tokio::sync::OwnedMutexGuard<()>, u64)> {
         let lock = {
-            let mut map = self.inner.lock().unwrap();
+            let mut map = mutex_lock(&self.inner, "table write lock")?;
             map.entry(table.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
         };
         let started = Instant::now();
         let guard = lock.lock_owned().await;
-        (guard, started.elapsed().as_micros() as u64)
+        Ok((guard, started.elapsed().as_micros() as u64))
     }
 
-    fn has_superseded(&self, changes: &[TableChange]) -> bool {
-        let map = self.superseded.lock().unwrap();
+    fn has_superseded(&self, changes: &[TableChange]) -> Result<bool> {
+        let map = mutex_lock(&self.superseded, "superseded snapshot")?;
         for change in changes {
             let Some(ring) = map.get(&change.ident) else {
                 continue;
@@ -183,18 +193,18 @@ impl TableWriteLocks {
                     && r#ref == MAIN_BRANCH
                     && ring.contains(expected)
                 {
-                    return true;
+                    return Ok(true);
                 }
             }
         }
-        false
+        Ok(false)
     }
 
-    fn record_transitions(&self, transitions: &[(TableIdent, Option<i64>, i64)]) {
+    fn record_transitions(&self, transitions: &[(TableIdent, Option<i64>, i64)]) -> Result<()> {
         if transitions.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut map = self.superseded.lock().unwrap();
+        let mut map = mutex_lock(&self.superseded, "superseded snapshot")?;
         for (ident, old_id, new_id) in transitions {
             let ring = map.entry(ident.clone()).or_default();
             ring.retain(|id| id != new_id);
@@ -208,6 +218,7 @@ impl TableWriteLocks {
                 ring.push_back(*old);
             }
         }
+        Ok(())
     }
 }
 
@@ -232,13 +243,14 @@ fn extract_main_transitions(changes: &[TableChange]) -> Vec<(TableIdent, Option<
 
 /// Fresh table guard taken before a merge-on-read lookup, held through the base commit.
 /// Append does not use this; its commit lock is enough.
-pub(crate) async fn fresh_merge_guard(committer: &dyn TableCommitter) -> Option<CommitGuard> {
+pub(crate) async fn fresh_merge_guard(committer: &dyn TableCommitter) -> Result<Option<CommitGuard>> {
     committer.acquire_commit_guard(CommitPhase::Rebase).await
 }
 
 /// Concurrent `INSERT` statements for one table and mode that arrive within `linger` and fit
 /// in `max_rows` share one [`RowMutator::write_rows`]. Each caller keeps its own row count.
 /// One error fails the whole group. Merge-on-write does not enter here.
+#[cfg(feature = "pg")]
 pub(crate) struct InsertGroups {
     linger: Duration,
     max_rows: u64,
@@ -246,6 +258,7 @@ pub(crate) struct InsertGroups {
     committer: Arc<LockingCommitter>,
 }
 
+#[cfg(feature = "pg")]
 impl std::fmt::Debug for InsertGroups {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InsertGroups")
@@ -255,38 +268,46 @@ impl std::fmt::Debug for InsertGroups {
     }
 }
 
+#[cfg(feature = "pg")]
 struct Flight {
     rows: u64,
     pieces: Vec<Piece>,
     sealed: watch::Sender<()>,
 }
 
+#[cfg(feature = "pg")]
 struct PendingFlight<'a> {
     groups: &'a InsertGroups,
     key: Option<(String, WriteMode)>,
 }
 
+#[cfg(feature = "pg")]
 impl PendingFlight<'_> {
     fn take(&mut self) -> Vec<Piece> {
-        self.key
-            .take()
-            .map(|key| self.groups.tables.lock().unwrap().remove(&key).unwrap().pieces)
-            .unwrap_or_default()
+        let Some(key) = self.key.take() else {
+            return Vec::new();
+        };
+        // Drop cannot return an iceberg error. Recover a poisoned map so waiters still wake.
+        let mut map = self.groups.tables.lock().unwrap_or_else(|err| err.into_inner());
+        map.remove(&key).map(|flight| flight.pieces).unwrap_or_default()
     }
 }
 
+#[cfg(feature = "pg")]
 impl Drop for PendingFlight<'_> {
     fn drop(&mut self) {
         self.take();
     }
 }
 
+#[cfg(feature = "pg")]
 struct Piece {
     rows: u64,
     batches: Vec<RecordBatch>,
     done: oneshot::Sender<std::result::Result<WriteOutcome, Arc<Error>>>,
 }
 
+#[cfg(feature = "pg")]
 impl InsertGroups {
     pub(crate) fn new(linger_ms: u64, max_rows: u64, committer: Arc<LockingCommitter>) -> Self {
         Self {
@@ -314,7 +335,7 @@ impl InsertGroups {
         let table = ident.to_string();
         let ident = ident.clone();
         let (tx, rx) = oneshot::channel();
-        let lead = self.join(&table, mode, rows, batches, tx).await;
+        let lead = self.join(&table, mode, rows, batches, tx).await?;
         if let Some(flight) = lead {
             self.lead(&table, mode, flight, move |all| {
                 let mutator = Arc::clone(&mutator);
@@ -322,7 +343,7 @@ impl InsertGroups {
                 let primary_key = primary_key.clone();
                 async move { mutator.write_rows(&ident, mode, primary_key.as_deref(), all).await }
             })
-            .await;
+            .await?;
         }
         let out = rx.await.map_err(|_| crate::error::unexpected("write group dropped"))?;
         // Followers share the snapshot. The row count stays this statement's.
@@ -339,16 +360,16 @@ impl InsertGroups {
         rows: u64,
         batches: Vec<RecordBatch>,
         done: oneshot::Sender<std::result::Result<WriteOutcome, Arc<Error>>>,
-    ) -> Option<PendingFlight<'_>> {
+    ) -> Result<Option<PendingFlight<'_>>> {
         let key = (table.to_string(), mode);
         loop {
             let mut sealed = {
-                let mut map = self.tables.lock().unwrap();
+                let mut map = mutex_lock(&self.tables, "insert group")?;
                 if let Some(flight) = map.get_mut(&key) {
                     if let Some(total) = flight.rows.checked_add(rows).filter(|n| *n <= self.max_rows) {
                         flight.rows = total;
                         flight.pieces.push(Piece { rows, batches, done });
-                        return None;
+                        return Ok(None);
                     }
                     flight.sealed.subscribe()
                 } else {
@@ -360,14 +381,14 @@ impl InsertGroups {
                             sealed: watch::channel(()).0,
                         },
                     );
-                    return Some(PendingFlight { groups: self, key: Some(key) });
+                    return Ok(Some(PendingFlight { groups: self, key: Some(key) }));
                 }
             };
             let _ = sealed.changed().await;
         }
     }
 
-    async fn lead<F, Fut>(&self, table: &str, mode: WriteMode, mut flight: PendingFlight<'_>, commit: F)
+    async fn lead<F, Fut>(&self, table: &str, mode: WriteMode, mut flight: PendingFlight<'_>, commit: F) -> Result<()>
     where
         F: FnOnce(Vec<RecordBatch>) -> Fut + Send,
         Fut: Future<Output = Result<WriteOutcome>> + Send,
@@ -380,14 +401,19 @@ impl InsertGroups {
         let (pieces, committed) = with_commit_table(table.to_string(), async {
             // Two merge-on-read batches revising different keys can replace the same delete vector.
             // Queue before the lookup, not after producing files that must be discarded.
-            let _guard = if mode == WriteMode::MergeOnRead {
-                fresh_merge_guard(self.committer.as_ref()).await
+            let guard = if mode == WriteMode::MergeOnRead {
+                match fresh_merge_guard(self.committer.as_ref()).await {
+                    Ok(guard) => guard,
+                    Err(err) => return (flight.take(), Err(err)),
+                }
             } else {
                 None
             };
             let mut pieces = flight.take();
             let all = pieces.iter_mut().flat_map(|p| std::mem::take(&mut p.batches)).collect();
-            (pieces, commit(all).await)
+            let committed = commit(all).await;
+            drop(guard);
+            (pieces, committed)
         })
         .await
         .0;
@@ -396,5 +422,6 @@ impl InsertGroups {
             let one = shared.clone().map(|outcome| WriteOutcome { rows: piece.rows, ..outcome });
             let _ = piece.done.send(one);
         }
+        Ok(())
     }
 }
