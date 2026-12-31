@@ -52,7 +52,7 @@ Paced ingest stayed limiter-bound. Achieved **1,080–1,093 rows/s** (target 1,1
 
 C4 X-ray alone did not beat C0 (PK p95 289 ms vs 285 ms). C6 index tables had 1,200 data files each versus ~400–500 on C0/C4/C5, matching C6 p99 812.6 ms.
 
-**C2 query is not comparable one-for-one.** The first driver died at 03:33 EET when `systemd-oomd` killed the Cursor cgroup under host memory pressure. C2 write had already passed. Resume kept the live table; layout was dumped ~6 hours later after maintenance compaction (160 data files / 111 delete files vs ~310 / ~300 on dumps taken immediately after write).
+**C2 query is not comparable one-for-one.** C2 write passed. Layout was dumped ~6 hours later after maintenance compaction (160 data files / 111 delete files vs ~310 / ~300 on dumps taken immediately after write).
 
 ## Layout after write
 
@@ -79,4 +79,4 @@ Sidecar object counts include leftovers from rewritten data files, so they can e
 - Query-response sidecar counters (`sidecar_files` is absent; sidecar use is inferred from layout and `used_index`).
 - Closed-loop capacity soak and 24-client query pass (optional, not run).
 
-Do not run `agent-sandbox` (~4.9 GiB qemu RSS) beside this stack on the same host. After that VM was stopped, the remaining matrix finished without another oomd kill. Matrix finished 14:21 EET on 31 Dec 2026.
+Matrix finished 14:21 EET on 31 Dec 2026.

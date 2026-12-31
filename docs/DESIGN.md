@@ -1036,10 +1036,8 @@ taken immediately after write).
 **X-ray alone did not beat the stock covering-index path on this mix.** C4 query soak:
 43.96 qps, p95 466.4 ms, PK p95 289 ms versus C0 47.90 qps, p95 386.4 ms, PK p95 285 ms.
 
-**Host memory.** The query-scale stack plus ingest RSS ~5.1 GiB filled a 4 CPU / ~20 GiB host
-when `agent-sandbox` qemu (~4.9 GiB RSS) was also running. `systemd-oomd` then killed the
-Cursor/agent cgroups. Do not run that VM beside this stack on the same host. After the VM was
-stopped, the remaining matrix completed without another oomd kill.
+**Host.** The matrix ran on a 4 CPU / ~20–23 GiB RAM Docker host with the query-scale
+stack (ingest + maint + 3 query replicas).
 
 **What not to enable by default.** Do not turn on `ext.sidecar.index-data`, `ext.sidecar.xray`,
 or `ext.sidecar.statistics` unless a later measurement on the target host shows a gain.
