@@ -1,9 +1,9 @@
 # iceberg-index-ext
 
-**Use a covering Iceberg index for point lookups. Leave sidecar flags off.** On the 30–31 Dec 2026
-Docker-host query soak, the covering index reached 47.90 queries per second with p95 latency
-386.4 ms. A scan without that index reached 5.22 qps, p95 2,541.5 ms. Sidecar index-data without
-the covering index reached 2.13 qps, p95 5,573.0 ms. Full numbers are in
+**Use a covering Iceberg index for point lookups. Leave sidecar flags off.** On the 31 Dec 2026
+Docker-host query soak, the covering index reached 28.99 queries per second with p95 latency
+871.2 ms. A scan without that index reached 4.05 qps, p95 3,728.1 ms. Sidecar index-data without
+the covering index reached 6.01 qps, p95 3,128.9 ms. Full numbers are in
 [docs/load-test-results.md](docs/load-test-results.md).
 
 Secondary indexes, indexed SQL, and fast merge-on-read point updates for
@@ -247,8 +247,8 @@ sidecar is ignored. Bloom hits are re-checked against the key. Iceberg index tab
 default secondary-index store. A sidecar lookup does not set `used_index`. Writers store the
 sidecar before the Iceberg commit; a failed commit leaves an unreferenced `.sidecar` until
 orphan cleanup. `SidecarManager::refresh` rebuilds a sidecar when `block-bytes` or `file_id`
-no longer matches. The 30-minute load test measured the earlier sidecar format that stored
-matching row positions. It has not been rerun on the block-candidate format.
+no longer matches. The 30-minute load test was rerun on the block-candidate sidecar format.
+The earlier matrix used a format that stored matching row positions.
 
 For the full design, the upstream facts it relies on, and the phase status, see
 [docs/DESIGN.md](docs/DESIGN.md).
