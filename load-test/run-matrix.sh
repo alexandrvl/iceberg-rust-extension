@@ -50,21 +50,12 @@ fi
 # Keep a durable log even if the parent terminal or agent disconnects.
 exec > >(tee -a "$LOG_FILE") 2>&1
 
+MATRIX_PY=(python3 "$SCRIPT_DIR/runner/matrix.py")
+
 write_status() {
   local cfg="$1"
   local phase="$2"
-  python3 - "$STATUS_FILE" "$cfg" "$phase" <<'PY'
-import json, sys, datetime
-path, cfg, phase = sys.argv[1], sys.argv[2], sys.argv[3]
-payload = {
-    "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    "config": cfg,
-    "phase": phase,
-}
-with open(path, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, indent=2)
-    fh.write("\n")
-PY
+  "${MATRIX_PY[@]}" write-status "$STATUS_FILE" "$cfg" "$phase"
 }
 
 compose_down() {
@@ -102,31 +93,7 @@ start_stack() {
 
 latest_write_run() {
   local cfg="$1"
-  python3 - "$REPORTS_HOST/matrix/${cfg}-write" "$CUSTOMERS" "$WRITE_DURATION" <<'PY'
-import json, os, sys
-root, customers, duration = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-best = None
-if os.path.isdir(root):
-    for name in os.listdir(root):
-        path = os.path.join(root, name, "run.json")
-        if not os.path.isfile(path):
-            continue
-        try:
-            data = json.load(open(path, encoding="utf-8"))
-        except Exception:
-            continue
-        cfg = data.get("config") or {}
-        if data.get("verdict") != "PASSED":
-            continue
-        if int(cfg.get("simulated_customers") or 0) != customers:
-            continue
-        if str(cfg.get("duration_str") or "") != duration:
-            continue
-        ended = data.get("ended_at") or ""
-        if best is None or ended > best[0]:
-            best = (ended, path)
-print(best[1] if best else "")
-PY
+  "${MATRIX_PY[@]}" latest-write-run "$REPORTS_HOST/matrix/${cfg}-write" "$CUSTOMERS" "$WRITE_DURATION"
 }
 
 write_complete() {
@@ -141,19 +108,7 @@ layout_complete() {
 
 query_complete() {
   local cfg="$1"
-  python3 - "$REPORTS_HOST/matrix/${cfg}-query/query_report.json" <<'PY'
-import json, os, sys
-path = sys.argv[1]
-if not os.path.isfile(path):
-    raise SystemExit(1)
-data = json.load(open(path, encoding="utf-8"))
-ok = (
-    float(data.get("duration_sec") or 0) >= 1700
-    and int(data.get("fail") or 0) == 0
-    and bool((data.get("cross_validation") or {}).get("pass"))
-)
-raise SystemExit(0 if ok else 1)
-PY
+  "${MATRIX_PY[@]}" query-complete "$REPORTS_HOST/matrix/${cfg}-query/query_report.json"
 }
 
 config_complete() {
@@ -163,36 +118,7 @@ config_complete() {
 
 live_table_matches() {
   local cfg="$1"
-  python3 - "$cfg" "$SCRIPT_DIR/config/matrix/${cfg}.yaml" <<'PY'
-import json, sys, urllib.request, yaml
-cfg, yaml_path = sys.argv[1], sys.argv[2]
-spec = yaml.safe_load(open(yaml_path, encoding="utf-8"))
-want_indexes = {idx["name"] for idx in spec.get("indexes") or []}
-want_props = {k: str(v) for k, v in ((spec.get("table") or {}).get("properties") or {}).items() if str(k).startswith("ext.sidecar.")}
-url = "http://127.0.0.1:18088/v1/tables/metering/meter_readings/properties"
-req = urllib.request.Request(url, headers={"Authorization": "Bearer admin-token-loadtest-999"})
-try:
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        payload = json.load(resp)
-except Exception as exc:
-    print(f"live table probe failed: {exc}", file=sys.stderr)
-    raise SystemExit(1)
-props = payload.get("properties") or payload
-got_indexes = {k.split(".", 2)[-1] for k in props if str(k).startswith("ext.index.")}
-got_props = {k: str(props[k]) for k in props if str(k).startswith("ext.sidecar.")}
-if got_indexes != want_indexes:
-    print(f"index mismatch live={sorted(got_indexes)} want={sorted(want_indexes)}", file=sys.stderr)
-    raise SystemExit(1)
-for key, value in want_props.items():
-    if got_props.get(key) != value:
-        print(f"sidecar mismatch {key}: live={got_props.get(key)} want={value}", file=sys.stderr)
-        raise SystemExit(1)
-for key in ("ext.sidecar.index-data", "ext.sidecar.xray", "ext.sidecar.statistics"):
-    if key not in want_props and got_props.get(key) in ("true", "True", "1"):
-        print(f"unexpected live sidecar {key}={got_props.get(key)}", file=sys.stderr)
-        raise SystemExit(1)
-print(f"live table matches {cfg}")
-PY
+  "${MATRIX_PY[@]}" live-table-matches "$cfg" "$SCRIPT_DIR/config/matrix/${cfg}.yaml"
 }
 
 run_write() {
@@ -229,43 +155,7 @@ dump_sidecars() {
   local out="$outdir/sidecars.txt"
   # SeaweedFS stores objects in volume .dat files, so a container `find /data`
   # never sees `.sidecar` names. Walk the filer HTTP API instead.
-  if python3 - "$FILER_URL" "$outdir/s3-listing.txt" "$out" <<'PY'
-import json, sys, urllib.request
-filer, listing_path, sidecar_path = sys.argv[1], sys.argv[2], sys.argv[3]
-paths = ["/buckets/warehouse"]
-files = []
-while paths:
-    path = paths.pop()
-    req = urllib.request.Request(filer + path + "/?limit=10000", headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        payload = json.load(resp)
-    for entry in payload.get("Entries") or []:
-        full = entry.get("FullPath") or ""
-        name = full.rsplit("/", 1)[-1]
-        is_dir = bool(entry.get("IsDirectory"))
-        if not is_dir and "." not in name:
-            # Filer directories sometimes omit IsDirectory; probe by listing.
-            try:
-                probe = urllib.request.Request(filer + full + "/?limit=1", headers={"Accept": "application/json"})
-                with urllib.request.urlopen(probe, timeout=30) as resp:
-                    nested = json.load(resp)
-                if nested.get("Entries") is not None and not name.endswith((".json", ".avro", ".parquet", ".puffin", ".sidecar")):
-                    is_dir = True
-            except Exception:
-                is_dir = False
-        if is_dir:
-            paths.append(full)
-        else:
-            files.append(full)
-files.sort()
-with open(listing_path, "w", encoding="utf-8") as fh:
-    fh.write("\n".join(files) + ("\n" if files else ""))
-sidecars = [p for p in files if p.endswith(".sidecar")]
-with open(sidecar_path, "w", encoding="utf-8") as fh:
-    fh.write("\n".join(sidecars) + ("\n" if sidecars else ""))
-print(f"listed {len(files)} objects, {len(sidecars)} sidecars")
-PY
-  then
+  if "${MATRIX_PY[@]}" dump-sidecars "$FILER_URL" "$outdir/s3-listing.txt" "$out"; then
     wc -l "$out" || true
   else
     echo "filer listing failed" > "$out"
