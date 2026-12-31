@@ -908,7 +908,7 @@ pub(crate) async fn lookup_impl(
         }
         if !sidecar_point.is_empty() {
             let left = limit.map(|l| l.saturating_sub(rows));
-            let (more, deleted, point_files) = point_read_sidecar(
+            let (more, deleted, point_files, point_fallback) = point_read_sidecar(
                 table,
                 cache,
                 &schema,
@@ -924,8 +924,11 @@ pub(crate) async fn lookup_impl(
             .await?;
             stats.deleted_rows += deleted;
             stats.point_read_files += point_files;
+            stats.sidecar_files = stats.sidecar_files.saturating_sub(point_fallback.len());
+            stats.sidecar_scan_files += point_fallback.len();
             rows += more.iter().map(|b| b.num_rows()).sum::<usize>();
             batches.extend(more);
+            sidecar_scan.extend(point_fallback);
         }
         fallback.extend(sidecar_scan);
     } else {
@@ -998,7 +1001,7 @@ async fn sidecar_lookup(
             }
         }
     }
-    let (mut batches, deleted, point_files) = point_read_sidecar(
+    let (mut batches, deleted, point_files, point_fallback) = point_read_sidecar(
         table,
         cache,
         &schema,
@@ -1014,6 +1017,11 @@ async fn sidecar_lookup(
     .await?;
     stats.deleted_rows += deleted;
     stats.point_read_files += point_files;
+    stats.sidecar_files = stats.sidecar_files.saturating_sub(point_fallback.len());
+    stats.sidecar_scan_files += point_fallback.len();
+    for task in point_fallback {
+        scan.push(retarget_sidecar(&task, plan_cols, table, ready, combine)?);
+    }
     let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     if !scan.is_empty() && limit.is_none_or(|l| rows < l) {
         let left = limit.map(|l| l.saturating_sub(rows));
@@ -1079,9 +1087,9 @@ async fn point_read_sidecar(
     with_positions: bool,
     limit: Option<usize>,
     scratch_bytes: Option<u64>,
-) -> Result<(Vec<RecordBatch>, usize, usize)> {
+) -> Result<(Vec<RecordBatch>, usize, usize, Vec<FileScanTask>)> {
     if point.is_empty() {
-        return Ok((Vec::new(), 0, 0));
+        return Ok((Vec::new(), 0, 0, Vec::new()));
     }
     let resolver = DeleteResolver::new(
         table.file_io().clone(),
@@ -1131,6 +1139,7 @@ async fn point_read_sidecar(
     let mut deleted_rows = 0usize;
     let mut point_files = 0usize;
     let mut rows = 0usize;
+    let mut fallback = Vec::new();
     while let Some((deleted, read, task)) = outcomes.try_next().await? {
         deleted_rows += deleted;
         match read {
@@ -1143,15 +1152,14 @@ async fn point_read_sidecar(
                 }
             }
             PointRead::Unsupported | PointRead::PreferScan => {
-                let _ = task;
-                return Err(unexpected("sidecar point read fell back; caller should scan the file"));
+                fallback.push(task);
             }
         }
         if limit.is_some_and(|l| rows >= l) {
             break;
         }
     }
-    Ok((batches, deleted_rows, point_files))
+    Ok((batches, deleted_rows, point_files, fallback))
 }
 
 /// Default margin of the point-read vs scan routing (see [`IndexedQuery::with_scan_routing`]).

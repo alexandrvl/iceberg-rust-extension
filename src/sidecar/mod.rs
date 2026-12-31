@@ -90,6 +90,9 @@ pub fn config_of(metadata: &TableMetadata) -> SidecarConfig {
     SidecarConfig::from_properties(metadata.properties())
 }
 
+/// Largest sidecar object the query path will read. A larger file is ignored and the data file is scanned.
+pub(crate) const MAX_SIDECAR_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Write sidecars for newly created data files when any flag is on.
 pub(crate) async fn write_new_files(table: &Table, files: &[iceberg::spec::DataFile]) -> Result<()> {
     let cfg = config_of(table.metadata());
@@ -150,10 +153,18 @@ pub(crate) async fn load_sidecar(file_io: &iceberg::io::FileIO, data_path: &str,
         Ok(input) => input,
         Err(_) => return Ok(None),
     };
+    match input.metadata().await {
+        Ok(meta) if meta.size > MAX_SIDECAR_BYTES => return Ok(None),
+        Ok(_) => {}
+        Err(_) => return Ok(None),
+    }
     let bytes = match input.read().await {
         Ok(bytes) => bytes,
         Err(_) => return Ok(None),
     };
+    if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+        return Ok(None);
+    }
     match codec::decode(&bytes) {
         Ok(sidecar) if sidecar.file_size == file_size && sidecar.row_count == row_count => Ok(Some(sidecar)),
         _ => Ok(None),
@@ -208,4 +219,204 @@ pub(crate) async fn file_statistics(file_io: &iceberg::io::FileIO, data_path: &s
 
 pub(crate) fn referenced_sidecar_paths(data_paths: impl IntoIterator<Item = String>) -> Vec<String> {
     data_paths.into_iter().map(|p| sidecar_path(&p)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use futures::TryStreamExt;
+    use iceberg::arrow::schema_to_arrow_schema;
+    use iceberg::expr::Reference;
+    use iceberg::io::LocalFsStorageFactory;
+    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    use iceberg::spec::{DataFileFormat, Datum, FormatVersion, NestedField, PrimitiveType, Schema, Type};
+    use iceberg::table::Table;
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
+    use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+    use iceberg::writer::file_writer::ParquetWriterBuilder;
+    use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator, DefaultLocationGenerator};
+    use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+    use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+    use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
+    use parquet::file::properties::WriterProperties;
+
+    use super::*;
+    use crate::query::IndexedQuery;
+
+    struct Env {
+        dir: tempfile::TempDir,
+        catalog: Arc<dyn Catalog>,
+        ident: TableIdent,
+    }
+
+    async fn setup() -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(LocalFsStorageFactory))
+            .load(
+                "mem",
+                HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), dir.path().to_str().unwrap().to_string())]),
+            )
+            .await
+            .unwrap();
+        let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+        let ns = NamespaceIdent::new("ns".into());
+        catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+        let schema = Schema::builder()
+            .with_fields(vec![
+                Arc::new(NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))),
+                Arc::new(NestedField::optional(2, "email", Type::Primitive(PrimitiveType::String))),
+                Arc::new(NestedField::optional(3, "amount", Type::Primitive(PrimitiveType::Long))),
+            ])
+            .build()
+            .unwrap();
+        let creation = TableCreation::builder()
+            .name("orders".into())
+            .schema(schema)
+            .format_version(FormatVersion::V2)
+            .build();
+        catalog.create_table(&ns, creation).await.unwrap();
+        Env {
+            dir,
+            catalog,
+            ident: TableIdent::new(ns, "orders".into()),
+        }
+    }
+
+    async fn append(env: &Env, ids: std::ops::Range<i64>) -> Table {
+        let table = env.catalog.load_table(&env.ident).await.unwrap();
+        let schema = table.metadata().current_schema().clone();
+        let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let props = WriterProperties::builder().set_max_row_group_row_count(Some(64)).build();
+        let ids: Vec<i64> = ids.collect();
+        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+            ParquetWriterBuilder::new(props, schema.clone()),
+            table.file_io().clone(),
+            DefaultLocationGenerator::new(table.metadata()).unwrap(),
+            DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
+        );
+        let mut w = DataFileWriterBuilder::new(rolling).build(None).await.unwrap();
+        let batch = RecordBatch::try_new(
+            arrow,
+            vec![
+                Arc::new(Int64Array::from(ids.clone())) as ArrayRef,
+                Arc::new(StringArray::from(ids.iter().map(|i| format!("user{}@example.com", i % 50)).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(ids.iter().map(|i| i * 10).collect::<Vec<_>>())),
+            ],
+        )
+        .unwrap();
+        w.write(batch).await.unwrap();
+        let files = w.close().await.unwrap();
+        let tx = Transaction::new(&table);
+        let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+        tx.commit(env.catalog.as_ref()).await.unwrap()
+    }
+
+    fn ids(batches: &[RecordBatch]) -> Vec<i64> {
+        let mut v: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                let c = b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().clone();
+                (0..c.len()).map(move |i| c.value(i))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    async fn scan_ids(env: &Env, keys: &[&str]) -> Vec<i64> {
+        let table = env.catalog.load_table(&env.ident).await.unwrap();
+        let batches: Vec<RecordBatch> = table
+            .scan()
+            .with_filter(Reference::new("email").is_in(keys.iter().map(|k| Datum::string(*k))))
+            .build()
+            .unwrap()
+            .to_arrow()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        ids(&batches)
+    }
+
+    fn sidecar_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("sidecar") {
+                    out.push(path);
+                }
+            }
+        }
+        walk(root, &mut out);
+        out
+    }
+
+    #[tokio::test]
+    async fn missing_sidecar_column_matches_scan() {
+        let env = setup().await;
+        append(&env, 0..80).await;
+        SidecarManager::new(env.catalog.clone())
+            .set_config(
+                &env.ident,
+                &SidecarConfig {
+                    index_data: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        SidecarManager::new(env.catalog.clone()).refresh(&env.ident).await.unwrap();
+        let files = sidecar_files(env.dir.path());
+        assert!(!files.is_empty());
+        for path in &files {
+            let bytes = std::fs::read(path).unwrap();
+            let mut sidecar = codec::decode(&bytes).unwrap();
+            let index = sidecar.index.as_mut().expect("index section");
+            index.columns.retain(|c| c.name != "email");
+            std::fs::write(path, codec::encode(&sidecar).unwrap()).unwrap();
+        }
+        let q = IndexedQuery::new(env.catalog.clone());
+        let keys = vec![Datum::string("user3@example.com")];
+        let got = q.get_by_keys(&env.ident, "email", &keys, None).await.unwrap();
+        assert_eq!(ids(&got.batches), scan_ids(&env, &["user3@example.com"]).await);
+        assert!(!ids(&got.batches).is_empty());
+        assert!(got.stats.sidecar_scan_files > 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_sidecar_is_ignored_and_lookup_matches_scan() {
+        let env = setup().await;
+        append(&env, 0..40).await;
+        SidecarManager::new(env.catalog.clone())
+            .set_config(
+                &env.ident,
+                &SidecarConfig {
+                    index_data: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        SidecarManager::new(env.catalog.clone()).refresh(&env.ident).await.unwrap();
+        let files = sidecar_files(env.dir.path());
+        assert!(!files.is_empty());
+        for path in &files {
+            let huge = vec![0u8; (MAX_SIDECAR_BYTES as usize) + 1];
+            std::fs::write(path, huge).unwrap();
+        }
+        let q = IndexedQuery::new(env.catalog.clone());
+        let keys = vec![Datum::string("user3@example.com")];
+        let got = q.get_by_keys(&env.ident, "email", &keys, None).await.unwrap();
+        assert_eq!(ids(&got.batches), scan_ids(&env, &["user3@example.com"]).await);
+        assert!(got.stats.sidecar_scan_files > 0);
+    }
 }

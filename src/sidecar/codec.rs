@@ -198,13 +198,15 @@ fn encode_index(index: &IndexData) -> iceberg::Result<Vec<u8>> {
 fn decode_index(bytes: &[u8]) -> iceberg::Result<IndexData> {
     let mut cur = Cursor { bytes, pos: 0 };
     let ncols = cur.u16()? as usize;
-    let mut columns = Vec::with_capacity(ncols);
+    let mut columns = Vec::new();
     for _ in 0..ncols {
         let field_id = cur.i32()?;
         let name = cur.string()?;
         let type_tag = cur.u8()?;
         let nblocks = cur.u32()? as usize;
-        let mut blocks = Vec::with_capacity(nblocks);
+        // IndexBlock is at least first_row + last_row + two optional tags + bloom.
+        cur.need(nblocks, 8 + 8 + 1 + 1 + 32)?;
+        let mut blocks = Vec::new();
         for _ in 0..nblocks {
             blocks.push(IndexBlock {
                 first_row: cur.i64()?,
@@ -215,11 +217,14 @@ fn decode_index(bytes: &[u8]) -> iceberg::Result<IndexData> {
             });
         }
         let npost = cur.u32()? as usize;
+        // Each posting is at least a u32 key length plus a u32 row count.
+        cur.need(npost, 4 + 4)?;
         let mut postings = BTreeMap::new();
         for _ in 0..npost {
             let key = cur.bytes()?;
             let nrows = cur.u32()? as usize;
-            let mut rows = Vec::with_capacity(nrows);
+            cur.need(nrows, 8)?;
+            let mut rows = Vec::new();
             for _ in 0..nrows {
                 rows.push(cur.i64()?);
             }
@@ -256,12 +261,13 @@ fn encode_xray(xray: &Xray) -> iceberg::Result<Vec<u8>> {
 fn decode_xray(bytes: &[u8]) -> iceberg::Result<Xray> {
     let mut cur = Cursor { bytes, pos: 0 };
     let ncols = cur.u16()? as usize;
-    let mut columns = Vec::with_capacity(ncols);
+    let mut columns = Vec::new();
     for _ in 0..ncols {
         let field_id = cur.i32()?;
         let name = cur.string()?;
         let npages = cur.u32()? as usize;
-        let mut pages = Vec::with_capacity(npages);
+        cur.need(npages, 8 + 4 + 8 + 4)?;
+        let mut pages = Vec::new();
         for _ in 0..npages {
             pages.push(XrayPage {
                 first_row: cur.i64()?,
@@ -294,7 +300,7 @@ fn encode_stats(stats: &[ColumnStats]) -> iceberg::Result<Vec<u8>> {
 fn decode_stats(bytes: &[u8]) -> iceberg::Result<Vec<ColumnStats>> {
     let mut cur = Cursor { bytes, pos: 0 };
     let ncols = cur.u16()? as usize;
-    let mut stats = Vec::with_capacity(ncols);
+    let mut stats = Vec::new();
     for _ in 0..ncols {
         let field_id = cur.i32()?;
         let name = cur.string()?;
@@ -377,6 +383,13 @@ impl<'a> Cursor<'a> {
     fn remaining(&self) -> usize {
         self.bytes.len().saturating_sub(self.pos)
     }
+    fn need(&self, n: usize, min_each: usize) -> iceberg::Result<()> {
+        let bytes = n.checked_mul(min_each).ok_or_else(|| invalid("sidecar overflow"))?;
+        if bytes > self.remaining() {
+            return Err(invalid("sidecar is truncated"));
+        }
+        Ok(())
+    }
     fn take(&mut self, n: usize) -> iceberg::Result<&'a [u8]> {
         let end = self.pos.checked_add(n).ok_or_else(|| invalid("sidecar overflow"))?;
         if end > self.bytes.len() {
@@ -435,5 +448,68 @@ impl<'a> Cursor<'a> {
     }
     fn hll(&mut self) -> iceberg::Result<Vec<u8>> {
         Ok(self.take(crate::sidecar::probe::HLL_REGS)?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_index_rejects_untrusted_block_count_before_reading_blocks() {
+        let mut payload = Vec::new();
+        put_u16(&mut payload, 1);
+        put_i32(&mut payload, 1);
+        put_str(&mut payload, "id").unwrap();
+        payload.push(1);
+        put_u32(&mut payload, u32::MAX);
+        let err = decode_index(&payload).unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
+    }
+
+    #[test]
+    fn decode_index_rejects_untrusted_row_count_before_reading_rows() {
+        let mut payload = Vec::new();
+        put_u16(&mut payload, 1);
+        put_i32(&mut payload, 1);
+        put_str(&mut payload, "id").unwrap();
+        payload.push(1);
+        put_u32(&mut payload, 0);
+        put_u32(&mut payload, 1);
+        put_bytes(&mut payload, b"k").unwrap();
+        put_u32(&mut payload, u32::MAX);
+        let err = decode_index(&payload).unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
+    }
+
+    #[test]
+    fn encode_decode_roundtrip_keeps_index_columns() {
+        let sidecar = Sidecar {
+            flags: FLAG_INDEX,
+            file_size: 10,
+            row_count: 2,
+            file_id: 3,
+            block_bytes: 262144,
+            index: Some(IndexData {
+                columns: vec![IndexColumn {
+                    field_id: 1,
+                    name: "id".into(),
+                    type_tag: 1,
+                    blocks: vec![IndexBlock {
+                        first_row: 0,
+                        last_row: 1,
+                        min: None,
+                        max: None,
+                        bloom: [0; 32],
+                    }],
+                    postings: BTreeMap::from([(b"k".to_vec(), vec![0, 1])]),
+                }],
+            }),
+            xray: None,
+            stats: None,
+        };
+        let bytes = encode(&sidecar).unwrap();
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded.index.unwrap().columns[0].name, "id");
     }
 }

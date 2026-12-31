@@ -2,7 +2,7 @@
 
 Measured 30–31 Dec 2026 on the Docker host (Europe/Tallinn, EET). Raw artifacts: `load-test/matrix-reports/matrix/`.
 
-**Use the covering Iceberg index. Leave sidecar flags off.** C0 (covering `idx_interval_id`, sidecars off) query soak: **47.90 qps**, p95 **386.4 ms**. C1 scan without that index: **5.22 qps**, p95 **2,541.5 ms**. C3 sidecar index-data without the covering index: **2.13 qps**, p95 **5,573.0 ms**. Best query soak was C5 at **48.08 qps**, with sidecars on and 64 KiB blocks. That is not a reason to enable sidecars by default: C2 write p95 rose from C0 **9,433 ms** to **18,697 ms**.
+**Use the covering Iceberg index. Leave sidecar flags off.** C0 (covering `idx_interval_id`, sidecars off) query soak: **47.90 qps**, p95 **386.4 ms**. C1 scan without that index: **5.22 qps**, p95 **2,541.5 ms**. C3 sidecar index-data without the covering index: **2.13 qps**, p95 **5,573.0 ms**. C5 (sidecars on, 64 KiB blocks) query soak was **48.08 qps**, p95 **398.4 ms**. That 0.18 qps gap versus C0 is noise, and C5 p95 was worse than C0. Keep sidecar flags off by default: C2 write p95 rose from C0 **9,433 ms** to **18,697 ms**.
 
 All seven 30-minute writes **PASSED** (0 failed writes, 0 gaps, 200/200 REST vs Trino). All query soaks had **0 failed queries** and parity pass.
 

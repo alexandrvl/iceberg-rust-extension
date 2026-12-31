@@ -164,15 +164,16 @@ so a table with no sidecar properties keeps the current lookup and write path.
 
 One sidecar file is written per data file as `<data-file>.sidecar`. The header stores a fingerprint
 (`file_size`, `row_count`) and a stable 64-bit `file_id` hashed from the path. A fingerprint
-mismatch or a corrupt sidecar is ignored.
+mismatch, a corrupt sidecar, a sidecar larger than 64 MiB, or a sidecar that does not cover the
+probed column is ignored and the data file is scanned.
 
 **Index data.** Consecutive Parquet pages are grouped into blocks of about `block-bytes`. Each
 block stores first/last row, min, max, and a bloom. Indexable columns also store inverted postings
 from encoded value to file row numbers. Equality probe skips blocks by min/max and bloom, then
 emits candidate rows. False positives are removed by the existing key re-check. Several predicates
 intersect or union at row level. When no Iceberg index is usable, a lookup probes these sidecars
-and scans any live file whose sidecar is missing. Catch-up files with a current sidecar are probed
-instead of scanned.
+and scans any live file whose sidecar is missing or whose point read cannot finish. Catch-up files
+with a current sidecar are probed instead of scanned.
 
 **X-rays.** Page `(first_row, row_count, offset, compressed_size)` is copied from the Parquet
 offset index. A file with no offset index stores the column-chunk range. `xray_ranges` maps
@@ -1026,12 +1027,13 @@ write p99 from 16,573 ms to 26,125 ms, while ingest stayed 1,084.6 rows/s. C4 (x
 p95 was 8,956 ms, close to C0. C5 (all flags, 65536) write p95 11,817 ms; C6 (all flags,
 1048576) write p95 15,279 ms. Mutate remained the server bottleneck (`lock_wait` ~0).
 
-**If sidecars are enabled together with the covering indexes, 65536 was the best measured
-block size on this matrix.** C5 query soak: 48.08 qps, p95 398.4 ms. C6: 42.05 qps, p95 467.7 ms,
+**If sidecars are enabled together with the covering indexes, this matrix does not pick a
+block size.** C5 (65536) query soak: 48.08 qps, p95 398.4 ms. C0: 47.90 qps, p95 386.4 ms.
+The 0.18 qps gap is noise, and C5 p95 was worse than C0. C6: 42.05 qps, p95 467.7 ms,
 p99 812.6 ms; C6 index tables had 1,200 data files each versus 413–523 on C4/C5. C2 query
 28.89 qps is not comparable one-for-one: the C2 layout dump ran about 6 hours after the write,
 after maintenance compaction (160 data files / 111 delete files versus ~300 / ~300 on dumps
-taken immediately after write).
+taken immediately after write). Keep sidecar flags off by default.
 
 **X-ray alone did not beat the stock covering-index path on this mix.** C4 query soak:
 43.96 qps, p95 466.4 ms, PK p95 289 ms versus C0 47.90 qps, p95 386.4 ms, PK p95 285 ms.

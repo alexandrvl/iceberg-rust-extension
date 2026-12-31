@@ -68,7 +68,8 @@ pub struct TableStats {
 
 pub(crate) fn probe_index(index: &IndexData, column: &str, keys: &[Datum]) -> Option<SidecarProbe> {
     let Some(col) = index.columns.iter().find(|c| c.name == column) else {
-        return Some(SidecarProbe::default());
+        // The sidecar does not cover this column. The caller must scan the file.
+        return None;
     };
     let mut rows = BTreeSet::new();
     for key in keys {
