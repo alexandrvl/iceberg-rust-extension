@@ -179,10 +179,12 @@ so a table with no sidecar properties keeps the current lookup and write path.
 
 One sidecar file is written per data file as `<data-file>.sidecar`. The header stores a fingerprint
 (`file_size`, `row_count`), a stable 64-bit `file_id` hashed from the path, and the `block-bytes`
-used to build index data. A fingerprint or `file_id` mismatch, a corrupt sidecar, a sidecar larger
-than 64 MiB, an unsupported sidecar version, or a sidecar that does not cover the probed column
-is ignored and the data file is scanned. `SidecarManager::refresh` rebuilds when `block-bytes`
-or `file_id` no longer matches.
+used to build index data. A fingerprint or `file_id` mismatch, a schema or `type_tag` mismatch
+(including an `int` to `long` promotion), a corrupt sidecar, a sidecar larger than 64 MiB, an
+unsupported sidecar version, a missing `record_count`, or a sidecar that does not cover the
+probed column is ignored and the data file is scanned. Block row ranges are clamped to the
+file’s `record_count`. `SidecarManager::refresh` rebuilds when `block-bytes`, `file_id`, or the
+current schema no longer matches.
 
 **Index data.** Consecutive Parquet pages are grouped into blocks of about `block-bytes`. Each
 block is a candidate slice of the file. The sidecar stores that slice’s first and last row, the
@@ -206,8 +208,8 @@ min/max union, count sum, and sketch union. `SidecarManager::merged_statistics` 
 input. Default index-cost estimates stay unchanged unless this flag is on.
 
 `SidecarManager::set_config` writes the properties. `SidecarManager::refresh` builds missing
-sidecars for live Parquet data files, and rebuilds a sidecar whose `block-bytes` or `file_id`
-changed. `RowMutator` and data compaction write sidecars for files they create when any flag is
+sidecars for live Parquet data files, and rebuilds a sidecar whose `block-bytes`, `file_id`, or
+schema `type_tag` changed. `RowMutator` and data compaction write sidecars for files they create when any flag is
 on. Those sidecar objects are written before the Iceberg commit. A failed commit leaves
 unreferenced `.sidecar` files until orphan cleanup. A sidecar of a referenced data file is
 referenced by orphan cleanup. Deletes stay on the existing V2 position-delete and V3

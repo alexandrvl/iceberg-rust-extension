@@ -28,10 +28,50 @@ pub(crate) struct Sidecar {
 }
 
 impl Sidecar {
-    pub fn covers(&self, cfg: &crate::sidecar::SidecarConfig) -> bool {
-        (!cfg.index_data || (self.flags & FLAG_INDEX != 0 && self.index.is_some() && self.block_bytes == cfg.block_bytes))
+    pub fn covers(&self, cfg: &crate::sidecar::SidecarConfig, schema: &iceberg::spec::Schema) -> bool {
+        self.matches_schema(schema)
+            && (!cfg.index_data || (self.flags & FLAG_INDEX != 0 && self.index.is_some() && self.block_bytes == cfg.block_bytes))
             && (!cfg.xray || (self.flags & FLAG_XRAY != 0 && self.xray.is_some()))
             && (!cfg.statistics || (self.flags & FLAG_STATS != 0 && self.stats.is_some()))
+    }
+
+    /// `false` when a stored column name or `type_tag` no longer matches `schema`.
+    pub fn matches_schema(&self, schema: &iceberg::spec::Schema) -> bool {
+        if let Some(index) = &self.index {
+            for col in &index.columns {
+                if !column_matches_schema(schema, col.field_id, &col.name, Some(col.type_tag)) {
+                    return false;
+                }
+            }
+        }
+        if let Some(stats) = &self.stats {
+            for col in stats {
+                if !column_matches_schema(schema, col.field_id, &col.name, Some(col.type_tag)) {
+                    return false;
+                }
+            }
+        }
+        if let Some(xray) = &self.xray {
+            for col in &xray.columns {
+                if !column_matches_schema(schema, col.field_id, &col.name, None) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn column_matches_schema(schema: &iceberg::spec::Schema, field_id: i32, name: &str, type_tag: Option<u8>) -> bool {
+    let Some(field) = schema.field_by_id(field_id) else {
+        return false;
+    };
+    if field.name != name {
+        return false;
+    }
+    match type_tag {
+        Some(tag) => crate::sidecar::probe::type_tag(field.field_type.as_ref()) == tag,
+        None => true,
     }
 }
 

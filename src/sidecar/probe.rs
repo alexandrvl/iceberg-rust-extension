@@ -71,8 +71,18 @@ pub(crate) fn probe_index(index: &IndexData, column: &str, keys: &[Datum], row_c
         // The sidecar does not cover this column. The caller must scan the file.
         return None;
     };
+    // A type-tag mismatch means the sidecar was built for another encoding (for example
+    // int before a promotion to long). Scanning the file is the only correct fallback.
+    if keys.iter().any(|key| type_tag(&Type::Primitive(key.data_type().clone())) != col.type_tag) {
+        return None;
+    }
+    // `record_count` 0 is either an empty file or a missing count. Do not expand untrusted
+    // block ranges; the caller scans the file.
+    if row_count == 0 {
+        return None;
+    }
+    let last_file_row = i64::try_from(row_count - 1).ok()?;
     let mut rows = BTreeSet::new();
-    let last_file_row = row_count.saturating_sub(1) as i64;
     for key in keys {
         let encoded = encode_datum(key)?;
         for block in &col.blocks {
@@ -80,7 +90,7 @@ pub(crate) fn probe_index(index: &IndexData, column: &str, keys: &[Datum], row_c
                 continue;
             }
             let first = block.first_row.max(0);
-            let last = if row_count == 0 { block.last_row } else { block.last_row.min(last_file_row) };
+            let last = block.last_row.min(last_file_row);
             if first > last {
                 continue;
             }
@@ -160,7 +170,15 @@ pub(crate) async fn merged_statistics(table: &Table) -> Result<TableStats> {
         if !seen.insert(path.clone()) {
             continue;
         }
-        let Some(stats) = super::file_statistics(table.file_io(), &path, task.file_size_in_bytes(), task.record_count().unwrap_or(0)).await? else {
+        let Some(stats) = super::file_statistics(
+            table.file_io(),
+            &path,
+            task.file_size_in_bytes(),
+            task.record_count().unwrap_or(0),
+            table.metadata().current_schema(),
+        )
+        .await?
+        else {
             continue;
         };
         out.files += 1;
@@ -347,5 +365,37 @@ mod tests {
         };
         let hit = probe_index(&index, "email", &[Datum::string("a@example.com")], 4).unwrap();
         assert_eq!(hit.rows, (0..=3).collect());
+    }
+
+    #[test]
+    fn probe_rejects_untrusted_block_rows_when_record_count_is_zero() {
+        let index = IndexData {
+            columns: vec![IndexColumn {
+                field_id: 2,
+                name: "email".into(),
+                type_tag: 3,
+                blocks: vec![email_block(0, i64::MAX, "a@example.com")],
+            }],
+        };
+        assert!(probe_index(&index, "email", &[Datum::string("a@example.com")], 0).is_none());
+    }
+
+    #[test]
+    fn probe_returns_none_when_key_type_tag_mismatches() {
+        let index = IndexData {
+            columns: vec![IndexColumn {
+                field_id: 1,
+                name: "code".into(),
+                type_tag: 1,
+                blocks: vec![IndexBlock {
+                    first_row: 0,
+                    last_row: 3,
+                    min: Some(ordered_i32(1)),
+                    max: Some(ordered_i32(9)),
+                    bloom: empty_bloom(),
+                }],
+            }],
+        };
+        assert!(probe_index(&index, "code", &[Datum::long(3)], 4).is_none());
     }
 }

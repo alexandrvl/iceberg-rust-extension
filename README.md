@@ -243,11 +243,12 @@ whole data file.
 | `ext.sidecar.block-bytes` | `262144` | Target size of one index-data block. |
 
 A sidecar sits next to its data file as `<data-file>.sidecar`. A missing, stale, or unreadable
-sidecar is ignored. Bloom hits are re-checked against the key. Iceberg index tables stay the
+sidecar is ignored. A schema or `type_tag` mismatch, including an `int` to `long` promotion, is
+also treated as stale. Bloom hits are re-checked against the key. Iceberg index tables stay the
 default secondary-index store. A sidecar lookup does not set `used_index`. Writers store the
 sidecar before the Iceberg commit; a failed commit leaves an unreferenced `.sidecar` until
-orphan cleanup. `SidecarManager::refresh` rebuilds a sidecar when `block-bytes` or `file_id`
-no longer matches. The 30-minute load test was rerun on the block-candidate sidecar format.
+orphan cleanup. `SidecarManager::refresh` rebuilds a sidecar when `block-bytes`, `file_id`, or
+the current schema no longer matches. The 30-minute load test was rerun on the block-candidate sidecar format.
 The earlier matrix used a format that stored matching row positions.
 
 For the full design, the upstream facts it relies on, and the phase status, see

@@ -196,7 +196,11 @@ fn encode_array_value(array: &dyn Array, ty: &Type, i: usize) -> Option<Vec<u8>>
     match prim {
         PrimitiveType::Int => array.as_any().downcast_ref::<Int32Array>().map(|a| ordered_i32(a.value(i))),
         PrimitiveType::Date => array.as_any().downcast_ref::<Date32Array>().map(|a| ordered_i32(a.value(i))),
-        PrimitiveType::Long => array.as_any().downcast_ref::<Int64Array>().map(|a| ordered_i64(a.value(i))),
+        PrimitiveType::Long => array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .map(|a| ordered_i64(a.value(i)))
+            .or_else(|| array.as_any().downcast_ref::<Int32Array>().map(|a| ordered_i64(i64::from(a.value(i))))),
         PrimitiveType::Timestamp | PrimitiveType::Timestamptz => array
             .as_any()
             .downcast_ref::<TimestampMicrosecondArray>()

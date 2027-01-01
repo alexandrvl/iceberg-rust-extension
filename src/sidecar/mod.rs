@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
-use iceberg::spec::{Datum, TableMetadata};
+use iceberg::spec::{Datum, Schema, TableMetadata};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::{Catalog, Result, TableIdent};
@@ -135,8 +135,15 @@ pub(crate) async fn refresh_table(table: &Table) -> Result<SidecarRefresh> {
             continue;
         }
         out.files += 1;
-        if let Some(existing) = load_sidecar(table.file_io(), &path, task.file_size_in_bytes(), task.record_count().unwrap_or(0)).await?
-            && existing.covers(&cfg)
+        if let Some(existing) = load_sidecar(
+            table.file_io(),
+            &path,
+            task.file_size_in_bytes(),
+            task.record_count().unwrap_or(0),
+            table.metadata().current_schema(),
+        )
+        .await?
+            && existing.covers(&cfg, table.metadata().current_schema())
         {
             out.skipped += 1;
             continue;
@@ -147,7 +154,7 @@ pub(crate) async fn refresh_table(table: &Table) -> Result<SidecarRefresh> {
     Ok(out)
 }
 
-pub(crate) async fn load_sidecar(file_io: &iceberg::io::FileIO, data_path: &str, file_size: u64, row_count: u64) -> Result<Option<Sidecar>> {
+pub(crate) async fn load_sidecar(file_io: &iceberg::io::FileIO, data_path: &str, file_size: u64, row_count: u64, schema: &Schema) -> Result<Option<Sidecar>> {
     let path = sidecar_path(data_path);
     let input = match file_io.new_input(&path) {
         Ok(input) => input,
@@ -166,7 +173,14 @@ pub(crate) async fn load_sidecar(file_io: &iceberg::io::FileIO, data_path: &str,
         return Ok(None);
     }
     match codec::decode(&bytes) {
-        Ok(sidecar) if sidecar.file_size == file_size && sidecar.row_count == row_count && sidecar.file_id == build::file_id_of(data_path) => Ok(Some(sidecar)),
+        Ok(sidecar)
+            if sidecar.file_size == file_size
+                && sidecar.row_count == row_count
+                && sidecar.file_id == build::file_id_of(data_path)
+                && sidecar.matches_schema(schema) =>
+        {
+            Ok(Some(sidecar))
+        }
         _ => Ok(None),
     }
 }
@@ -181,10 +195,11 @@ pub(crate) async fn probe_file(
     data_path: &str,
     file_size: u64,
     row_count: u64,
+    schema: &Schema,
     column: &str,
     keys: &[Datum],
 ) -> Result<Option<SidecarProbe>> {
-    let Some(sidecar) = load_sidecar(file_io, data_path, file_size, row_count).await? else {
+    let Some(sidecar) = load_sidecar(file_io, data_path, file_size, row_count, schema).await? else {
         return Ok(None);
     };
     match sidecar.index.as_ref() {
@@ -194,8 +209,10 @@ pub(crate) async fn probe_file(
 }
 
 /// Whether a current X-ray sidecar exists for this data file.
-pub(crate) async fn has_xray(file_io: &iceberg::io::FileIO, data_path: &str, file_size: u64, row_count: u64) -> Result<bool> {
-    Ok(load_sidecar(file_io, data_path, file_size, row_count).await?.is_some_and(|s| s.xray.is_some()))
+pub(crate) async fn has_xray(file_io: &iceberg::io::FileIO, data_path: &str, file_size: u64, row_count: u64, schema: &Schema) -> Result<bool> {
+    Ok(load_sidecar(file_io, data_path, file_size, row_count, schema)
+        .await?
+        .is_some_and(|s| s.xray.is_some()))
 }
 
 /// Map `(column, rows)` to byte ranges using a current X-ray. `None` when the sidecar is absent.
@@ -204,17 +221,24 @@ pub async fn xray_ranges(
     data_path: &str,
     file_size: u64,
     row_count: u64,
+    schema: &Schema,
     column: &str,
     rows: &[i64],
 ) -> Result<Option<Vec<ByteRange>>> {
-    let Some(sidecar) = load_sidecar(file_io, data_path, file_size, row_count).await? else {
+    let Some(sidecar) = load_sidecar(file_io, data_path, file_size, row_count, schema).await? else {
         return Ok(None);
     };
     Ok(sidecar.xray.as_ref().map(|xray| probe::xray_ranges(xray, column, rows)))
 }
 
-pub(crate) async fn file_statistics(file_io: &iceberg::io::FileIO, data_path: &str, file_size: u64, row_count: u64) -> Result<Option<Vec<ColumnStats>>> {
-    Ok(load_sidecar(file_io, data_path, file_size, row_count).await?.and_then(|s| s.stats))
+pub(crate) async fn file_statistics(
+    file_io: &iceberg::io::FileIO,
+    data_path: &str,
+    file_size: u64,
+    row_count: u64,
+    schema: &Schema,
+) -> Result<Option<Vec<ColumnStats>>> {
+    Ok(load_sidecar(file_io, data_path, file_size, row_count, schema).await?.and_then(|s| s.stats))
 }
 
 pub(crate) fn referenced_sidecar_paths(data_paths: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -451,5 +475,41 @@ mod tests {
         let got = q.get_by_keys(&env.ident, "email", &keys, None).await.unwrap();
         assert_eq!(ids(&got.batches), scan_ids(&env, &["user3@example.com"]).await);
         assert!(got.stats.sidecar_scan_files > 0);
+    }
+
+    #[tokio::test]
+    async fn huge_untrusted_last_row_matches_scan() {
+        let env = setup().await;
+        append(&env, 0..40).await;
+        SidecarManager::new(env.catalog.clone())
+            .set_config(
+                &env.ident,
+                &SidecarConfig {
+                    index_data: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        SidecarManager::new(env.catalog.clone()).refresh(&env.ident).await.unwrap();
+        let files = sidecar_files(env.dir.path());
+        assert!(!files.is_empty());
+        for path in &files {
+            let bytes = std::fs::read(path).unwrap();
+            let mut sidecar = codec::decode(&bytes).unwrap();
+            let index = sidecar.index.as_mut().expect("index section");
+            for col in &mut index.columns {
+                for block in &mut col.blocks {
+                    block.last_row = i64::MAX;
+                }
+            }
+            std::fs::write(path, codec::encode(&sidecar).unwrap()).unwrap();
+        }
+        let q = IndexedQuery::new(env.catalog.clone());
+        let keys = vec![Datum::string("user3@example.com")];
+        let got = q.get_by_keys(&env.ident, "email", &keys, None).await.unwrap();
+        assert_eq!(ids(&got.batches), scan_ids(&env, &["user3@example.com"]).await);
+        assert!(!ids(&got.batches).is_empty());
+        assert!(!got.stats.used_index);
     }
 }

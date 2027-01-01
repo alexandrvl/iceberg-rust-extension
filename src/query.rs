@@ -990,7 +990,14 @@ async fn sidecar_lookup(
             Some(positions) => {
                 stats.sidecar_files += 1;
                 if sidecar::config_of(table.metadata()).xray
-                    && sidecar::has_xray(table.file_io(), path, task.file_size_in_bytes(), task.record_count().unwrap_or(0)).await?
+                    && sidecar::has_xray(
+                        table.file_io(),
+                        path,
+                        task.file_size_in_bytes(),
+                        task.record_count().unwrap_or(0),
+                        table.metadata().current_schema(),
+                    )
+                    .await?
                 {
                     stats.xray_files += 1;
                 }
@@ -998,7 +1005,7 @@ async fn sidecar_lookup(
             }
             None => {
                 stats.sidecar_scan_files += 1;
-                scan.push(retarget_sidecar(task, plan_cols, table, ready, combine)?);
+                scan.push(retarget_sidecar(task, plan_cols, ready, combine)?);
             }
         }
     }
@@ -1021,7 +1028,7 @@ async fn sidecar_lookup(
     stats.sidecar_files = stats.sidecar_files.saturating_sub(point_fallback.len());
     stats.sidecar_scan_files += point_fallback.len();
     for task in point_fallback {
-        scan.push(retarget_sidecar(&task, plan_cols, table, ready, combine)?);
+        scan.push(retarget_sidecar(&task, plan_cols, ready, combine)?);
     }
     let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     if !scan.is_empty() && limit.is_none_or(|l| rows < l) {
@@ -1033,11 +1040,14 @@ async fn sidecar_lookup(
     finish(batches, out_schema_x, stats, limit)
 }
 
-fn retarget_sidecar(task: &FileScanTask, plan_cols: &[String], table: &Table, ready: &[ReadyProbe], combine: IndexCombine) -> Result<FileScanTask> {
-    let snap_schema = table.metadata().current_schema();
-    let field_ids = project_field_ids(snap_schema, plan_cols)?;
+fn retarget_sidecar(task: &FileScanTask, plan_cols: &[String], ready: &[ReadyProbe], combine: IndexCombine) -> Result<FileScanTask> {
+    // iceberg-rust 0.11 applies the task predicate to Parquet batches before type
+    // promotion. Bind against the task schema so an int file still matches after the
+    // table schema is promoted to long; `recheck_probes` then conforms to the current schema.
+    let task_schema = task.schema_ref();
+    let field_ids = project_field_ids(task_schema.as_ref(), plan_cols)?;
     let key_pred = combine_predicate(ready, combine)?;
-    let bound_pred = key_pred.bind(snap_schema.clone(), true)?;
+    let bound_pred = key_pred.bind(task_schema, true)?;
     retarget_task(task, &field_ids, &bound_pred)
 }
 
@@ -1048,9 +1058,14 @@ async fn sidecar_positions(table: &Table, task: &FileScanTask, ready: &[ReadyPro
     let path = task.data_file_path();
     let size = task.file_size_in_bytes();
     let rows = task.record_count().unwrap_or(0);
+    // A missing or zero record count cannot bound sidecar block ranges. Scan the file.
+    if rows == 0 {
+        return Ok(None);
+    }
+    let schema = table.metadata().current_schema();
     let mut sets = Vec::with_capacity(ready.len());
     for probe in ready {
-        let Some(hit) = sidecar::probe_file(table.file_io(), path, size, rows, &probe.column, &probe.keys).await? else {
+        let Some(hit) = sidecar::probe_file(table.file_io(), path, size, rows, schema, &probe.column, &probe.keys).await? else {
             return Ok(None);
         };
         sets.push(hit.rows);
@@ -1065,13 +1080,8 @@ async fn sidecar_positions(table: &Table, task: &FileScanTask, ready: &[ReadyPro
         }
         IndexCombine::Or => sets.into_iter().flatten().collect(),
     };
-    if out.is_empty() {
-        return Ok(Some(out));
-    }
     // Positions past the file are stale sidecar rows; drop them before the point read.
-    if rows > 0 {
-        out.retain(|pos| *pos >= 0 && (*pos as u64) < rows);
-    }
+    out.retain(|pos| *pos >= 0 && (*pos as u64) < rows);
     Ok(Some(out))
 }
 
@@ -1727,6 +1737,7 @@ async fn decide_point_selective(table: &Table, tasks: &HashMap<String, FileScanT
             largest.data_file_path(),
             largest.file_size_in_bytes(),
             largest.record_count().unwrap_or(0),
+            table.metadata().current_schema(),
         )
         .await;
     }
