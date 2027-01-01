@@ -1,11 +1,12 @@
 # iceberg-index-ext: design
 
-**Use a covering Iceberg index for point lookups. Leave sidecar flags off.** On the 31 Dec 2026
-Docker-host query soak, the covering index reached 28.99 queries per second with p95 latency
-871.2 ms. A scan without that index reached 4.05 qps, p95 3,728.1 ms. Sidecar index-data without
-the covering index reached 6.01 qps, p95 3,128.9 ms. The measured write and query tables are in
+**Use a covering Iceberg index for point lookups. Leave sidecar flags off.** On the 1 Jan 2027
+Docker-host query soak, the covering index reached 29.06 queries per second with p95 latency
+806.7 ms. A scan without that index reached 4.04 qps, p95 3,712.2 ms. Sidecar index-data without
+the covering index reached 5.83 qps, p95 3,202.6 ms. The measured write and query tables are in
 [docs/load-test-results.md](load-test-results.md). This rerun used the current block-candidate
-sidecar format. The earlier 30–31 Dec matrix used a format that stored matching row positions.
+sidecar format after the sidecar currency and range fixes. The earlier 30–31 Dec matrix used a
+format that stored matching row positions.
 
 `iceberg-index-ext` is a separate crate that adds three things to the published `apache/iceberg-rust`
 crates without forking them:
@@ -1031,58 +1032,58 @@ The table below summarizes measured empirical performance from the end-to-end su
 ### 5.2.1 Recommendations from the 30-minute C0–C6 matrix
 
 **Use the covering Iceberg index for interval lookups. Leave sidecar flags off.** The covering-index
-query soak reached 28.99 queries per second, p95 871.2 ms. Scanning without that covering index
-reached 4.05 qps, p95 3,728.1 ms. Sidecar index-data without the covering index reached 6.01 qps,
-p95 3,128.9 ms. Sidecars on together with the covering index reached 29.91 qps at 256 KiB blocks,
-p95 830.7 ms, and 29.53 qps at 64 KiB blocks, p95 845.2 ms. Those sidecar-on gaps versus the
+query soak reached 29.06 queries per second, p95 806.7 ms. Scanning without that covering index
+reached 4.04 qps, p95 3,712.2 ms. Sidecar index-data without the covering index reached 5.83 qps,
+p95 3,202.6 ms. Sidecars on together with the covering index reached 28.96 qps at 256 KiB blocks,
+p95 821.1 ms, and 28.47 qps at 64 KiB blocks, p95 819.9 ms. Those sidecar-on gaps versus the
 covering-index baseline are small. Sidecar index-data is still far slower than the covering index.
 Full tables are in [docs/load-test-results.md](load-test-results.md).
 
-These recommendations come from the 31 Dec 2026 Docker-host rerun. Each configuration ran a
+These recommendations come from the 1 Jan 2027 Docker-host rerun. Each configuration ran a
 30-minute paced write and a 30-minute query soak: repeated queries after ingest stopped.
 `SIMULATED_CUSTOMERS=1000000`, `TARGET_RATE_ROWS_PER_SEC=1111`, 8 write workers, 8 query clients,
 query-scale stack (ingest + maint + 3 query replicas). That is not 1,000,000 concurrent HTTP
 users. Raw artifacts stay under `load-test/matrix-reports/matrix/`. This rerun used the current
-block-candidate sidecar format. Query soak keys were sampled with `ORDER BY random()`. Layout
-was dumped immediately after every write.
+block-candidate sidecar format after the sidecar currency and range fixes. Query soak keys were
+sampled with `ORDER BY random()`. Layout was dumped immediately after every write.
 
 **Keep the covering Iceberg index for `interval_id` lookups.** C0 (primary key plus covering
-`idx_interval_id`, sidecars off) query soak: 28.99 qps, p95 871.2 ms, interval_1 p95 236 ms,
-`used_index` on every success. C1 (primary key only, sidecars off) query soak: 4.05 qps, p95
-3,728.1 ms; interval shapes had `used_index=0` (scan), interval_1 p95 3,061 ms. On this paced
-write the covering index did not change ingest throughput: C0 1,084.5 rows/s, C1 1,083.7 rows/s,
+`idx_interval_id`, sidecars off) query soak: 29.06 qps, p95 806.7 ms, interval_1 p95 237 ms,
+`used_index` on every success. C1 (primary key only, sidecars off) query soak: 4.04 qps, p95
+3,712.2 ms; interval shapes had `used_index=0` (scan), interval_1 p95 3,104 ms. On this paced
+write the covering index did not change ingest throughput: C0 1,075.0 rows/s, C1 1,073.3 rows/s,
 both limiter-bound near 1,111 rows/s. The covering index showed up as query cost.
 
 **Keep sidecar index-data off as a substitute for that covering index.** C3 (primary key only,
-`ext.sidecar.index-data=true`, block-bytes 262144) query soak: 6.01 qps, p95 3,128.9 ms.
-Sidecar lookups leave `used_index` false. Interval_1 p95 was 1,872 ms. On this rerun that
+`ext.sidecar.index-data=true`, block-bytes 262144) query soak: 5.83 qps, p95 3,202.6 ms.
+Sidecar lookups leave `used_index` false. Interval_1 p95 was 1,847 ms. On this rerun that
 sidecar path was faster than the C1 scan and still much slower than the covering index.
 
 **Leave sidecar flags off by default.** Sidecar flags stay `false` unless a table turns them on.
 Enabling all three sidecar flags at the default 262144 block size (C2) left write p95 at
-10,448 ms versus C0 10,851 ms, and write p99 at 20,529 ms versus C0 19,494 ms, while ingest
-stayed 1,076.9 rows/s. C3 (index-data only) write p95 was 8,085 ms. C4 (X-ray only) write p95
-was 17,089 ms. C5 (all flags, 65536) write p95 11,365 ms; C6 (all flags, 1048576) write p95
-11,498 ms. Mutate remained the server bottleneck (`lock_wait` ~0).
+16,693 ms versus C0 17,048 ms, and write p99 at 21,158 ms versus C0 20,416 ms, while ingest
+stayed 1,076.6 rows/s. C3 (index-data only) write p95 was 9,579 ms. C4 (X-ray only) write p95
+was 18,614 ms. C5 (all flags, 65536) write p95 14,470 ms; C6 (all flags, 1048576) write p95
+9,976 ms. Mutate remained the server bottleneck (`lock_wait` ~0).
 
 **If sidecars are enabled together with the covering indexes, this matrix does not pick a
-block size.** C5 (65536) query soak: 29.53 qps, p95 845.2 ms. C0: 28.99 qps, p95 871.2 ms.
-C2 (262144): 29.91 qps, p95 830.7 ms. C6: 27.51 qps, p95 962.0 ms, p99 1,215.4 ms. C2 layout
-was dumped immediately after write: 315 data files / 305 delete files, close to C0 314 / 308.
+block size.** C5 (65536) query soak: 28.47 qps, p95 819.9 ms. C0: 29.06 qps, p95 806.7 ms.
+C2 (262144): 28.96 qps, p95 821.1 ms. C6: 29.09 qps, p95 873.8 ms, p99 1,210.6 ms. C2 layout
+was dumped immediately after write: 294 data files / 289 delete files, close to C0 296 / 291.
 Keep sidecar flags off by default.
 
-**X-ray alone did not beat the stock covering-index path on this mix.** C4 query soak:
-28.40 qps, p95 843.0 ms, primary-key p95 497 ms versus C0 28.99 qps, p95 871.2 ms,
-primary-key p95 363 ms. C4 index tables had 1,159 data files each versus about 440–500 on
-C0/C5/C6.
+**X-ray alone stayed close to the stock covering-index path on this mix.** C4 query soak:
+29.17 qps, p95 795.5 ms, primary-key p95 466 ms versus C0 29.06 qps, p95 806.7 ms,
+primary-key p95 499 ms. C4 index tables had 1,112 data files each. C0, C2, and C5 index tables
+had about 1,168–1,224 data files each. C6 index tables had 497–515 data files.
 
-**What changed from the earlier matrix.** The earlier 30–31 Dec matrix used the row-position
-sidecar format. Covering-index C0 query soak then reached 47.90 qps, p95 386.4 ms. This rerun
-reached 28.99 qps, p95 871.2 ms, including with sidecars off. Query soak sampling changed to
-`ORDER BY random()`. Sidecar index-data without the covering index improved from 2.13 qps,
-p95 5,573.0 ms, to 6.01 qps, p95 3,128.9 ms. C2 write p95 on the earlier matrix was 18,697 ms
-versus C0 9,433 ms; on this rerun C2 write p95 was 10,448 ms versus C0 10,851 ms. The earlier
-C2 query soak ran after a compacted layout dump. The recommendation is unchanged.
+**What changed from the earlier matrix.** The 31 Dec 2026 block-candidate rerun recorded
+covering-index C0 query soak at 28.99 qps, p95 871.2 ms. This 1 Jan 2027 rerun reached
+29.06 qps, p95 806.7 ms. Scan without the covering index stayed near 4 qps. Sidecar index-data
+without the covering index moved from 6.01 qps, p95 3,128.9 ms, to 5.83 qps, p95 3,202.6 ms.
+C0 write p95 rose from 10,851 ms to 17,048 ms. Covering-index tables on C0, C2, and C5 held
+about 1,168–1,224 index data files, versus about 440–500 on 31 Dec. The recommendation is
+unchanged.
 
 **Host.** The matrix ran on a 4 CPU / about 22 GiB RAM Docker host with the query-scale
 stack (ingest + maint + 3 query replicas).
@@ -1094,7 +1095,7 @@ index-data as the interval lookup path while a covering index can exist. Merge-o
 requires `idx_surrogate_key`.
 
 Unmet on this matrix, recorded so they are not treated as measured: 1,000,000 concurrent
-users; ingest 1,111.1 rows/s (achieved 1,074–1,089); query 1,111 qps (best 29.91).
+users; ingest 1,111.1 rows/s (achieved 1,069–1,085); query 1,111 qps (best 29.17).
 
 ### 5.3 Adaptive scan routing & layout scan
 
@@ -1235,7 +1236,7 @@ Scope is `POST /v1/tables/{namespace}/{table}/write` on one writer process. SQL,
 
 **Memory.** When any table enables the ring, every `/write` in that process shares three pools: decode, retained, and flush scratch. A full retained pool must leave scratch for a flush. Scratch and a worker slot are reserved together before the table guard. Charge retained Arrow capacity and key bookkeeping before deduplication. `413` is input that cannot fit an idle server; `429` is temporary exhaustion before admission; `422` is an admitted plan that cannot fit its scratch allowance. A deletion-vector blob longer than the allowance left after the index Arrow budget (`INDEX_WRITE_BUFFER_BYTES`, 64 MiB, shared) is refused from its manifest length before the read. Merge-on-write with a ceiling streams decoded batches and refuses the whole plan. These pools do not bound unrelated queries or process RSS.
 
-**Still open.** The in-VM feature matrix passed on 2026-12-11. The 30-minute C0–C6 Docker-host rerun on 31 Dec 2026 recorded paced ingest and query soak numbers on the block-candidate sidecar format: covering-index query soak 28.99 qps, p95 871.2 ms; scan without that index 4.05 qps, p95 3,728.1 ms; sidecar index-data without the covering index 6.01 qps, p95 3,128.9 ms. Those tables are in [docs/load-test-results.md](load-test-results.md). The earlier matrix used the row-position sidecar format. Still unmeasured here: process RSS under a container limit, and the two-table file-count comparison against legacy grouping. Unproven on the writer: merge-on-write `try_collect` with no scratch ceiling, one Arrow batch allocated before a ceiling refusal, v2 position-delete Parquet decode, the arrow-json reader tape, process RSS, and decode reservation before the handler sees collected `Bytes`. Grouped merge-on-write stays closed. Release still needs the eight-row fixture at 8→1 new base files against legacy grouping, with zero lost acknowledged writes and no cap overrun, before window and depth defaults are treated as measured.
+**Still open.** The in-VM feature matrix passed on 2026-12-11. The 30-minute C0–C6 Docker-host rerun on 1 Jan 2027 recorded paced ingest and query soak numbers on the block-candidate sidecar format after the sidecar currency and range fixes: covering-index query soak 29.06 qps, p95 806.7 ms; scan without that index 4.04 qps, p95 3,712.2 ms; sidecar index-data without the covering index 5.83 qps, p95 3,202.6 ms. Those tables are in [docs/load-test-results.md](load-test-results.md). The earlier matrix used the row-position sidecar format. Still unmeasured here: process RSS under a container limit, and the two-table file-count comparison against legacy grouping. Unproven on the writer: merge-on-write `try_collect` with no scratch ceiling, one Arrow batch allocated before a ceiling refusal, v2 position-delete Parquet decode, the arrow-json reader tape, process RSS, and decode reservation before the handler sees collected `Bytes`. Grouped merge-on-write stays closed. Release still needs the eight-row fixture at 8→1 new base files against legacy grouping, with zero lost acknowledged writes and no cap overrun, before window and depth defaults are treated as measured.
 
 ---
 
@@ -1263,7 +1264,7 @@ The following tasks and architectural enhancements remain open:
 4. **Multi-Index Selection for DML Mutations:** Extending `RowMutator` to intersect multiple secondary indexes for complex `AND` filter predicates during `DELETE` and `UPDATE` operations (currently uses one index and evaluates remaining filters in memory).
 5. **Upstream Native Directory Listing in FileIO:** S3/cloud orphan file listing is currently implemented via OpenDAL (`OpendalFileLister`) and integrated into the background server loop (`build_s3_lister`). When upstream `apache/iceberg-rust` adds native directory listing to `FileIO`, external lister plumbing can be replaced with standard Iceberg APIs.
 6. **Automated Live REST Testing in CI:** `tests/rest_catalog.rs` requires an active `ICEBERG_REST_URI` environment variable and is skipped in standard CI runs. Wiring an active catalog container fixture into GitHub Actions remains open.
-7. **Windowed ingestion release evidence:** The route, ring, duplicate policies, per-table commits, HTTP codes, and scratch gate are implemented. The 30-minute C0–C6 query soak measured covering-index lookups at 28.99 qps, p95 871.2 ms, and left sidecar flags off by default. Still open: the two-table file-count comparison against legacy grouping, process RSS under a container limit, decode reservation before body collection, and the unproven writer allocations listed with the windowed-ingestion status above. Grouped merge-on-write stays closed. The load-test soak fails on `failed_write_requests > 0`, not only on Trino or index checks. `GET /metrics` exposes ingest admissions, rejections, seals, destination flushes, catalog attempts, and ledger pool high water (`decode`, `retained`, `flush`), which is not process RSS.
+7. **Windowed ingestion release evidence:** The route, ring, duplicate policies, per-table commits, HTTP codes, and scratch gate are implemented. The 30-minute C0–C6 query soak measured covering-index lookups at 29.06 qps, p95 806.7 ms, and left sidecar flags off by default. Still open: the two-table file-count comparison against legacy grouping, process RSS under a container limit, decode reservation before body collection, and the unproven writer allocations listed with the windowed-ingestion status above. Grouped merge-on-write stays closed. The load-test soak fails on `failed_write_requests > 0`, not only on Trino or index checks. `GET /metrics` exposes ingest admissions, rejections, seals, destination flushes, catalog attempts, and ledger pool high water (`decode`, `retained`, `flush`), which is not process RSS.
 8. **Upstream Apache Iceberg API Adoption:** Several internal modules will be migrated to official upstream APIs once released in `apache/iceberg-rust`:
    - **#3134:** Sealed `TableCommit::builder` and `TransactionAction` / custom table requirements.
    - **#2678 / #2203:** Upstream `RowDelta` and official Puffin deletion vector writing APIs.
