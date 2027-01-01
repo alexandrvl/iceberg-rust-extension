@@ -1,16 +1,13 @@
 //! Synchronous admission ring.
 //!
-//! One ring has a fixed number of slot descriptors. `admit` either publishes a request into
-//! a slot or refuses it. It never blocks, never calls the catalog, and never splits a request.
-//! Duplicate-key resolution is not done here: callers run that before `admit` and pass the
-//! rows that should be published. The HTTP handler does not call this yet.
+//! One ring has a fixed number of slot descriptors. `admit_rows` either publishes a request
+//! into a slot or refuses it. It never blocks, never calls the catalog, and never splits a
+//! request. Duplicate-key resolution is not done here: callers run that before admission and
+//! pass the rows that should be published.
 //!
 //! Slot states are `free → open → sealed → draining → free`. A slot returns to free only
 //! after every destination entry has finished. An excluded mode seals the open tail, then
 //! occupies its own immediately sealed slot.
-
-// `/write` connects this in I07; until then only tests drive a ring.
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 
@@ -159,13 +156,18 @@ pub(crate) struct FlushJob {
 }
 
 pub(crate) struct SlotView {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub state: SlotState,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub generation: u64,
     pub deadline_ms: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub rows: u64,
-    pub bytes: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub requests: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub seal: Option<SealReason>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub tables: BTreeMap<String, EntryView>,
 }
 
@@ -302,7 +304,6 @@ impl IngestRing {
             generation: slot.generation,
             deadline_ms: slot.deadline_ms,
             rows: slot.rows,
-            bytes: slot.bytes,
             requests: slot.requests,
             seal: slot.seal,
             tables,
@@ -314,6 +315,7 @@ impl IngestRing {
     /// A groupable request larger than an empty bucket is `request_too_large` and does not
     /// seal anything. Closing a tail that cannot take the next request still happens when
     /// the new request then gets `buffer_full`.
+    #[cfg(test)]
     pub(crate) fn admit(&mut self, budget: &Budget, now: u64, req: &AdmitRequest) -> Result<AdmitOutcome> {
         self.admit_placing(budget, now, req, Vec::new(), None)
     }

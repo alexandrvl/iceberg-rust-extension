@@ -66,6 +66,10 @@ impl Default for TablePolicy {
 
 impl TablePolicy {
     /// Policy stored on the table itself (`ext.write-mode`, `ext.primary-key`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `ext.write-mode` is not a supported write mode.
     pub fn from_properties(properties: &HashMap<String, String>) -> Result<Self> {
         Ok(Self {
             write_mode: parse_write_mode(properties.get(PROP_WRITE_MODE).map(String::as_str))?,
@@ -78,6 +82,10 @@ impl TablePolicy {
 }
 
 /// `append` (the default), `merge_on_read`, or `merge_on_write`.
+///
+/// # Errors
+///
+/// Returns an error when `value` is set and is not a supported write mode.
 pub fn parse_write_mode(value: Option<&str>) -> Result<WriteMode> {
     match value.map(str::trim) {
         None | Some("") | Some("append") => Ok(WriteMode::Append),
@@ -87,11 +95,17 @@ pub fn parse_write_mode(value: Option<&str>) -> Result<WriteMode> {
     }
 }
 
+/// Primary-key column from `ext.primary-key`, if the property is present and nonempty.
 pub fn primary_key_property(properties: &HashMap<String, String>) -> Option<String> {
     properties.get(PROP_PRIMARY_KEY).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Write mode for an `INSERT`: the task-local override, then the table property.
+///
+/// # Errors
+///
+/// Returns an error when the table property is not a supported write mode.
+#[cfg(feature = "datafusion-sql")]
 pub fn effective_write_mode(properties: &HashMap<String, String>) -> Result<WriteMode> {
     if let Ok(mode) = WRITE_MODE_OVERRIDE.try_with(|mode| *mode) {
         return Ok(mode);
@@ -111,6 +125,7 @@ pub struct CatalogRuntime {
 }
 
 impl CatalogRuntime {
+    /// Runtime for `catalog` that commits through `committer`.
     pub fn new(catalog: Arc<dyn Catalog>, committer: Arc<dyn TableCommitter>) -> Self {
         let query = IndexedQuery::new(catalog.clone());
         let mutator = Arc::new(RowMutator::new(catalog.clone(), committer.clone()));

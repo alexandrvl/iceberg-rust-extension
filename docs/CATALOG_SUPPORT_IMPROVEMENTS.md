@@ -34,12 +34,15 @@ version `0.11.0`.
     sealed (`pub(crate)`). Custom updates (Puffin deletion vectors, position deletes, and lineage-preserving
     snapshot rewrites) built by `SnapshotBuilder` cannot be committed through `Catalog::update_table`.
   - Instead, `SnapshotBuilder` emits raw `TableChange` records (`requirements` and `updates`).
-  - Committing these changes requires an implementation of `TableCommitter`:
+  - `TableCommitter` is sealed. Callers pass `Arc<dyn TableCommitter>` from a committer in this
+    crate. Wrap one with `InterceptingCommitter` to observe a commit or inject a fault.
+  - Supported committers today:
     - **`RestCommitter`** (feature `rest-multi-commit`): Sends atomic multi-table commit requests to
       `POST /v1/{prefix}/transactions/commit`.
     - **`CatalogSwapCommitter`**: Generic pointer-swap committer using `drop_table` followed by
       `register_table` under a local mutex. Suitable **only for single-writer tests**; unsafe for
       multi-process production environments.
+  - Native Postgres, Glue, and Hive Metastore committers will be implemented in this crate.
 
 ---
 
@@ -99,7 +102,7 @@ across the base table and its index tables without requiring a REST catalog.
                                          |
                                          v
 +-----------------------------------------------------------------------------------+
-| PostgresCommitter (impl TableCommitter)                                           |
+| PostgresCommitter (in-crate TableCommitter)                                       |
 | 1. Stage: apply_change() and write metadata.json to FileIO (S3/FS) for each table |
 | 2. Execute atomic SQL transaction against `iceberg_tables`:                       |
 |                                                                                   |
@@ -221,7 +224,7 @@ or [Apache Gravitino](https://gravitino.apache.org/)):
   multi-table commits over the Metastore.
 
 #### Strategy B: Local Thrift Committer (`HmsCommitter`)
-If direct Hive Metastore writes are mandatory without a REST proxy, a custom committer must be implemented:
+If direct Hive Metastore writes are mandatory without a REST proxy, this crate must add an in-crate `HmsCommitter`:
 1. Connect via Thrift to HMS (`hive_metastore` RPCs).
 2. Concurrency Control:
    - Hive Metastore does not support atomic CAS on table parameter updates.
@@ -249,7 +252,7 @@ If direct Hive Metastore writes are mandatory without a REST proxy, a custom com
 ### Phase 1: PostgreSQL Support (High Impact, High ROI)
 1. **Cargo Configuration**: Add `postgres-multi-commit` feature flag; pin `sqlx = { version = "0.8.1", features = ["postgres"] }`.
 2. **`PostgresCommitter`**:
-   - Implement `TableCommitter` with multi-table CAS inside a single SQL transaction.
+   - Add in-crate `PostgresCommitter` with multi-table CAS inside a single SQL transaction.
    - Return `ErrorKind::CatalogCommitConflicts` on 0 rows affected to leverage existing retry loop in `mutate.rs`.
 3. **Integration Tests**:
    - Add PostgreSQL service to `e2e/docker-compose.yml`.
@@ -258,7 +261,7 @@ If direct Hive Metastore writes are mandatory without a REST proxy, a custom com
 ### Phase 2: AWS Glue Support
 1. **Cargo Configuration**: Add `catalog-glue` feature flag wrapping `aws-sdk-glue = "1.85"` and `iceberg-catalog-glue = "0.11.0"`.
 2. **`GlueCommitter`**:
-   - Implement `TableCommitter` using `UpdateTable` with Glue `version_id`.
+   - Add in-crate `GlueCommitter` using `UpdateTable` with Glue `version_id`.
    - Map `ConcurrentModificationException` to `ErrorKind::CatalogCommitConflicts`.
 3. **Integration Tests**:
    - Test against LocalStack with mocked Glue and S3 endpoints.

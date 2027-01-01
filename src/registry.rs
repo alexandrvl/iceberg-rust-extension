@@ -124,6 +124,10 @@ pub struct IndexDefinition {
 
 impl IndexDefinition {
     /// Identifier of the index table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stored namespace is not a valid Iceberg namespace.
     pub fn index_ident(&self) -> Result<TableIdent> {
         Ok(TableIdent::new(
             NamespaceIdent::from_vec(self.index_namespace.clone())?,
@@ -137,6 +141,10 @@ impl IndexDefinition {
     }
 
     /// Serialize to the property value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the definition cannot be serialized as JSON.
     pub fn to_property_value(&self) -> Result<String> {
         serde_json::to_string(self).map_err(ext("serialize index definition"))
     }
@@ -152,6 +160,10 @@ impl IndexDefinition {
     }
 
     /// Parse a property value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the JSON is invalid or the definition version is unsupported.
     pub fn from_property_value(value: &str) -> Result<Self> {
         let def: Self = serde_json::from_str(value).map_err(ext("parse index definition"))?;
         match def.version {
@@ -174,6 +186,11 @@ pub fn property_key(name: &str) -> String {
 }
 
 /// Index name used for optimizer-created indexes (`auto_<column>`).
+///
+/// # Errors
+///
+/// Returns an error when the generated name is not `[A-Za-z0-9_]+`.
+#[cfg(feature = "server")]
 pub fn auto_index_name(column: &str) -> Result<String> {
     let name = format!("auto_{column}");
     validate_index_name(&name)?;
@@ -181,6 +198,10 @@ pub fn auto_index_name(column: &str) -> Result<String> {
 }
 
 /// Validate an index name: `[a-zA-Z0-9_]+`.
+///
+/// # Errors
+///
+/// Returns an error when `name` is empty or contains a character outside `[A-Za-z0-9_]`.
 pub fn validate_index_name(name: &str) -> Result<()> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(invalid(format!("invalid index name {name:?}, expected [A-Za-z0-9_]+")));
@@ -189,6 +210,10 @@ pub fn validate_index_name(name: &str) -> Result<()> {
 }
 
 /// All index definitions of a base table, keyed by name.
+///
+/// # Errors
+///
+/// Returns an error when a stored definition is invalid.
 pub fn list_indexes(metadata: &TableMetadata) -> Result<BTreeMap<String, IndexDefinition>> {
     metadata
         .properties()
@@ -199,6 +224,10 @@ pub fn list_indexes(metadata: &TableMetadata) -> Result<BTreeMap<String, IndexDe
 }
 
 /// Find an index by name.
+///
+/// # Errors
+///
+/// Returns an error when the stored definition is invalid.
 pub fn get_index(metadata: &TableMetadata, name: &str) -> Result<Option<IndexDefinition>> {
     metadata
         .properties()
@@ -209,13 +238,12 @@ pub fn get_index(metadata: &TableMetadata, name: &str) -> Result<Option<IndexDef
 
 /// Find an **active** index on the given column (first by name order). Shadow and
 /// disabled definitions are skipped so lookups fall back to a scan.
+///
+/// # Errors
+///
+/// Returns an error when a stored definition is invalid.
 pub fn find_index_for_column(metadata: &TableMetadata, column: &str) -> Result<Option<IndexDefinition>> {
     Ok(list_indexes(metadata)?.into_values().find(|d| d.column == column && d.planner_visible()))
-}
-
-/// Any definition on `column`, including shadow/disabled (ops and the optimizer).
-pub fn find_index_for_column_any(metadata: &TableMetadata, column: &str) -> Result<Option<IndexDefinition>> {
-    Ok(list_indexes(metadata)?.into_values().find(|d| d.column == column))
 }
 
 #[cfg(test)]

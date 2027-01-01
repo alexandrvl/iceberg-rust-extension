@@ -24,8 +24,8 @@ use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator,
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
-use iceberg_index_ext::commit::CatalogSwapCommitter;
 use iceberg_index_ext::server::{AppState, ProcessRole, ServerConfig, expire_once, optimize_once, router};
+use iceberg_index_ext::{CatalogSwapCommitter, CommitInterceptor, InterceptingCommitter, TableChange, TableCommitter};
 use iceberg_index_ext::{CreateIndexOptions, IndexManager, IndexOrigin, IndexUse};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use serde_json::{Value, json};
@@ -128,11 +128,7 @@ tables:
 }
 
 fn app(env: &Env) -> axum::Router {
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        config(),
-    ));
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())), config()).unwrap());
     router(state)
 }
 
@@ -469,7 +465,7 @@ tables:
     assert_eq!(status, StatusCode::OK, "{body}");
 
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_explicit").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), "idx_explicit").unwrap().unwrap();
     let idx_table = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let props = idx_table.metadata().properties();
     assert_eq!(props.get("write.parquet.page-size-bytes").map(|s| s.as_str()), Some("65536"));
@@ -493,7 +489,7 @@ tables:
     assert_eq!(status, StatusCode::OK, "{body}");
 
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_fallback").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), "idx_fallback").unwrap().unwrap();
     let idx_table = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let props = idx_table.metadata().properties();
     assert_eq!(props.get("write.parquet.page-size-bytes").map(|s| s.as_str()), Some("131072"));
@@ -656,11 +652,7 @@ tables:
 }
 
 fn shared_app(env: &Env, cfg: ServerConfig) -> axum::Router {
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        cfg,
-    ));
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())), cfg).unwrap());
     router(state)
 }
 
@@ -807,9 +799,12 @@ fn is_index_compaction(changes: &[iceberg_index_ext::TableChange]) -> bool {
     })
 }
 
+fn hooked(catalog: Arc<dyn Catalog>, hook: impl CommitInterceptor + 'static) -> Arc<dyn TableCommitter> {
+    Arc::new(InterceptingCommitter::new(Arc::new(CatalogSwapCommitter::new(catalog)), Arc::new(hook)))
+}
+
 /// Blocks data-compaction commits until `gate` is set. Other commits pass through.
 struct HoldDataCommitter {
-    inner: CatalogSwapCommitter,
     gate: tokio::sync::watch::Receiver<bool>,
     inflight: tokio::sync::watch::Sender<usize>,
     inflight_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -823,10 +818,10 @@ impl std::fmt::Debug for HoldDataCommitter {
 }
 
 #[async_trait::async_trait]
-impl iceberg_index_ext::TableCommitter for HoldDataCommitter {
-    async fn commit(&self, changes: Vec<iceberg_index_ext::TableChange>) -> iceberg::Result<()> {
-        if !is_data_compaction(&changes) {
-            return self.inner.commit(changes).await;
+impl CommitInterceptor for HoldDataCommitter {
+    async fn before_commit(&self, changes: &[TableChange]) -> iceberg::Result<()> {
+        if !is_data_compaction(changes) {
+            return Ok(());
         }
         use std::sync::atomic::Ordering;
         self.started.fetch_add(1, Ordering::SeqCst);
@@ -838,20 +833,21 @@ impl iceberg_index_ext::TableCommitter for HoldDataCommitter {
                 break;
             }
         }
-        let result = self.inner.commit(changes).await;
-        let now = self.inflight_count.fetch_sub(1, Ordering::SeqCst) - 1;
-        self.inflight.send(now).ok();
-        result
+        Ok(())
     }
 
-    fn atomic_multi_table(&self) -> bool {
-        self.inner.atomic_multi_table()
+    async fn after_commit(&self, changes: &[TableChange], result: iceberg::Result<()>) -> iceberg::Result<()> {
+        if is_data_compaction(changes) {
+            use std::sync::atomic::Ordering;
+            let now = self.inflight_count.fetch_sub(1, Ordering::SeqCst) - 1;
+            self.inflight.send(now).ok();
+        }
+        result
     }
 }
 
 /// Blocks index-compaction commits until `gate` is set. Other commits pass through.
 struct HoldCommitter {
-    inner: CatalogSwapCommitter,
     gate: tokio::sync::watch::Receiver<bool>,
     inflight: tokio::sync::watch::Sender<usize>,
     inflight_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -865,10 +861,10 @@ impl std::fmt::Debug for HoldCommitter {
 }
 
 #[async_trait::async_trait]
-impl iceberg_index_ext::TableCommitter for HoldCommitter {
-    async fn commit(&self, changes: Vec<iceberg_index_ext::TableChange>) -> iceberg::Result<()> {
-        if !is_index_compaction(&changes) {
-            return self.inner.commit(changes).await;
+impl CommitInterceptor for HoldCommitter {
+    async fn before_commit(&self, changes: &[TableChange]) -> iceberg::Result<()> {
+        if !is_index_compaction(changes) {
+            return Ok(());
         }
         use std::sync::atomic::Ordering;
         self.started.fetch_add(1, Ordering::SeqCst);
@@ -880,21 +876,23 @@ impl iceberg_index_ext::TableCommitter for HoldCommitter {
                 break;
             }
         }
-        let result = self.inner.commit(changes).await;
-        let now = self.inflight_count.fetch_sub(1, Ordering::SeqCst) - 1;
-        self.inflight.send(now).ok();
-        result
+        Ok(())
     }
 
-    fn atomic_multi_table(&self) -> bool {
-        self.inner.atomic_multi_table()
+    async fn after_commit(&self, changes: &[TableChange], result: iceberg::Result<()>) -> iceberg::Result<()> {
+        if is_index_compaction(changes) {
+            use std::sync::atomic::Ordering;
+            let now = self.inflight_count.fetch_sub(1, Ordering::SeqCst) - 1;
+            self.inflight.send(now).ok();
+        }
+        result
     }
 }
 
 async fn index_files_per_bucket(env: &Env) -> Vec<usize> {
     use iceberg::spec::{Literal, PrimitiveLiteral};
     let table = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_id").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(table.metadata(), "idx_id").unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let tasks: Vec<iceberg::scan::FileScanTask> = idx.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
     let mut counts: HashMap<i32, std::collections::HashSet<String>> = HashMap::new();
@@ -950,7 +948,6 @@ async fn background_compaction_is_one_at_a_time() {
     let (inflight_tx, inflight_rx) = tokio::sync::watch::channel(0usize);
     let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let committer = HoldCommitter {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         gate: gate_rx,
         inflight: inflight_tx,
         inflight_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -958,12 +955,12 @@ async fn background_compaction_is_one_at_a_time() {
     };
     let state = Arc::new(AppState::new(
         env.catalog.clone(),
-        Arc::new(committer),
+        hooked(env.catalog.clone(), committer),
         config_with(
             "",
             "write_mode: merge_on_read\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
         ),
-    ));
+    ).unwrap());
     let app = router(state);
     let mut inflight = inflight_rx;
 
@@ -1070,11 +1067,7 @@ async fn optimizer_compacts_mor_deletes(version: FormatVersion) {
         )
         .await
         .unwrap();
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        optimize_cfg(),
-    ));
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())), optimize_cfg()).unwrap());
     let app = router(Arc::clone(&state));
     for id in 0..12 {
         let body = post(&app, json!({"records":[{"id":id,"email":format!("u{id}@example.com"),"amount":id * 10 + 1}]})).await;
@@ -1151,13 +1144,12 @@ async fn optimizer_holds_write_mutex() {
     let (inflight_tx, inflight_rx) = tokio::sync::watch::channel(0usize);
     let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let committer = HoldDataCommitter {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         gate: gate_rx,
         inflight: inflight_tx,
         inflight_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         started: Arc::clone(&started),
     };
-    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(committer), optimize_cfg()));
+    let state = Arc::new(AppState::new(env.catalog.clone(), hooked(env.catalog.clone(), committer), optimize_cfg()).unwrap());
     let app = router(Arc::clone(&state));
     for id in 0..6 {
         post(&app, json!({"records":[{"id":id,"email":"n@example.com","amount":id}]})).await;
@@ -1191,7 +1183,6 @@ async fn optimizer_holds_write_mutex() {
 
 /// Blocks every catalog commit until `gate` is set.
 struct HoldAllCommitter {
-    inner: CatalogSwapCommitter,
     gate: tokio::sync::watch::Receiver<bool>,
     inflight: tokio::sync::watch::Sender<usize>,
     inflight_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -1204,8 +1195,8 @@ impl std::fmt::Debug for HoldAllCommitter {
 }
 
 #[async_trait::async_trait]
-impl iceberg_index_ext::TableCommitter for HoldAllCommitter {
-    async fn commit(&self, changes: Vec<iceberg_index_ext::TableChange>) -> iceberg::Result<()> {
+impl CommitInterceptor for HoldAllCommitter {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
         use std::sync::atomic::Ordering;
         let now = self.inflight_count.fetch_add(1, Ordering::SeqCst) + 1;
         self.inflight.send(now).ok();
@@ -1215,14 +1206,14 @@ impl iceberg_index_ext::TableCommitter for HoldAllCommitter {
                 break;
             }
         }
-        let result = self.inner.commit(changes).await;
+        Ok(())
+    }
+
+    async fn after_commit(&self, _changes: &[TableChange], result: iceberg::Result<()>) -> iceberg::Result<()> {
+        use std::sync::atomic::Ordering;
         let now = self.inflight_count.fetch_sub(1, Ordering::SeqCst) - 1;
         self.inflight.send(now).ok();
         result
-    }
-
-    fn atomic_multi_table(&self) -> bool {
-        self.inner.atomic_multi_table()
     }
 }
 
@@ -1237,12 +1228,11 @@ async fn optimizer_skip_does_not_hold_write_mutex() {
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
     let (inflight_tx, inflight_rx) = tokio::sync::watch::channel(0usize);
     let committer = HoldAllCommitter {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         gate: gate_rx,
         inflight: inflight_tx,
         inflight_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
-    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(committer), optimize_cfg()));
+    let state = Arc::new(AppState::new(env.catalog.clone(), hooked(env.catalog.clone(), committer), optimize_cfg()).unwrap());
     let app = router(Arc::clone(&state));
     let write = tokio::spawn({
         let app = app.clone();
@@ -1278,11 +1268,7 @@ async fn expire_once_drops_old_snapshots() {
         "optimize:\n    enabled: false\n    expire_max_age_ms: 0\n    expire_retain_last: 1",
         "write_mode: append\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
     );
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        cfg,
-    ));
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())), cfg).unwrap());
     expire_once(&state, &env.ident).await.unwrap();
     let after = snapshots(&env).await;
     assert_eq!(after, 1, "before={before} after={after}");
@@ -1304,11 +1290,7 @@ async fn optimize_once_expires_when_snapshot_count_is_high() {
         "optimize:\n    enabled: true\n    cooldown_ms: 0\n    interval_ms: 60000\n    min_files_with_deletes: 99\n    min_delete_files: 99\n    max_files_per_pass: 8\n    small_file_bytes: 0\n    layout_scan_rate: 0.0\n    expire_max_age_ms: 0\n    expire_retain_last: 1",
         "write_mode: append\n    allow_mode_override: false\n    primary_key: [\"id\"]\n    read_tokens: [\"read-token\"]\n    write_tokens: [\"write-token\"]",
     );
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        cfg,
-    ));
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())), cfg).unwrap());
     optimize_once(&state, &env.ident).await.unwrap();
     let after = snapshots(&env).await;
     assert_eq!(after, 1, "before={before} after={after}");
@@ -1338,7 +1320,7 @@ async fn query_email(app: &axum::Router, email: &str) -> Value {
 
 async fn load_index(env: &Env, name: &str) -> iceberg_index_ext::IndexDefinition {
     let table = env.catalog.load_table(&env.ident).await.unwrap();
-    iceberg_index_ext::registry::get_index(table.metadata(), name).unwrap().unwrap()
+    iceberg_index_ext::get_index(table.metadata(), name).unwrap().unwrap()
 }
 
 #[tokio::test]
@@ -1350,11 +1332,7 @@ async fn auto_index_from_query_history() {
         .await
         .unwrap();
     let cfg = auto_index_cfg("promote_factor: 0.0");
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        cfg,
-    ));
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())), cfg).unwrap());
     let app = router(Arc::clone(&state));
     for i in 0..8 {
         let body = query_email(&app, &format!("user{i}@example.com")).await;
@@ -1393,11 +1371,7 @@ async fn disable_when_index_path_slower() {
     .await
     .unwrap();
     let cfg = auto_index_cfg("promote_factor: 1000.0");
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        cfg,
-    ));
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())), cfg).unwrap());
     let app = router(Arc::clone(&state));
     for i in 0..8 {
         query_email(&app, &format!("user{i}@example.com")).await;
@@ -1427,11 +1401,7 @@ async fn pk_index_never_auto_disabled() {
         .await
         .unwrap();
     let cfg = auto_index_cfg("promote_factor: 1000.0");
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        cfg,
-    ));
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())), cfg).unwrap());
     let app = router(Arc::clone(&state));
     for i in 0..8 {
         let (status, body) = call_on(
@@ -1569,11 +1539,14 @@ async fn optimizer_refreshes_on_catchup_without_compaction() {
         .unwrap();
     append_foreign(&env, &[9]).await;
 
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        refresh_cfg(true, 32),
-    ));
+    let state = Arc::new(
+        AppState::new(
+            env.catalog.clone(),
+            Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+            refresh_cfg(true, 32),
+        )
+        .unwrap(),
+    );
     let app = router(Arc::clone(&state));
     assert!(query_catchup(&app, 9).await > 0);
     let action = optimize_once(&state, &env.ident).await.unwrap();
@@ -1599,11 +1572,14 @@ async fn optimizer_refreshes_on_catchup_without_compaction() {
     for id in 10..13 {
         append_foreign(&lagged, &[id]).await;
     }
-    let state = Arc::new(AppState::new(
-        lagged.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(lagged.catalog.clone())),
-        refresh_cfg(true, 2),
-    ));
+    let state = Arc::new(
+        AppState::new(
+            lagged.catalog.clone(),
+            Arc::new(CatalogSwapCommitter::new(lagged.catalog.clone())),
+            refresh_cfg(true, 2),
+        )
+        .unwrap(),
+    );
     let app = router(Arc::clone(&state));
     assert!(query_catchup(&app, 12).await > 0);
     let action = optimize_once(&state, &lagged.ident).await.unwrap();
@@ -1630,11 +1606,7 @@ async fn optimizer_refreshes_on_catchup_without_compaction() {
     let mut cfg = refresh_cfg(true, 32);
     cfg.apply_optimize_env();
     cfg.server.optimize.enabled = false;
-    let state = Arc::new(AppState::new(
-        idle.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(idle.catalog.clone())),
-        cfg,
-    ));
+    let state = Arc::new(AppState::new(idle.catalog.clone(), Arc::new(CatalogSwapCommitter::new(idle.catalog.clone())), cfg).unwrap());
     let app = router(Arc::clone(&state));
     assert!(query_catchup(&app, 4).await > 0);
     optimize_once(&state, &idle.ident).await.unwrap();
@@ -1704,11 +1676,7 @@ async fn concurrent_mow_writes_serialize_rebase_under_locking_committer() {
         .create_index(&env.ident, "idx_id", "id", Default::default())
         .await
         .unwrap();
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        cfg,
-    ));
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())), cfg).unwrap());
     let app = router(state);
 
     // Four concurrent MergeOnWrite requests bypass WriteGroups, plan in parallel against the
@@ -1788,7 +1756,7 @@ tables:
   "ns.orders":
     write_mode: append
 "#;
-    let cfg: ServerConfig = serde_yaml::from_str(yaml).unwrap();
+    let cfg: ServerConfig = serde_saphyr::from_str(yaml).unwrap();
     let lister = cfg.catalog.storage.build_s3_lister("s3://my-bucket/warehouse/ns/orders").unwrap();
     let err = lister.list("s3://other-bucket/path").await.unwrap_err();
     assert!(err.to_string().contains("does not match lister bucket"));
@@ -1796,7 +1764,6 @@ tables:
 
 /// Counts catalog submissions. `release` starts false to hold the response after submission.
 struct GatedCommitter {
-    inner: CatalogSwapCommitter,
     events: Arc<Mutex<Vec<CommitLog>>>,
     release: watch::Receiver<bool>,
     submitted: watch::Sender<usize>,
@@ -1815,8 +1782,8 @@ impl std::fmt::Debug for GatedCommitter {
 }
 
 #[async_trait::async_trait]
-impl iceberg_index_ext::TableCommitter for GatedCommitter {
-    async fn commit(&self, changes: Vec<iceberg_index_ext::TableChange>) -> iceberg::Result<()> {
+impl CommitInterceptor for GatedCommitter {
+    async fn before_commit(&self, changes: &[TableChange]) -> iceberg::Result<()> {
         let tables = changes.iter().map(|change| ident_key(&change.ident)).collect();
         self.events.lock().unwrap().push(CommitLog { tables });
         let now = self.submitted_count.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1827,11 +1794,7 @@ impl iceberg_index_ext::TableCommitter for GatedCommitter {
                 break;
             }
         }
-        self.inner.commit(changes).await
-    }
-
-    fn atomic_multi_table(&self) -> bool {
-        self.inner.atomic_multi_table()
+        Ok(())
     }
 }
 
@@ -1959,13 +1922,12 @@ fn gated_app(
     let events = Arc::new(Mutex::new(Vec::new()));
     let (submitted_tx, submitted_rx) = watch::channel(0usize);
     let committer = GatedCommitter {
-        inner: CatalogSwapCommitter::new(catalog.clone()),
         events: Arc::clone(&events),
         release,
         submitted: submitted_tx,
         submitted_count: Arc::new(AtomicUsize::new(0)),
     };
-    let state = Arc::new(AppState::new(catalog, Arc::new(committer), cfg));
+    let state = Arc::new(AppState::new(catalog.clone(), hooked(catalog, committer), cfg).unwrap());
     (router(state), events, submitted_rx)
 }
 
@@ -2533,7 +2495,7 @@ async fn strict_off_appends_do_not_share_a_snapshot() {
 }
 
 fn shared_app_catalog(catalog: &Arc<dyn Catalog>, cfg: ServerConfig) -> axum::Router {
-    let state = Arc::new(AppState::new(catalog.clone(), Arc::new(CatalogSwapCommitter::new(catalog.clone())), cfg));
+    let state = Arc::new(AppState::new(catalog.clone(), Arc::new(CatalogSwapCommitter::new(catalog.clone())), cfg).unwrap());
     router(state)
 }
 
@@ -2704,11 +2666,7 @@ async fn maintainer_rewrites_a_long_manifest_list_without_compacting() {
     cfg.server.optimize.backoff_conflicts = 99;
     cfg.server.optimize.cooldown_ms = 0;
     cfg.apply_role(ProcessRole::Maintain);
-    let state = Arc::new(AppState::new(
-        env.catalog.clone(),
-        Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
-        cfg,
-    ));
+    let state = Arc::new(AppState::new(env.catalog.clone(), Arc::new(CatalogSwapCommitter::new(env.catalog.clone())), cfg).unwrap());
     let app = router(Arc::clone(&state));
 
     let table = env.catalog.load_table(&env.ident).await.unwrap();
@@ -2746,4 +2704,11 @@ async fn maintainer_rewrites_a_long_manifest_list_without_compacting() {
         text.contains("iceberg_index_table_open_partition{partition=\"table\",table=\"ns.orders\"} 1"),
         "{text}"
     );
+}
+
+#[test]
+fn memory_catalog_yaml_parses() {
+    let cfg = config();
+    assert_eq!(cfg.server.listen, "127.0.0.1:8080");
+    assert_eq!(cfg.catalog.kind, iceberg_index_ext::CatalogKind::Rest);
 }

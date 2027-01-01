@@ -48,10 +48,6 @@ const PUFFIN_HEADER_LEN: i64 = 4;
 /// Parent deletion vectors (and leftover v2 position-delete files) fetched at once.
 pub const PARENT_DV_FETCH_CONCURRENCY: usize = 16;
 
-pub async fn write_deletes(table: &Table, files: Vec<FileDeletes>) -> Result<DeleteWrite> {
-    write_deletes_cached(table, files, &DvCache::with_budget(0), None).await
-}
-
 pub(crate) async fn write_deletes_cached(table: &Table, files: Vec<FileDeletes>, cache: &DvCache, scratch_bytes: Option<u64>) -> Result<DeleteWrite> {
     let files: Vec<FileDeletes> = files.into_iter().filter(|f| !f.positions.is_empty()).collect();
     if files.is_empty() {

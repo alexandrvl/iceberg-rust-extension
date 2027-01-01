@@ -5,7 +5,6 @@
 mod config;
 mod encode;
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
@@ -30,7 +29,7 @@ use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::commit::TableCommitter;
-use crate::error::unexpected;
+use crate::error::{mutex_lock, unexpected};
 use crate::mutate::WriteMode;
 use crate::runtime::WRITE_MODE_OVERRIDE;
 use crate::sql::IndexedSession;
@@ -113,10 +112,13 @@ impl PgSession {
         }
         if let Some(change) = parse_write_mode_set(sql) {
             return vec![match change {
-                Ok(mode) => {
-                    *self.write_mode.lock().unwrap() = mode;
-                    Response::Execution(Tag::new("SET"))
-                }
+                Ok(mode) => match mutex_lock(&self.write_mode, "write mode") {
+                    Ok(mut slot) => {
+                        *slot = mode;
+                        Response::Execution(Tag::new("SET"))
+                    }
+                    Err(err) => Response::Error(Box::new(error_info("XX000", err.to_string()))),
+                },
                 Err(message) => Response::Error(Box::new(error_info("22023", message))),
             }];
         }
@@ -147,7 +149,10 @@ impl PgSession {
     }
 
     async fn refresh_statement(&self, sql: &str) -> Response {
-        let role = *self.role.lock().unwrap();
+        let role = match mutex_lock(&self.role, "session role") {
+            Ok(role) => *role,
+            Err(err) => return Response::Error(Box::new(error_info("XX000", err.to_string()))),
+        };
         if role.is_none() {
             return Response::Error(Box::new(error_info("28000", "not authenticated")));
         }
@@ -167,7 +172,7 @@ impl PgSession {
             Statement::Rollback { .. } => return Ok(Response::TransactionEnd(Tag::new("ROLLBACK"))),
             _ => {}
         }
-        let role = *self.role.lock().unwrap();
+        let role = *mutex_lock(&self.role, "session role").map_err(|e| Box::new(error_info("XX000", e.to_string())))?;
         if role.is_none() {
             return Err(Box::new(error_info("28000", "not authenticated")));
         }
@@ -189,7 +194,7 @@ impl PgSession {
     }
 
     async fn collect_sql(&self, sql: &str) -> std::result::Result<(ArrowSchemaRef, Vec<RecordBatch>), DataFusionError> {
-        let mode = *self.write_mode.lock().unwrap();
+        let mode = *mutex_lock(&self.write_mode, "write mode").map_err(|e| DataFusionError::External(Box::new(e)))?;
         let run = async {
             let df = self.session.sql(sql).await?;
             let schema = Arc::new(df.schema().as_arrow().clone());
@@ -203,7 +208,10 @@ impl PgSession {
     }
 
     fn show_write_mode(&self) -> Response {
-        let mode = self.write_mode.lock().unwrap();
+        let mode = match mutex_lock(&self.write_mode, "write mode") {
+            Ok(mode) => mode,
+            Err(err) => return Response::Error(Box::new(error_info("XX000", err.to_string()))),
+        };
         let text = match *mode {
             Some(WriteMode::Append) => "append",
             Some(WriteMode::MergeOnRead) => "merge_on_read",
@@ -215,15 +223,17 @@ impl PgSession {
             arrow_schema::DataType::Utf8,
             false,
         )]));
-        let batch = RecordBatch::try_new(
+        let batch = match RecordBatch::try_new(
             Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
                 "iceberg.write_mode",
                 arrow_schema::DataType::Utf8,
                 false,
             )])),
             vec![Arc::new(arrow_array::StringArray::from(vec![text]))],
-        )
-        .expect("write mode row");
+        ) {
+            Ok(batch) => batch,
+            Err(err) => return Response::Error(Box::new(error_info("XX000", err.to_string()))),
+        };
         let rows = encode_rows(&encoded, &[batch]).unwrap_or_default();
         Response::Query(QueryResponse::new(encoded.fields, futures::stream::iter(rows.into_iter().map(Ok))))
     }
@@ -270,7 +280,7 @@ impl StartupHandler for PgSession {
                 let user = client.metadata().get("user").cloned().unwrap_or_default();
                 match self.authenticate(pwd.password.as_bytes()) {
                     Some(role) => {
-                        *self.role.lock().unwrap() = Some(role);
+                        *mutex_lock(&self.role, "session role").map_err(|e| PgWireError::ApiError(Box::new(e)))? = Some(role);
                         finish_authentication(client, &self.parameters).await?;
                     }
                     None => return Err(PgWireError::InvalidPassword(user)),
@@ -457,11 +467,6 @@ async fn drive_connection(tcp: TcpStream, session: Arc<PgSession>) -> std::io::R
         }
     }
     Ok(())
-}
-
-/// Address the listener accepted, for logs and tests.
-pub fn local_addr(listener: &TcpListener) -> std::io::Result<SocketAddr> {
-    listener.local_addr()
 }
 
 fn error_info(code: &str, message: impl Into<String>) -> ErrorInfo {

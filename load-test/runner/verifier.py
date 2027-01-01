@@ -176,6 +176,7 @@ class TestVerifier:
         dynamic_indexes: bool = False,
         wait_sec: float = 0.0,
         sample_keys: Optional[List[str]] = None,
+        expected_indexes: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         deadline = time.time() + max(0.0, wait_sec)
         last: Dict[str, Any] = {"pass": False, "indexes": []}
@@ -188,7 +189,7 @@ class TestVerifier:
         while True:
             last = await self._list_indexes(session)
             indexes = last.get("indexes") or []
-            last["pass"] = self._indexes_healthy(indexes, dynamic_indexes)
+            last["pass"] = self._indexes_healthy(indexes, dynamic_indexes, expected_indexes)
             if last["pass"] or time.time() >= deadline:
                 return last
             names = [idx.get("name") for idx in indexes]
@@ -225,7 +226,11 @@ class TestVerifier:
         await asyncio.gather(*[one(k) for k in chosen])
 
     @staticmethod
-    def _indexes_healthy(indexes: List[Any], dynamic_indexes: bool) -> bool:
+    def _indexes_healthy(
+        indexes: List[Any],
+        dynamic_indexes: bool,
+        expected_indexes: Optional[List[str]] = None,
+    ) -> bool:
         if not indexes or not all(idx.get("synced") is True for idx in indexes):
             return False
         names = {idx.get("name") for idx in indexes}
@@ -235,6 +240,9 @@ class TestVerifier:
             return "idx_surrogate_key" in names and any(
                 idx.get("origin") == "auto" and idx.get("column") == "interval_id" for idx in indexes
             )
+        expected = [name for name in (expected_indexes or []) if name]
+        if expected:
+            return all(name in names for name in expected)
         return "idx_surrogate_key" in names and "idx_interval_id" in names
 
     def _connect(self):
@@ -270,6 +278,7 @@ class TestVerifier:
         sample_records: Dict[str, Dict[str, Any]],
         dynamic_indexes: bool = False,
         max_samples: int = 200,
+        expected_indexes: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Run the soak checks and print one table.
 
@@ -285,6 +294,7 @@ class TestVerifier:
             dynamic_indexes=dynamic_indexes,
             wait_sec=wait_sec,
             sample_keys=list(sample_records.keys()),
+            expected_indexes=expected_indexes,
         )
         invariants = self.run_trino_invariants(expected_metrics)
         cross = await self.cross_validate_lookups(session, sample_records, max_samples=max_samples)

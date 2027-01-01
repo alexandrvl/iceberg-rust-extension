@@ -69,6 +69,7 @@ pub fn classify_write_failure(err: &Error) -> Option<WriteFailure> {
     None
 }
 
+#[cfg(any(test, feature = "pg"))]
 pub fn classify_failure_text(message: &str) -> Option<WriteFailure> {
     // An uncertain commit can still say "commit conflict". That is not a retryable 409.
     if message.contains(COMMIT_STATE_UNKNOWN) || message.contains("commit_unknown") {
@@ -79,6 +80,7 @@ pub fn classify_failure_text(message: &str) -> Option<WriteFailure> {
 
 /// Text a client sees. Uncertain commits name `commit_unknown` so a frontend that only
 /// has the message does not classify them as a definite conflict.
+#[cfg(any(test, feature = "datafusion-sql"))]
 pub fn client_message(err: &Error) -> String {
     let text = err.to_string();
     if classify_write_failure(err) == Some(WriteFailure::CommitUnknown) && !text.contains("commit_unknown") {

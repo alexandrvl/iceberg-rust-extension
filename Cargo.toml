@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Zero-fork secondary indexes for apache/iceberg-rust stored as separate Iceberg tables"
-license = "Apache-2.0"
+license = "MIT"
+repository = "https://github.com/alexandrvl/iceberg-rust-extension"
+readme = "README.md"
+keywords = ["iceberg", "index", "parquet", "datafusion"]
+categories = ["database"]
 
 [features]
 default = ["index-core"]
@@ -24,14 +28,14 @@ server = [
     "dep:axum",
     "dep:tower",
     "dep:tower-http",
-    "dep:serde_yaml",
+    "dep:serde-saphyr",
     "dep:tracing",
     "dep:tracing-subscriber",
     "dep:arrow-json",
     "dep:prometheus",
 ]
 # PostgreSQL wire frontend. Separate from `server` so the HTTP binary stays free of DataFusion.
-pg = ["catalog-io", "datafusion-sql", "dep:pgwire", "dep:serde_yaml", "dep:tracing", "dep:tracing-subscriber"]
+pg = ["catalog-io", "datafusion-sql", "dep:pgwire", "dep:serde-saphyr", "dep:tracing", "dep:tracing-subscriber"]
 
 [dependencies]
 iceberg = "0.11.0"
@@ -47,7 +51,6 @@ parquet = { version = "58.4", features = ["arrow", "async"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal"] }
 
@@ -59,7 +62,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 axum = { version = "0.8", optional = true }
 tower = { version = "0.5", optional = true }
 tower-http = { version = "0.6", optional = true, features = ["timeout", "limit", "trace"] }
-serde_yaml = { version = "0.9", optional = true }
+serde-saphyr = { version = "3.2", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
 arrow-json = { version = "58.4", optional = true }
@@ -97,3 +100,18 @@ tokio-postgres = "0.7"
 axum = { version = "0.8" }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = [
+    'cfg(feature, values("index-core", "datafusion-sql", "rest-multi-commit", "full", "opendal-s3", "catalog-io", "server", "pg"))',
+] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+todo = "deny"
+unimplemented = "deny"

@@ -1,10 +1,26 @@
 # iceberg-index-ext: design
 
+**Use a covering Iceberg index for point lookups. Leave sidecar flags off.** On the 1 Jan 2027
+Docker-host query soak, the covering index reached 29.06 queries per second with p95 latency
+806.7 ms. A scan without that index reached 4.04 qps, p95 3,712.2 ms. Sidecar index-data without
+the covering index reached 5.83 qps, p95 3,202.6 ms. The measured write and query tables are in
+[docs/load-test-results.md](load-test-results.md). This rerun used the current block-candidate
+sidecar format after the sidecar currency and range fixes. The earlier 30–31 Dec matrix used a
+format that stored matching row positions.
+
 `iceberg-index-ext` is a separate crate that adds three things to the published `apache/iceberg-rust`
 crates without forking them:
 - secondary indexes, each stored as its own Iceberg table
 - a DataFusion SQL layer
 - merge-on-read (MoR) point updates
+
+A covering index is a secondary Iceberg table. It stores the lookup key together with the extra
+columns a query needs, so a matching lookup can answer from the index without reading every
+base-table row. A sidecar is optional metadata written next to each Parquet data file. A block
+candidate is one slice of that data file: the sidecar stores the slice’s first and last row, its
+minimum and maximum key, and a bloom filter. A lookup that uses sidecars skips slices that cannot
+contain the key, then scans the remaining slices and re-checks each row. A query soak is a timed
+run of repeated queries after ingest has stopped.
 
 This document covers the design, the upstream facts it relies on, the architectural diagrams,
 where the solution delivers substantial performance benefits, and the implementation status.
@@ -18,10 +34,45 @@ the published `iceberg` and `iceberg-datafusion` crates and defines its own feat
 
 | Feature | Contents |
 |---|---|
-| `index-core` (default) | Indexes, lookups, point reads, DV and position-delete read/write, snapshot builder, mutations, maintenance, `CatalogSwapCommitter` |
+| `index-core` (default) | Indexes, lookups, point reads, DV and position-delete read/write, snapshot builder, mutations, maintenance, `CatalogSwapCommitter`, optional Parquet sidecars |
 | `datafusion-sql` | DataFusion catalog/table providers, `IndexedIcebergScanExec`, DML exec, `IndexedSession` |
 | `rest-multi-commit` | `RestCommitter` for `POST /v1/{prefix}/transactions/commit` |
-| `full` | All of the above |
+| `opendal-s3` | S3 / OpenDAL storage helpers used by orphan listing |
+| `catalog-io` | Memory or REST catalog plus `RestCommitter`; shared by the HTTP server and the Postgres frontend |
+| `server` | `iceberg-rest-server`: key lookup, full-row writes, index routes. Does not pull DataFusion |
+| `pg` | `iceberg-pg-server`: Postgres wire over `IndexedSession`. Separate from `server` |
+| `full` | `datafusion-sql` and `rest-multi-commit` |
+
+Each feature must compile on its own (`cargo check --locked --no-default-features --features <name>`). `index-core` builds with no other feature enabled. CI checks that matrix.
+
+### Hard rules
+
+These rules sit above local style. A change that breaks one of them is wrong even if the tests that exist still pass.
+
+1. **Zero fork.** Depend only on published crates: `iceberg = 0.11.0`, `iceberg-datafusion = 0.11.0`, arrow/parquet `58.4`, `datafusion = 54`. Do not patch or vendor iceberg. If an API is `pub(crate)` or private upstream, re-implement it locally (`src/deletes.rs`, `src/snapshot.rs`).
+2. **Version pins move together.** arrow/parquet must match what `iceberg` uses.
+3. **Correctness over speed.** An index lookup must return exactly the same rows as a full scan. Every behavior change needs a test that compares the indexed result with a plain scan. Sidecar probes use the same oracle.
+4. **No tombstones.** Index entries are immutable `(file_path, pos)` pointers. Dead entries are filtered at read time (live-file intersection plus deletes) and removed by compaction. Do not add `is_deleted` or sequence-number resolution.
+5. **Never apply a commit twice.** A commit that errored may still have landed. Check the `main` history for the snapshot id before re-planning, and keep REST `Idempotency-Key` reuse on 5xx/transport retries.
+6. **Sealed committers.** `TableCommitter` is sealed (`src/commit.rs`). Callers pass `Arc<dyn TableCommitter>` built from a committer in this crate, or wrap one with `InterceptingCommitter`. Downstream crates cannot implement the trait. Native Postgres, Glue, and Hive Metastore committers will be in-crate implementations.
+
+### Crate gates
+
+The crate is MIT-licensed (`Cargo.toml` `license = "MIT"`). MSRV is Rust 1.95, edition 2024. CI runs `cargo check --locked --all-features --all-targets` on 1.95.
+
+Quality gates that this repository actually runs:
+
+| Gate | What is enforced |
+|---|---|
+| Format | `cargo fmt --all -- --check`. `rustfmt.toml`: edition 2024, `max_width = 160`. |
+| Lints | `[lints.rust]`: `unsafe_code = "deny"`, `unused_must_use = "deny"`, `unexpected_cfgs` deny for the feature list above. `[lints.clippy]`: `undocumented_unsafe_blocks`, `todo`, and `unimplemented` denied. CI runs clippy `--locked -D warnings` on default features and on `--all-features`. |
+| Unsafe | The crate contains no `unsafe` blocks. A new `unsafe` block needs a `// SAFETY:` comment (`undocumented_unsafe_blocks`). |
+| Release | `[profile.release] overflow-checks = true`. |
+| Supply chain | `deny.toml` plus `cargo deny --all-features check` (advisories, bans, licenses, sources). Allowed licenses are the permissive set in that file. Sources are limited to crates.io. Duplicate crate versions warn. Yanked crates fail. |
+| Tests | `cargo test --locked --all-features` and `cargo test --locked --doc --all-features`. Core types (`IndexedQuery`, `IndexManager`, `RowMutator`, `Maintenance`, `CatalogRuntime`, `CatalogSwapCommitter`, `SidecarManager`, and the feature-gated committer / session types) are asserted `Send + Sync`. |
+| Visibility | The supported API is re-exported from `src/lib.rs`. Internal modules are `pub(crate)`. `sql`, `server`, and `pg` stay public because callers import those modules. |
+
+`missing_docs` and `clippy::unwrap_used` are not crate-level denies. Production code still prefers `?` and the helpers in `src/error.rs`.
 
 ### System Architecture Overview
 
@@ -114,6 +165,57 @@ The Iceberg spec has no secondary indexes. A separate table has several advantag
 Puffin sidecar blobs are a poor fit here. They are meant for small per-file statistics, not a large
 distributed key index.
 
+### Optional Parquet sidecars
+
+Sidecars are extra metadata about Parquet files, written next to those files. They do not rewrite
+the data files and they do not replace the Iceberg index tables above. Every flag defaults to off,
+so a table with no sidecar properties keeps the current lookup and write path.
+
+| Property | Default | What it stores |
+|---|---|---|
+| `ext.sidecar.index-data` | `false` | Per-file block candidates: first/last row, min, max, and a bloom for each block |
+| `ext.sidecar.xray` | `false` | X-ray maps stored per file. Layout routing treats a current X-ray as a leaf. |
+| `ext.sidecar.statistics` | `false` | Mergeable column sketches |
+| `ext.sidecar.block-bytes` | `262144` | Target compressed size of one index-data block |
+
+One sidecar file is written per data file as `<data-file>.sidecar`. The header stores a fingerprint
+(`file_size`, `row_count`), a stable 64-bit `file_id` hashed from the path, and the `block-bytes`
+used to build index data. A fingerprint or `file_id` mismatch, a schema or `type_tag` mismatch
+(including an `int` to `long` promotion), a corrupt sidecar, a sidecar larger than 64 MiB, an
+unsupported sidecar version, a missing `record_count`, or a sidecar that does not cover the
+probed column is ignored and the data file is scanned. Block row ranges are clamped to the
+file’s `record_count`. `SidecarManager::refresh` rebuilds when `block-bytes`, `file_id`, or the
+current schema no longer matches.
+
+**Index data.** Consecutive Parquet pages are grouped into blocks of about `block-bytes`. Each
+block is a candidate slice of the file. The sidecar stores that slice’s first and last row, the
+minimum and maximum encoded key in the slice, and a bloom filter. It does not store a list of
+row positions for every key. An equality lookup skips blocks whose min/max or bloom cannot
+contain the key, scans the remaining blocks, and re-checks each row against the key. Several
+predicates intersect or union at row level. When no Iceberg index is usable, a lookup probes
+these sidecars and scans any live file whose sidecar is missing or whose block scan cannot
+finish. Catch-up files with a current sidecar are probed instead of scanned. Sidecar format
+version 2 is this block-candidate layout. An older sidecar that stored row-position lists is
+treated as stale, so the lookup scans until refresh rewrites the sidecar.
+
+**X-rays.** Page `(first_row, row_count, offset, compressed_size)` is copied from the Parquet
+offset index. A file with no offset index stores the column-chunk range. `xray_ranges` can map
+`(column, rows)` to coalesced byte ranges for callers that ask. Lookups do not call `xray_ranges`
+and do not use those byte ranges for point-read I/O. Decode still uses parquet-rs. A current
+X-ray counts as a leaf when deciding whether a dominant file can be point-read.
+
+**Statistics.** Per column: null count, value count, min, max, and a HyperLogLog sketch. Merge is
+min/max union, count sum, and sketch union. `SidecarManager::merged_statistics` is the planner
+input. Default index-cost estimates stay unchanged unless this flag is on.
+
+`SidecarManager::set_config` writes the properties. `SidecarManager::refresh` builds missing
+sidecars for live Parquet data files, and rebuilds a sidecar whose `block-bytes`, `file_id`, or
+schema `type_tag` changed. `RowMutator` and data compaction write sidecars for files they create when any flag is
+on. Those sidecar objects are written before the Iceberg commit. A failed commit leaves
+unreferenced `.sidecar` files until orphan cleanup. A sidecar of a referenced data file is
+referenced by orphan cleanup. Deletes stay on the existing V2 position-delete and V3
+deletion-vector filters. No tombstones. A sidecar probe does not set `LookupStats::used_index`.
+
 ### Standard reader and format compatibility (v2 and v3)
 Base tables managed or updated by `iceberg-index-ext` maintain 100% specification compliance with
 vanilla Iceberg Format Version 2 and Version 3. Standard external query engines (Apache Spark,
@@ -157,7 +259,8 @@ modifications:
   after that bucket's writer was evicted is a new file.
 - **Lookup:** bucket-filtered row selection on the index files (`index_key IN (...)`), pruned by
   manifests and, when the file has a column index, by Iceberg's page selection. It is not a
-  `TableScan::to_arrow()` of the index table. A file with no column index is described in §5.3.
+  `TableScan::to_arrow()` of the index table. A file with no column index cannot skip pages inside
+  the file, so the lookup may scan that file instead of point-reading it.
 - **Row group derived at read time:** only `pos` is stored. The row group comes from the row-group
   row counts in `ParquetMetaData`, which avoids keeping a second coordinate in sync.
 - **Indexable types:** int, long, string, date, uuid, binary, decimal, timestamp, and timestamptz
@@ -474,6 +577,9 @@ The crate writes:
 6. **Commit** through a `TableCommitter`.
 
 ### Committers, conflicts, idempotency
+`TableCommitter` is sealed. Callers pass `Arc<dyn TableCommitter>` built from a committer in this
+crate. Wrap one with `InterceptingCommitter` to observe a commit or inject a fault. Native
+Postgres, Glue, and Hive Metastore committers will also be implemented here.
 - **`RestCommitter`** (production) sends one `CommitTransactionRequest` containing the base table
   and its index tables. The catalog applies all of them atomically or none of them.
   - It sends a bearer token.
@@ -622,7 +728,8 @@ orphan window in the compose environment, because that bucket is a test disk.
 
 `compact_data_files` addresses small files and MoR delete debt by scanning live rows with deletes
 applied and rewriting them into clean, consolidated Parquet files. Which files are chosen, when a
-pack copies compressed column chunks, and which compression level the rewrite uses are in §4.6.
+pack copies compressed column chunks, and which compression level the rewrite uses are described
+in the frequent-writes section below.
 - **Bin-packing and delete flattening:** Removes old data files and every DV or position delete
   file whose covered data files have all been rewritten. Rewritten files are given full Parquet page
   and offset indexes (`EnabledStatistics::Page`).
@@ -836,7 +943,7 @@ B. iceberg-index-ext Point Read
    | 1. Bucket filter: hash(email) selects one index partition       |
    | 2. Index files in that bucket: equality predicate, plus         |
    |    Iceberg's column-index page selection when the file has one  |
-   |    A file with no column index is the §5.3 case                 |
+   |    A file with no column index cannot skip pages                |
    | 3. Pointers (file_path, pos) for the surviving index rows       |
    | 4. Base file: footer from MetadataCache, then the pages that    |
    |    contain those positions                                      |
@@ -922,6 +1029,74 @@ The table below summarizes measured empirical performance from the end-to-end su
 | **Single-Row UPDATE Write I/O** | Copy-on-Write: 100+ MB | MoR: ~4 KB DV Puffin blob | **~25,000× less write amplification** |
 | **Early-Exit `LIMIT N` Query** | Scans files until end | Drops in-flight reads on count | **I/O proportional to limit, not table** |
 
+### 5.2.1 Recommendations from the 30-minute C0–C6 matrix
+
+**Use the covering Iceberg index for interval lookups. Leave sidecar flags off.** The covering-index
+query soak reached 29.06 queries per second, p95 806.7 ms. Scanning without that covering index
+reached 4.04 qps, p95 3,712.2 ms. Sidecar index-data without the covering index reached 5.83 qps,
+p95 3,202.6 ms. Sidecars on together with the covering index reached 28.96 qps at 256 KiB blocks,
+p95 821.1 ms, and 28.47 qps at 64 KiB blocks, p95 819.9 ms. Those sidecar-on gaps versus the
+covering-index baseline are small. Sidecar index-data is still far slower than the covering index.
+Full tables are in [docs/load-test-results.md](load-test-results.md).
+
+These recommendations come from the 1 Jan 2027 Docker-host rerun. Each configuration ran a
+30-minute paced write and a 30-minute query soak: repeated queries after ingest stopped.
+`SIMULATED_CUSTOMERS=1000000`, `TARGET_RATE_ROWS_PER_SEC=1111`, 8 write workers, 8 query clients,
+query-scale stack (ingest + maint + 3 query replicas). That is not 1,000,000 concurrent HTTP
+users. Raw artifacts stay under `load-test/matrix-reports/matrix/`. This rerun used the current
+block-candidate sidecar format after the sidecar currency and range fixes. Query soak keys were
+sampled with `ORDER BY random()`. Layout was dumped immediately after every write.
+
+**Keep the covering Iceberg index for `interval_id` lookups.** C0 (primary key plus covering
+`idx_interval_id`, sidecars off) query soak: 29.06 qps, p95 806.7 ms, interval_1 p95 237 ms,
+`used_index` on every success. C1 (primary key only, sidecars off) query soak: 4.04 qps, p95
+3,712.2 ms; interval shapes had `used_index=0` (scan), interval_1 p95 3,104 ms. On this paced
+write the covering index did not change ingest throughput: C0 1,075.0 rows/s, C1 1,073.3 rows/s,
+both limiter-bound near 1,111 rows/s. The covering index showed up as query cost.
+
+**Keep sidecar index-data off as a substitute for that covering index.** C3 (primary key only,
+`ext.sidecar.index-data=true`, block-bytes 262144) query soak: 5.83 qps, p95 3,202.6 ms.
+Sidecar lookups leave `used_index` false. Interval_1 p95 was 1,847 ms. On this rerun that
+sidecar path was faster than the C1 scan and still much slower than the covering index.
+
+**Leave sidecar flags off by default.** Sidecar flags stay `false` unless a table turns them on.
+Enabling all three sidecar flags at the default 262144 block size (C2) left write p95 at
+16,693 ms versus C0 17,048 ms, and write p99 at 21,158 ms versus C0 20,416 ms, while ingest
+stayed 1,076.6 rows/s. C3 (index-data only) write p95 was 9,579 ms. C4 (X-ray only) write p95
+was 18,614 ms. C5 (all flags, 65536) write p95 14,470 ms; C6 (all flags, 1048576) write p95
+9,976 ms. Mutate remained the server bottleneck (`lock_wait` ~0).
+
+**If sidecars are enabled together with the covering indexes, this matrix does not pick a
+block size.** C5 (65536) query soak: 28.47 qps, p95 819.9 ms. C0: 29.06 qps, p95 806.7 ms.
+C2 (262144): 28.96 qps, p95 821.1 ms. C6: 29.09 qps, p95 873.8 ms, p99 1,210.6 ms. C2 layout
+was dumped immediately after write: 294 data files / 289 delete files, close to C0 296 / 291.
+Keep sidecar flags off by default.
+
+**X-ray alone stayed close to the stock covering-index path on this mix.** C4 query soak:
+29.17 qps, p95 795.5 ms, primary-key p95 466 ms versus C0 29.06 qps, p95 806.7 ms,
+primary-key p95 499 ms. C4 index tables had 1,112 data files each. C0, C2, and C5 index tables
+had about 1,168–1,224 data files each. C6 index tables had 497–515 data files.
+
+**What changed from the earlier matrix.** The 31 Dec 2026 block-candidate rerun recorded
+covering-index C0 query soak at 28.99 qps, p95 871.2 ms. This 1 Jan 2027 rerun reached
+29.06 qps, p95 806.7 ms. Scan without the covering index stayed near 4 qps. Sidecar index-data
+without the covering index moved from 6.01 qps, p95 3,128.9 ms, to 5.83 qps, p95 3,202.6 ms.
+C0 write p95 rose from 10,851 ms to 17,048 ms. Covering-index tables on C0, C2, and C5 held
+about 1,168–1,224 index data files, versus about 440–500 on 31 Dec. The recommendation is
+unchanged.
+
+**Host.** The matrix ran on a 4 CPU / about 22 GiB RAM Docker host with the query-scale
+stack (ingest + maint + 3 query replicas).
+
+**What not to enable by default.** Do not turn on `ext.sidecar.index-data`, `ext.sidecar.xray`,
+or `ext.sidecar.statistics` unless a later measurement on the target host shows a gain.
+Do not drop `idx_interval_id` to save write work on this paced soak. Do not treat sidecar
+index-data as the interval lookup path while a covering index can exist. Merge-on-read still
+requires `idx_surrogate_key`.
+
+Unmet on this matrix, recorded so they are not treated as measured: 1,000,000 concurrent
+users; ingest 1,111.1 rows/s (achieved 1,069–1,085); query 1,111 qps (best 29.17).
+
 ### 5.3 Adaptive scan routing & layout scan
 
 A secondary index can introduce unnecessary overhead if a point read cannot fetch less data than
@@ -999,7 +1174,7 @@ All four phases, the REST server with on-the-fly table optimization, and end-to-
 
 | Phase / Component | Scope | Primary Tests / Harness |
 |---|---|---|
-| **1. `index-core`** | Secondary index registry, schema definition, `IndexManager` (create, refresh, rebuild, drop), point lookups with catch-up and fallback, Parquet point reader, deletion vector decoding. | `tests/index_core.rs` |
+| **1. `index-core`** | Secondary index registry, schema definition, `IndexManager` (create, refresh, rebuild, drop), point lookups with catch-up and fallback, Parquet point reader, deletion vector decoding. Opt-in Parquet sidecars (index data, X-rays, statistics). | `tests/index_core.rs`, `tests/sidecar.rs` |
 | **2. `datafusion-sql`** | Table and catalog providers, `IndexedIcebergScanExec` with multi-partition support, `Exact` filter and early-exit `LIMIT` pushdown, schema/table/index DDL, `iceberg_indexes()` and maintenance functions, DML (`INSERT` / `DELETE` / `UPDATE`). | `tests/sql.rs`, `tests/pg.rs` |
 | **3. MoR & Commits** | `SnapshotBuilder` (v2/v3 snapshot creation), Puffin deletion vector (DV) writer, v2 position delete writer, `CatalogSwapCommitter`, `RestCommitter`, `RowMutator`, conflict rebase. | `tests/mutate.rs`, `tests/sql.rs` |
 | **4. Maintenance** | Grouped data compaction with pointer remapping, index bucket compaction (`compact_index`, `compact_index_dead`), snapshot expiry across sibling indexes, partition drops without rewrite, orphan-file cleanup. | `tests/maintenance.rs` |
@@ -1061,7 +1236,7 @@ Scope is `POST /v1/tables/{namespace}/{table}/write` on one writer process. SQL,
 
 **Memory.** When any table enables the ring, every `/write` in that process shares three pools: decode, retained, and flush scratch. A full retained pool must leave scratch for a flush. Scratch and a worker slot are reserved together before the table guard. Charge retained Arrow capacity and key bookkeeping before deduplication. `413` is input that cannot fit an idle server; `429` is temporary exhaustion before admission; `422` is an admitted plan that cannot fit its scratch allowance. A deletion-vector blob longer than the allowance left after the index Arrow budget (`INDEX_WRITE_BUFFER_BYTES`, 64 MiB, shared) is refused from its manifest length before the read. Merge-on-write with a ceiling streams decoded batches and refuses the whole plan. These pools do not bound unrelated queries or process RSS.
 
-**Still open.** The in-VM feature matrix passed on 2026-12-11. A provisioned catalog and the two-table file-count comparison have not run (`ICEBERG_REST_URI`, Polaris, and Trino were unset; no soak, latency, or RSS numbers). Unproven on the writer: merge-on-write `try_collect` with no scratch ceiling, one Arrow batch allocated before a ceiling refusal, v2 position-delete Parquet decode, the arrow-json reader tape, process RSS, and decode reservation before the handler sees collected `Bytes`. Grouped merge-on-write stays closed. Release still needs the eight-row fixture at 8→1 new base files against legacy grouping, with zero lost acknowledged writes and no cap overrun, before window and depth defaults are treated as measured.
+**Still open.** The in-VM feature matrix passed on 2026-12-11. The 30-minute C0–C6 Docker-host rerun on 1 Jan 2027 recorded paced ingest and query soak numbers on the block-candidate sidecar format after the sidecar currency and range fixes: covering-index query soak 29.06 qps, p95 806.7 ms; scan without that index 4.04 qps, p95 3,712.2 ms; sidecar index-data without the covering index 5.83 qps, p95 3,202.6 ms. Those tables are in [docs/load-test-results.md](load-test-results.md). The earlier matrix used the row-position sidecar format. Still unmeasured here: process RSS under a container limit, and the two-table file-count comparison against legacy grouping. Unproven on the writer: merge-on-write `try_collect` with no scratch ceiling, one Arrow batch allocated before a ceiling refusal, v2 position-delete Parquet decode, the arrow-json reader tape, process RSS, and decode reservation before the handler sees collected `Bytes`. Grouped merge-on-write stays closed. Release still needs the eight-row fixture at 8→1 new base files against legacy grouping, with zero lost acknowledged writes and no cap overrun, before window and depth defaults are treated as measured.
 
 ---
 
@@ -1084,15 +1259,15 @@ The system maintains several strict operational invariants and trade-offs:
 The following tasks and architectural enhancements remain open:
 
 1. **Cross-Engine Deletion Vector Verification:** While Puffin deletion vectors and position deletes are validated against Trino 484 and internal decoders, automated cross-engine verification against Apache Spark and `iceberg-java` readers in CI remains open.
-2. **Native Non-REST Catalog Committers:** Atomic multi-table commits currently rely on the Iceberg REST catalog specification (`RestCommitter`). Native committers for PostgreSQL (`SqlCatalog`), AWS Glue (`GlueCatalog`), and Hive Metastore (`HmsCatalog`) are designed in [docs/CATALOG_SUPPORT_IMPROVEMENTS.md](./CATALOG_SUPPORT_IMPROVEMENTS.md) but not yet implemented.
+2. **Native Non-REST Catalog Committers:** Atomic multi-table commits currently rely on the Iceberg REST catalog specification (`RestCommitter`). Native committers for PostgreSQL (`SqlCatalog`), AWS Glue (`GlueCatalog`), and Hive Metastore (`HmsCatalog`) are designed in [docs/CATALOG_SUPPORT_IMPROVEMENTS.md](./CATALOG_SUPPORT_IMPROVEMENTS.md) but not yet implemented. They will be in-crate `TableCommitter` implementations; the trait is sealed.
 3. **Automatic Lockstep Partition Spec Evolution:** When a base table's partition spec evolves, partition-aligned indexes cannot automatically evolve in lockstep; refreshing the index fails and requires a rebuild.
 4. **Multi-Index Selection for DML Mutations:** Extending `RowMutator` to intersect multiple secondary indexes for complex `AND` filter predicates during `DELETE` and `UPDATE` operations (currently uses one index and evaluates remaining filters in memory).
 5. **Upstream Native Directory Listing in FileIO:** S3/cloud orphan file listing is currently implemented via OpenDAL (`OpendalFileLister`) and integrated into the background server loop (`build_s3_lister`). When upstream `apache/iceberg-rust` adds native directory listing to `FileIO`, external lister plumbing can be replaced with standard Iceberg APIs.
 6. **Automated Live REST Testing in CI:** `tests/rest_catalog.rs` requires an active `ICEBERG_REST_URI` environment variable and is skipped in standard CI runs. Wiring an active catalog container fixture into GitHub Actions remains open.
-7. **Windowed ingestion release evidence:** The route, ring, duplicate policies, per-table commits, HTTP codes, and scratch gate are implemented (§5 above). Still open: a provisioned catalog run, the two-table file-count comparison against legacy grouping, process RSS under a container limit, decode reservation before body collection, and the unproven writer allocations listed in that section. Grouped merge-on-write stays closed. The load-test soak fails on `failed_write_requests > 0`, not only on Trino or index checks. `GET /metrics` exposes ingest admissions, rejections, seals, destination flushes, catalog attempts, and ledger pool high water (`decode`, `retained`, `flush`), which is not process RSS.
+7. **Windowed ingestion release evidence:** The route, ring, duplicate policies, per-table commits, HTTP codes, and scratch gate are implemented. The 30-minute C0–C6 query soak measured covering-index lookups at 29.06 qps, p95 806.7 ms, and left sidecar flags off by default. Still open: the two-table file-count comparison against legacy grouping, process RSS under a container limit, decode reservation before body collection, and the unproven writer allocations listed with the windowed-ingestion status above. Grouped merge-on-write stays closed. The load-test soak fails on `failed_write_requests > 0`, not only on Trino or index checks. `GET /metrics` exposes ingest admissions, rejections, seals, destination flushes, catalog attempts, and ledger pool high water (`decode`, `retained`, `flush`), which is not process RSS.
 8. **Upstream Apache Iceberg API Adoption:** Several internal modules will be migrated to official upstream APIs once released in `apache/iceberg-rust`:
    - **#3134:** Sealed `TableCommit::builder` and `TransactionAction` / custom table requirements.
    - **#2678 / #2203:** Upstream `RowDelta` and official Puffin deletion vector writing APIs.
    - **#2784:** Upstream multi-table transactional commits.
-9. **Frequent-write follow-ups:** The file-layout work is implemented (§4.6). Still deferred until a profile shows the cost: index buckets above 8, smaller base pages on `meter_readings`, a sort or Z-order pass, a bloom on `eic_code`, `ClusteredWriter`, and dictionary-encoding changes. A partition overwrite for a full-slice replace is not implemented. The soak gate in §4.6 is a load-test report line, and the stock soak still sets `small_file_bytes: 0`.
+9. **Frequent-write follow-ups:** The file-layout work for frequent writes is implemented: append a new immutable file, compact delete debt on the maintain role, and leave `small_file_bytes: 0` on the stock soak. Still deferred until a profile shows the cost: index buckets above 8, smaller base pages on `meter_readings`, a sort or Z-order pass, a bloom on `eic_code`, `ClusteredWriter`, and dictionary-encoding changes. A partition overwrite for a full-slice replace is not implemented. The frequent-write soak gate is a load-test report line, and the stock soak still sets `small_file_bytes: 0`.
 10. **Postgres frontend follow-ups:** A decimal column can be indexed, but a decimal SQL literal does not become an index probe (`scalar_to_datum`); equality on that column scans and still has to match a full scan. `ON CONFLICT`, `INSERT` overwrite, `COPY`, and `ADD COLUMN` are not implemented. `BEGIN` does not group statements into one Iceberg snapshot. Untyped extended-query parameters are text. Temporal, uuid, numeric, and bytea values are returned as text.

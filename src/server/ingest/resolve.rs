@@ -6,8 +6,6 @@
 //! Floats treat all NaNs as equal and signed zeroes as equal. Decimal scale and timestamp
 //! precision are the caller's schema scale; this module does not rescale.
 
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 
 use super::OnDuplicate;

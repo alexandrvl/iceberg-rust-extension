@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use iceberg::{Error, ErrorKind, Result};
 use serde::Serialize;
 
-use crate::commit::{TableChange, TableCommitter};
+use crate::commit::{TableChange, TableCommitter, private};
 
 /// REST `/transactions/commit` committer.
 #[derive(Debug, Clone)]
@@ -97,6 +97,8 @@ impl RestCommitter {
         serde_json::to_string(&req).map_err(|e| Error::new(ErrorKind::Unexpected, "serialize commit").with_source(e))
     }
 }
+
+impl private::Sealed for RestCommitter {}
 
 #[async_trait]
 impl TableCommitter for RestCommitter {

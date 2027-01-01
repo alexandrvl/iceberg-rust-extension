@@ -190,6 +190,7 @@ impl AdmittedBinding {
     }
 }
 
+/// DELETE, UPDATE, and full-row writes that keep indexes in the same commit.
 pub struct RowMutator {
     catalog: Arc<dyn Catalog>,
     committer: Arc<dyn TableCommitter>,
@@ -212,6 +213,7 @@ impl std::fmt::Debug for RowMutator {
 }
 
 impl RowMutator {
+    /// Mutator that commits through `committer`.
     pub fn new(catalog: Arc<dyn Catalog>, committer: Arc<dyn TableCommitter>) -> Self {
         Self {
             catalog,
@@ -285,7 +287,7 @@ impl RowMutator {
         };
         seed.rows = rows;
         while *attempt < self.max_attempts {
-            let _guard = self.committer.acquire_commit_guard(CommitPhase::Rebase).await;
+            let _guard = self.committer.acquire_commit_guard(CommitPhase::Rebase).await?;
             if !crate::rebase::can_rebase(self.catalog.as_ref(), ident, &seed).await? {
                 return Ok(None);
             }
@@ -317,7 +319,7 @@ impl RowMutator {
             return Ok(None);
         };
         while *attempt < self.max_attempts {
-            let _guard = self.committer.acquire_commit_guard(CommitPhase::Rebase).await;
+            let _guard = self.committer.acquire_commit_guard(CommitPhase::Rebase).await?;
             if !crate::rebase::can_rebase(self.catalog.as_ref(), ident, &seed).await? {
                 return Ok(None);
             }
@@ -355,12 +357,17 @@ impl RowMutator {
     /// Whether a cached index plan for this base table has a bucket with more than `limit`
     /// files. A miss is false and does not read manifests.
     #[cfg(feature = "server")]
-    pub(crate) fn cached_index_bucket_over(&self, base_uuid: &str, limit: usize) -> bool {
+    pub(crate) fn cached_index_bucket_over(&self, base_uuid: &str, limit: usize) -> Result<bool> {
         self.cache.cached_index_bucket_over(base_uuid, limit)
     }
 
     /// DELETE. With a `filter`, rows passed to it carry all table columns; use
     /// [`Self::delete_with_filter_columns`] to read only the columns the filter needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table cannot be loaded, the selection is invalid, a filter
+    /// fails, or the commit conflicts after retries or leaves the commit state unknown.
     pub async fn delete(&self, ident: &TableIdent, selection: Selection, filter: Option<RowFilter>) -> Result<MutationOutcome> {
         let cols = if filter.is_some() { None } else { Some(vec![]) };
         self.run(ident, &selection, filter.as_ref(), None, cols.as_deref()).await.map_err(|e| e.error)
@@ -368,6 +375,11 @@ impl RowMutator {
 
     /// DELETE reading only `filter_columns` (in table schema order, followed by `_file`,
     /// `_pos`) for the rows passed to `filter`. Nothing but positions is kept in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table cannot be loaded, the selection is invalid, a filter
+    /// fails, or the commit conflicts after retries or leaves the commit state unknown.
     pub async fn delete_with_filter_columns(
         &self,
         ident: &TableIdent,
@@ -380,6 +392,12 @@ impl RowMutator {
             .map_err(|e| e.error)
     }
 
+    /// UPDATE matched rows with `transform`. Indexes stay in sync in the same commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table cannot be loaded, the selection or transform is invalid,
+    /// or the commit conflicts after retries or leaves the commit state unknown.
     pub async fn update(&self, ident: &TableIdent, selection: Selection, filter: Option<RowFilter>, transform: UpdateFn) -> Result<MutationOutcome> {
         self.run(ident, &selection, filter.as_ref(), Some(&transform), None).await.map_err(|e| e.error)
     }
@@ -393,6 +411,12 @@ impl RowMutator {
     /// Append conflicts may be restaged when they are file-disjoint. Keyed conflicts are
     /// planned again from the same batches. An uncertain commit that already landed is not
     /// applied again. The schema and spec are pinned from the first load.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table cannot be loaded, a merge write is missing a primary
+    /// key, a batch does not match the table schema, or the commit conflicts after retries
+    /// or leaves the commit state unknown.
     pub async fn write_rows(&self, ident: &TableIdent, mode: WriteMode, primary_key: Option<&str>, batches: Vec<RecordBatch>) -> Result<WriteOutcome> {
         self.write_rows_admitted(ident, mode, primary_key, batches, None).await
     }
@@ -525,6 +549,7 @@ impl RowMutator {
                 let written = write_deletes_cached(&table, deletes, &self.cache.dv, row_scratch).await?;
                 let parquet_cfg = self.parquet_configs.get(table.identifier());
                 let new_files = write_data_files_with_config(&table, batches, false, self.target_file_size, parquet_cfg, false).await?;
+                crate::sidecar::write_new_files(&table, &new_files).await?;
                 let mut snap = SnapshotBuilder::new(&table);
                 snap.mark_keyed(true);
                 let new_id = snap.snapshot_id();
@@ -671,6 +696,7 @@ impl RowMutator {
         out.extend(batches.iter().cloned());
         let parquet_cfg = self.parquet_configs.get(table.identifier());
         let new_files = write_data_files_with_config(table, out, false, self.target_file_size, parquet_cfg, false).await?;
+        crate::sidecar::write_new_files(table, &new_files).await?;
         let mut snap = SnapshotBuilder::new(table);
         snap.mark_keyed(true);
         let new_id = snap.snapshot_id();
@@ -714,6 +740,7 @@ impl RowMutator {
         }
         let mut closed = tap.close().await?;
         let files = closed.files.clone();
+        crate::sidecar::write_new_files(table, &files).await?;
         let mut snap = SnapshotBuilder::new(table);
         snap.mark_keyed(keyed);
         let new_id = snap.snapshot_id();
@@ -1236,7 +1263,7 @@ pub(crate) async fn snapshot_landed(catalog: &dyn Catalog, ident: &TableIdent, i
 }
 
 async fn commit_changes(committer: &dyn TableCommitter, index_changes: Vec<TableChange>, base: TableChange) -> Result<()> {
-    let _guard = committer.acquire_commit_guard(CommitPhase::Initial).await;
+    let _guard = committer.acquire_commit_guard(CommitPhase::Initial).await?;
     if committer.atomic_multi_table() {
         let mut all = index_changes;
         all.push(base);
@@ -1611,4 +1638,211 @@ fn drop_matching_keys(batch: &RecordBatch, column: &str, ty: &Type, keys: &[Datu
     let wanted: Vec<Literal> = keys.iter().map(|d| Literal::Primitive(d.literal().clone())).collect();
     let mask: BooleanArray = lits.iter().map(|l| Some(l.as_ref().is_none_or(|l| !wanted.contains(l)))).collect();
     arrow_select::filter::filter_record_batch(batch, &mask).map_err(ext("filter replaced rows"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use futures::TryStreamExt;
+    use iceberg::arrow::schema_to_arrow_schema;
+    use iceberg::io::LocalFsStorageFactory;
+    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    use iceberg::spec::{DataFile, FormatVersion, NestedField, PrimitiveType, Schema, Type};
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
+    use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
+    use iceberg::writer::file_writer::ParquetWriterBuilder;
+    use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator, DefaultLocationGenerator};
+    use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+    use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+    use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
+    use parquet::file::properties::WriterProperties;
+
+    use super::*;
+    use crate::commit::CatalogSwapCommitter;
+    use crate::rebase::touch_set;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        catalog: Arc<dyn Catalog>,
+        ident: TableIdent,
+    }
+
+    async fn setup() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(LocalFsStorageFactory))
+            .load(
+                "mem",
+                HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), dir.path().to_str().unwrap().to_string())]),
+            )
+            .await
+            .unwrap();
+        let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+        let ns = NamespaceIdent::new("ns".into());
+        catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
+        let schema = Schema::builder()
+            .with_fields(vec![
+                Arc::new(NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))),
+                Arc::new(NestedField::optional(2, "email", Type::Primitive(PrimitiveType::String))),
+            ])
+            .build()
+            .unwrap();
+        let creation = TableCreation::builder()
+            .name("orders".into())
+            .schema(schema)
+            .format_version(FormatVersion::V3)
+            .build();
+        catalog.create_table(&ns, creation).await.unwrap();
+        Fixture {
+            _dir: dir,
+            catalog,
+            ident: TableIdent::new(ns, "orders".into()),
+        }
+    }
+
+    async fn write_rows(fx: &Fixture, ids: &[i64]) -> Vec<DataFile> {
+        let table = fx.catalog.load_table(&fx.ident).await.unwrap();
+        let schema = table.metadata().current_schema().clone();
+        let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
+            ParquetWriterBuilder::new(WriterProperties::builder().build(), schema),
+            table.file_io().clone(),
+            DefaultLocationGenerator::new(table.metadata()).unwrap(),
+            DefaultFileNameGenerator::new(uuid::Uuid::new_v4().to_string(), None, DataFileFormat::Parquet),
+        );
+        let mut writer = DataFileWriterBuilder::new(rolling).build(None).await.unwrap();
+        let emails: Vec<String> = ids.iter().map(|id| format!("user{id}@example.com")).collect();
+        let batch = RecordBatch::try_new(
+            arrow,
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
+                Arc::new(StringArray::from(emails)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        writer.write(batch).await.unwrap();
+        writer.close().await.unwrap()
+    }
+
+    async fn append_rows(fx: &Fixture, ids: &[i64]) {
+        let files = write_rows(fx, ids).await;
+        let table = fx.catalog.load_table(&fx.ident).await.unwrap();
+        let tx = Transaction::new(&table);
+        let tx = tx.fast_append().add_data_files(files).apply(tx).unwrap();
+        tx.commit(fx.catalog.as_ref()).await.unwrap();
+    }
+
+    async fn live_paths(fx: &Fixture) -> Vec<String> {
+        fx.catalog
+            .load_table(&fx.ident)
+            .await
+            .unwrap()
+            .scan()
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .map_ok(|task| task.data_file_path().to_string())
+            .try_collect()
+            .await
+            .unwrap()
+    }
+
+    async fn pending_seed(fx: &Fixture) -> (CommitSeed, String) {
+        append_rows(fx, &[1, 2]).await;
+        let table = fx.catalog.load_table(&fx.ident).await.unwrap();
+        let pending = write_rows(fx, &[3]).await;
+        let path = pending[0].file_path().to_string();
+        let spec = table.metadata().default_partition_spec_id();
+        let added: Vec<(DataFile, i32)> = pending.iter().cloned().map(|file| (file, spec)).collect();
+        append_rows(fx, &[10]).await;
+        let seed = CommitSeed {
+            parent_snapshot_id: table.metadata().current_snapshot_id(),
+            uuid: table.metadata().uuid(),
+            schema_id: table.metadata().current_schema_id(),
+            default_spec_id: spec,
+            spec_ids: table.metadata().partition_specs_iter().map(|s| s.spec_id()).collect(),
+            keyed: false,
+            added_data: added,
+            added_deletes: Vec::new(),
+            removed_deletes: Vec::new(),
+            removed_data: Vec::new(),
+            touched: touch_set(&pending, &[], &[]),
+            base_snapshot_id: 9_001,
+            indexes: Vec::new(),
+            summary: Vec::new(),
+            rows: 1,
+        };
+        (seed, path)
+    }
+
+    #[tokio::test]
+    async fn try_rebase_does_not_run_when_attempts_are_exhausted() {
+        let fx = setup().await;
+        let (seed, path) = pending_seed(&fx).await;
+        let mutator = RowMutator::new(fx.catalog.clone(), Arc::new(CatalogSwapCommitter::new(fx.catalog.clone())));
+        let mut attempt = mutator.max_attempts;
+        let out = mutator.try_rebase(&fx.ident, &mut attempt, 1, Some(Box::new(seed))).await.unwrap();
+        assert!(out.is_none());
+        assert_eq!(attempt, mutator.max_attempts);
+        assert!(!live_paths(&fx).await.iter().any(|live| live == &path));
+    }
+
+    #[tokio::test]
+    async fn try_rebase_mutation_does_not_run_when_attempts_are_exhausted() {
+        let fx = setup().await;
+        let (seed, path) = pending_seed(&fx).await;
+        let mutator = RowMutator::new(fx.catalog.clone(), Arc::new(CatalogSwapCommitter::new(fx.catalog.clone())));
+        let mut attempt = mutator.max_attempts;
+        let out = mutator.try_rebase_mutation(&fx.ident, &mut attempt, Some(Box::new(seed))).await.unwrap();
+        assert!(out.is_none());
+        assert_eq!(attempt, mutator.max_attempts);
+        assert!(!live_paths(&fx).await.iter().any(|live| live == &path));
+    }
+
+    #[derive(Debug)]
+    struct FailUnexpected;
+
+    impl crate::commit::private::Sealed for FailUnexpected {}
+
+    #[async_trait::async_trait]
+    impl TableCommitter for FailUnexpected {
+        async fn commit(&self, _changes: Vec<TableChange>) -> iceberg::Result<()> {
+            Err(iceberg::Error::new(iceberg::ErrorKind::Unexpected, "first commit boom"))
+        }
+
+        fn atomic_multi_table(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_seeded_omits_seed_on_a_non_conflict_error() {
+        let fx = setup().await;
+        append_rows(&fx, &[1, 2]).await;
+        let table = fx.catalog.load_table(&fx.ident).await.unwrap();
+        let files = write_rows(&fx, &[3]).await;
+        let mut snap = SnapshotBuilder::new(&table);
+        snap.add_data_files(table.metadata().default_partition_spec_id(), files.clone());
+        let err = commit_seeded(
+            fx.catalog.as_ref(),
+            &FailUnexpected,
+            &table,
+            IndexSync::At(table.metadata().current_snapshot_id().unwrap()),
+            &BTreeMap::new(),
+            snap,
+            &files,
+            None,
+            1,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error.kind(), iceberg::ErrorKind::Unexpected, "{}", err.error);
+        assert!(err.seed.is_none(), "a non-conflict commit error must not carry a rebase seed");
+    }
 }

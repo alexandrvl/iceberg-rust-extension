@@ -1,0 +1,46 @@
+id: c1
+# PK index only. Covering idx_interval_id omitted so interval_id lookups scan.
+
+table:
+  namespace: metering
+  name: meter_readings
+  format_version: 3
+  schema:
+    - { name: surrogate_key, type: string, required: true }
+    - { name: interval_id, type: string, required: true }
+    - { name: eic_code, type: string, required: true }
+    - { name: interval_start, type: timestamp, required: true }
+    - { name: interval_end, type: timestamp, required: true }
+    - { name: reading_type, type: string, required: true }
+    - { name: value, type: double, required: true }
+    - { name: status, type: string, required: true }
+    - { name: active, type: boolean, required: true }
+    - { name: received_at, type: timestamp, required: true }
+  partition:
+    - { name: interval_start_day, source: interval_start, transform: day }
+  properties:
+    write.target-file-size-bytes: "134217728"
+    write.parquet.compression-codec: "zstd"
+    write.parquet.compression-level: "1"
+    write.parquet.page-size-bytes: "1048576"
+    write.parquet.page-row-limit: "20000"
+    write.parquet.row-group-size-bytes: "67108864"
+    write.parquet.row-group-row-limit: "100000"
+    write.parquet.dict-size-bytes: "2097152"
+    commit.retry.num-retries: "10"
+
+indexes:
+  - name: idx_surrogate_key
+    column: surrogate_key
+    buckets: 8
+    strategy: aligned
+
+soak:
+  duration: 3h
+  customers: 1000000
+  concurrency: 8
+  min_batch_size: 4000
+  max_batch_size: 8000
+  duplicate_rate: 0
+  revision_rate: 0
+  managed_ingest: true

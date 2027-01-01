@@ -15,6 +15,7 @@ use iceberg::scan::FileScanTask;
 use iceberg::spec::{DataFileFormat, Datum, ManifestContentType, ManifestFile};
 use iceberg::table::Table;
 
+use crate::error::mutex_lock;
 use crate::maintenance::{DataCompactionOptions, RewriteOrder};
 use crate::point_reader::file_has_offset_index;
 use crate::snapshot::MANIFEST_BINPACK_MIN_MANIFESTS;
@@ -54,10 +55,14 @@ pub struct TableHealthCache {
 
 impl TableHealthCache {
     /// Return a cached health or plan files and store the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the snapshot file plan cannot be read.
     pub async fn get_or_inspect(&self, table: &Table, small_file_bytes: Option<u64>) -> Result<TableHealth> {
         let uuid = table.metadata().uuid().to_string();
         if let Some(sid) = table.metadata().current_snapshot_id() {
-            let hit = self.inner.lock().unwrap().get(&uuid).cloned();
+            let hit = mutex_lock(&self.inner, "table health")?.get(&uuid).cloned();
             if let Some((cached, health)) = hit
                 && cached == sid
             {
@@ -66,7 +71,7 @@ impl TableHealthCache {
         }
         let health = inspect_table(table, small_file_bytes).await?;
         if let Some(sid) = health.snapshot_id {
-            self.inner.lock().unwrap().insert(uuid, (sid, health.clone()));
+            mutex_lock(&self.inner, "table health")?.insert(uuid, (sid, health.clone()));
         }
         Ok(health)
     }
@@ -180,6 +185,10 @@ pub enum OptimizeAction {
 }
 
 /// Plan files of `table`'s current snapshot and summarise them.
+///
+/// # Errors
+///
+/// Returns an error when the snapshot file plan cannot be read.
 pub async fn inspect_table(table: &Table, small_file_bytes: Option<u64>) -> Result<TableHealth> {
     let Some(current) = table.metadata().current_snapshot().cloned() else {
         return Ok(TableHealth::default());

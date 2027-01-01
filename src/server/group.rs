@@ -16,6 +16,7 @@ use arrow_array::RecordBatch;
 use iceberg::{Error, Result};
 use tokio::sync::{oneshot, watch};
 
+use crate::error::mutex_lock;
 use crate::mutate::{WriteMode, WriteOutcome};
 
 pub(crate) use crate::write_lock::{COMMIT_SCOPE, LockingCommitter, TableWriteLocks, fresh_merge_guard, with_commit_table};
@@ -45,10 +46,12 @@ struct PendingFlight<'a> {
 
 impl PendingFlight<'_> {
     fn take(&mut self) -> Vec<Piece> {
-        self.key
-            .take()
-            .map(|key| self.groups.tables.lock().unwrap().remove(&key).unwrap().pieces)
-            .unwrap_or_default()
+        let Some(key) = self.key.take() else {
+            return Vec::new();
+        };
+        // Drop cannot return an iceberg error. Recover a poisoned map so waiters still wake.
+        let mut map = self.groups.tables.lock().unwrap_or_else(|err| err.into_inner());
+        map.remove(&key).map(|flight| flight.pieces).unwrap_or_default()
     }
 }
 
@@ -112,8 +115,14 @@ impl WriteGroups {
     {
         let started = Instant::now();
         let (tx, rx) = oneshot::channel();
-        if let Some(flight) = self.join(table, mode, rows, batches, tx).await {
-            self.lead(table, mode, flight, commit).await;
+        match self.join(table, mode, rows, batches, tx).await {
+            Ok(Some(flight)) => {
+                if let Err(err) = self.lead(table, mode, flight, commit).await {
+                    return (Err(err), WriteTiming::default());
+                }
+            }
+            Ok(None) => {}
+            Err(err) => return (Err(err), WriteTiming::default()),
         }
         let Ok((out, mut timing)) = rx.await else {
             return (Err(crate::error::unexpected("write group dropped")), WriteTiming::default());
@@ -132,16 +141,23 @@ impl WriteGroups {
         )
     }
 
-    async fn join(&self, table: &str, mode: WriteMode, rows: u64, batches: Vec<RecordBatch>, done: oneshot::Sender<FlightResult>) -> Option<PendingFlight<'_>> {
+    async fn join(
+        &self,
+        table: &str,
+        mode: WriteMode,
+        rows: u64,
+        batches: Vec<RecordBatch>,
+        done: oneshot::Sender<FlightResult>,
+    ) -> Result<Option<PendingFlight<'_>>> {
         let key = (table.to_string(), mode);
         loop {
             let mut sealed = {
-                let mut map = self.tables.lock().unwrap();
+                let mut map = mutex_lock(&self.tables, "write group")?;
                 if let Some(flight) = map.get_mut(&key) {
                     if let Some(total) = flight.rows.checked_add(rows).filter(|n| *n <= self.max_rows) {
                         flight.rows = total;
                         flight.pieces.push(Piece { batches, done });
-                        return None;
+                        return Ok(None);
                     }
                     flight.sealed.subscribe()
                 } else {
@@ -153,14 +169,14 @@ impl WriteGroups {
                             sealed: watch::channel(()).0,
                         },
                     );
-                    return Some(PendingFlight { groups: self, key: Some(key) });
+                    return Ok(Some(PendingFlight { groups: self, key: Some(key) }));
                 }
             };
             let _ = sealed.changed().await;
         }
     }
 
-    async fn lead<F, Fut>(&self, table: &str, mode: WriteMode, mut flight: PendingFlight<'_>, commit: F)
+    async fn lead<F, Fut>(&self, table: &str, mode: WriteMode, mut flight: PendingFlight<'_>, commit: F) -> Result<()>
     where
         F: FnOnce(Vec<RecordBatch>) -> Fut + Send,
         Fut: Future<Output = Result<WriteOutcome>> + Send,
@@ -180,7 +196,7 @@ impl WriteGroups {
                     for piece in pieces {
                         let _ = piece.done.send(shared.clone());
                     }
-                    return;
+                    return Ok(());
                 }
             }
         } else {
@@ -189,20 +205,26 @@ impl WriteGroups {
         let ((pieces, committed), lock_wait_us) = with_commit_table(table.to_string(), async {
             // Two MoR batches revising different keys can replace the same delete vector.
             // Queue before the lookup, not after producing files that must be discarded.
-            let _guard = if mode == WriteMode::MergeOnRead {
-                fresh_merge_guard(self.committer.as_ref()).await
+            let guard = if mode == WriteMode::MergeOnRead {
+                match fresh_merge_guard(self.committer.as_ref()).await {
+                    Ok(guard) => guard,
+                    Err(err) => return (flight.take(), Err(err)),
+                }
             } else {
                 None
             };
             let mut pieces = flight.take();
             let all = pieces.iter_mut().flat_map(|p| std::mem::take(&mut p.batches)).collect();
-            (pieces, commit(all).await)
+            let committed = commit(all).await;
+            drop(guard);
+            (pieces, committed)
         })
         .await;
         let shared = (committed.map_err(Arc::new), WriteTiming::since(mutate_started, lock_wait_us));
         for piece in pieces {
             let _ = piece.done.send(shared.clone());
         }
+        Ok(())
     }
 }
 
@@ -222,12 +244,14 @@ mod tests {
     use iceberg::spec::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
     use iceberg::{ErrorKind, NamespaceIdent, TableIdent, TableRequirement, TableUpdate};
 
-    use crate::commit::{CommitPhase, TableChange, TableCommitter};
+    use crate::commit::{CommitPhase, TableChange, TableCommitter, private};
 
     #[derive(Debug)]
     struct CountingCommitter {
         calls: Arc<AtomicUsize>,
     }
+
+    impl private::Sealed for CountingCommitter {}
 
     #[async_trait]
     impl TableCommitter for CountingCommitter {
@@ -258,7 +282,7 @@ mod tests {
     #[tokio::test]
     async fn mor_coalesces_while_waiting_for_its_table() {
         let locks = TableWriteLocks::default();
-        let gate = locks.acquire("ns.orders").await;
+        let gate = locks.acquire("ns.orders").await.unwrap();
         let groups = WriteGroups::new(
             0,
             2,
@@ -297,15 +321,15 @@ mod tests {
         let groups = WriteGroups::new(0, 2, committer);
         let mode = WriteMode::MergeOnRead;
         let (tx, _) = oneshot::channel();
-        let leader = groups.join("ns.orders", mode, 1, vec![], tx).await.unwrap();
+        let leader = groups.join("ns.orders", mode, 1, vec![], tx).await.unwrap().unwrap();
         let (tx, follower) = oneshot::channel();
-        assert!(groups.join("ns.orders", mode, 1, vec![], tx).await.is_none());
+        assert!(groups.join("ns.orders", mode, 1, vec![], tx).await.unwrap().is_none());
         let (tx, _) = oneshot::channel();
         let mut overflow = Box::pin(groups.join("ns.orders", mode, 1, vec![], tx));
         assert!(futures::poll!(&mut overflow).is_pending());
         drop(leader);
         assert!(follower.await.is_err());
-        let mut next = overflow.await.unwrap();
+        let mut next = overflow.await.unwrap().unwrap();
         assert_eq!(next.take().len(), 1);
     }
 
@@ -318,7 +342,7 @@ mod tests {
 
         // Guarded initial commit S10 -> S20 succeeds and records S10 as superseded.
         let (res, _) = with_commit_table("ns.orders".into(), async {
-            let _guard = committer.acquire_commit_guard(CommitPhase::Initial).await;
+            let _guard = committer.acquire_commit_guard(CommitPhase::Initial).await.unwrap();
             committer.commit(vec![main_change(&ident, Some(10), 20)]).await
         })
         .await;
@@ -327,7 +351,7 @@ mod tests {
 
         // Concurrent initial commit still expecting S10 fast-fails without hitting `inner`.
         let (res, _) = with_commit_table("ns.orders".into(), async {
-            let _guard = committer.acquire_commit_guard(CommitPhase::Initial).await;
+            let _guard = committer.acquire_commit_guard(CommitPhase::Initial).await.unwrap();
             committer.commit(vec![main_change(&ident, Some(10), 21)]).await
         })
         .await;
@@ -338,8 +362,8 @@ mod tests {
         // A rebase guard (fresh metadata loaded under the lock) bypasses the shortcut even if
         // an external rollback returned `main` to S10, and nested commit does not deadlock.
         let (res, _) = with_commit_table("ns.orders".into(), async {
-            let _outer = committer.acquire_commit_guard(CommitPhase::Rebase).await;
-            let _inner = committer.acquire_commit_guard(CommitPhase::Rebase).await;
+            let _outer = committer.acquire_commit_guard(CommitPhase::Rebase).await.unwrap();
+            let _inner = committer.acquire_commit_guard(CommitPhase::Rebase).await.unwrap();
             committer.commit(vec![main_change(&ident, Some(10), 22)]).await
         })
         .await;

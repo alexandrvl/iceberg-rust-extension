@@ -143,6 +143,10 @@ pub fn recommend_index(health: &TableHealth, files: &[FileCost], keys: &[Datum],
 }
 
 /// Live data files and the named column's min/max from data manifests.
+///
+/// # Errors
+///
+/// Returns an error when the snapshot file plan or manifests cannot be read.
 pub async fn collect_file_costs(table: &Table, field_id: i32) -> Result<Vec<FileCost>> {
     let Some(current) = table.metadata().current_snapshot().cloned() else {
         return Ok(Vec::new());

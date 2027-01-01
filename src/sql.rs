@@ -57,6 +57,7 @@ use iceberg_datafusion::{IcebergCatalogProvider, IcebergStaticTableProvider, to_
 
 use crate::arrow_util::conform;
 use crate::commit::TableCommitter;
+use crate::error::mutex_lock;
 use crate::manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
 use crate::mutate::{RowFilter, RowMutator, Selection, UpdateFn, WriteMode};
 use crate::query::{IndexCombine, IndexProbe, IndexedQuery, LookupStats};
@@ -352,7 +353,7 @@ type DmlThunk = Box<dyn FnOnce() -> DmlFuture + Send + Sync>;
 
 /// Runs a DELETE/UPDATE when executed (not when planned, so `EXPLAIN` has no side effects)
 /// and returns one row `count: UInt64`. Executable once.
-pub struct IcebergDmlExec {
+pub(crate) struct IcebergDmlExec {
     op: &'static str,
     table: String,
     run: std::sync::Mutex<Option<DmlThunk>>,
@@ -560,10 +561,8 @@ impl ExecutionPlan for IcebergDmlExec {
         if partition != 0 {
             return Err(DataFusionError::Internal(format!("IcebergDmlExec has 1 partition, got {partition}")));
         }
-        let run = self
-            .run
-            .lock()
-            .unwrap()
+        let run = mutex_lock(&self.run, "dml run")
+            .map_err(df)?
             .take()
             .ok_or_else(|| DataFusionError::Execution(format!("{} on {} was already executed", self.op, self.table)))?;
         let schema = self.schema.clone();
@@ -769,7 +768,7 @@ async fn commit_insert(
         let table = ident.to_string();
         let (out, _) = crate::write_lock::with_commit_table(table, async move {
             let _guard = if matches!(mode, WriteMode::MergeOnRead | WriteMode::MergeOnWrite) {
-                crate::write_lock::fresh_merge_guard(mutator.committer()).await
+                crate::write_lock::fresh_merge_guard(mutator.committer()).await?
             } else {
                 None
             };
@@ -794,7 +793,7 @@ async fn guarded_mutation(
     #[cfg(feature = "pg")]
     {
         let (out, _) = crate::write_lock::with_commit_table(table, async move {
-            let _guard = crate::write_lock::fresh_merge_guard(mutator.committer()).await;
+            let _guard = crate::write_lock::fresh_merge_guard(mutator.committer()).await?;
             fut.await
         })
         .await;
@@ -831,7 +830,7 @@ fn plan_lookup(table: &Table, indexes: &BTreeMap<String, IndexDefinition>, filte
         }
     }
     if cross.len() == 1 {
-        let (i, mut probes) = cross.pop().unwrap();
+        let (i, mut probes) = cross.pop()?;
         attach_partition(schema, &mut probes, filters);
         return Some(PlannedLookup {
             combine: IndexCombine::Or,
@@ -971,7 +970,7 @@ fn choose_index(table: &Table, indexes: &BTreeMap<String, IndexDefinition>, filt
 }
 
 /// Keys `K` such that `filter` implies `column IN K`. `None` if the filter has another shape.
-pub fn keys_from_filter(filter: &Expr, column: &str, ty: &PrimitiveType) -> Option<Vec<Datum>> {
+pub(crate) fn keys_from_filter(filter: &Expr, column: &str, ty: &PrimitiveType) -> Option<Vec<Datum>> {
     let mut keys = Vec::new();
     collect_keys(filter, column, ty, &mut keys)?;
     let mut uniq: Vec<Datum> = Vec::with_capacity(keys.len());
@@ -1031,7 +1030,7 @@ fn push_literal(e: &Expr, ty: &PrimitiveType, out: &mut Vec<Datum>) -> Option<()
 }
 
 /// Convert a literal to a key of the indexed column type; `None` when not exactly representable.
-pub fn scalar_to_datum(v: &ScalarValue, ty: &PrimitiveType) -> Option<Datum> {
+pub(crate) fn scalar_to_datum(v: &ScalarValue, ty: &PrimitiveType) -> Option<Datum> {
     use ScalarValue as S;
     let int = match v {
         S::Int8(Some(x)) => Some(*x as i64),
@@ -1335,7 +1334,8 @@ impl IndexedSession {
 
     /// Like [`Self::new`], with SQL `DELETE` / `UPDATE` committed through `committer`
     /// (`RestCommitter` for REST catalogs; `CatalogSwapCommitter` only for single-writer
-    /// setups such as tests).
+    /// setups such as tests). [`TableCommitter`] is sealed; wrap a supported committer with
+    /// [`crate::InterceptingCommitter`] to observe a commit or inject a fault.
     pub async fn with_committer(
         ctx: SessionContext,
         catalog_name: &str,
@@ -1445,13 +1445,13 @@ impl IndexedSession {
     }
 
     /// Hold the process table lock around a catalog commit that does not use [`TableCommitter`].
-    async fn catalog_guard(&self, ident: &TableIdent) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    async fn catalog_guard(&self, ident: &TableIdent) -> iceberg::Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
         #[cfg(feature = "pg")]
         if let Some(locks) = &self.locks {
-            return Some(locks.acquire(&ident.to_string()).await);
+            return Ok(Some(locks.acquire(&ident.to_string()).await?));
         }
         let _ = ident;
-        None
+        Ok(None)
     }
 
     /// Run a statement; index and table DDL is handled here, everything else by DataFusion.
@@ -1460,7 +1460,7 @@ impl IndexedSession {
             return Ok(r);
         }
         if let Some(schema) = crate::ddl::parse_search_path(sql) {
-            *self.schema_slot.lock().unwrap() = schema;
+            *mutex_lock(&self.schema_slot, "schema slot").map_err(df)? = schema;
             return self.ctx.read_empty();
         }
         let normalized_sql = if let Some(pos) = sql.to_ascii_uppercase().find("SET PROPERTIES") {
@@ -1595,7 +1595,7 @@ impl IndexedSession {
     async fn drop_tables(&self, if_exists: bool, names: &[ObjectName]) -> DFResult<DataFrame> {
         for name in names {
             let ident = self.resolve(name)?;
-            let _guard = self.catalog_guard(&ident).await;
+            let _guard = self.catalog_guard(&ident).await.map_err(df)?;
             crate::ddl::drop_table_arc(Arc::clone(self.manager.catalog()), &ident, if_exists).await?;
         }
         self.reload_catalog().await?;
@@ -1672,7 +1672,7 @@ impl IndexedSession {
                 return self.defs_frame(vec![def]);
             }
         }
-        let _guard = self.catalog_guard(&base).await;
+        let _guard = self.catalog_guard(&base).await.map_err(df)?;
         let def = self.manager.create_index(&base, &name, &column, opts).await.map_err(df)?;
         self.defs_frame(vec![def])
     }
@@ -1698,7 +1698,7 @@ impl IndexedSession {
             }
             return Err(plan_err(format!("index {idx} not found on {base}")));
         }
-        let _guard = self.catalog_guard(&base).await;
+        let _guard = self.catalog_guard(&base).await.map_err(df)?;
         self.manager.drop_index(&base, &idx).await.map_err(df)?;
         self.ctx.read_empty()
     }
@@ -1729,7 +1729,7 @@ impl IndexedSession {
             return Err(plan_err("no properties specified to SET"));
         }
 
-        let _guard = self.catalog_guard(&base).await;
+        let _guard = self.catalog_guard(&base).await.map_err(df)?;
         let table = self.manager.catalog().load_table(&base).await.map_err(df)?;
         let tx = Transaction::new(&table);
         let mut action = tx.update_table_properties();
@@ -1763,7 +1763,7 @@ impl IndexedSession {
         };
         let parts: Vec<String> = table.split('.').map(|s| s.trim_matches('"').to_string()).collect();
         let base = self.resolve_parts(&parts)?;
-        let _guard = self.catalog_guard(&base).await;
+        let _guard = self.catalog_guard(&base).await.map_err(df)?;
         let outcome = self.manager.refresh_index(&base, idx).await.map_err(df)?;
         let (kind, files, entries) = match outcome {
             RefreshOutcome::UpToDate => ("up_to_date", 0, 0),
@@ -1790,8 +1790,8 @@ impl IndexedSession {
         self.ctx.read_batch(defs_batch(&defs)?)
     }
 
-    fn default_schema(&self) -> String {
-        self.schema_slot.lock().unwrap().clone()
+    fn default_schema(&self) -> DFResult<String> {
+        Ok(mutex_lock(&self.schema_slot, "schema slot").map_err(df)?.clone())
     }
 
     fn resolve(&self, name: &ObjectName) -> DFResult<TableIdent> {
@@ -1804,7 +1804,7 @@ impl IndexedSession {
             p => p,
         };
         match parts {
-            [t] => Ok(TableIdent::new(NamespaceIdent::new(self.default_schema()), t.clone())),
+            [t] => Ok(TableIdent::new(NamespaceIdent::new(self.default_schema()?), t.clone())),
             [ns, t] => Ok(TableIdent::new(NamespaceIdent::new(ns.clone()), t.clone())),
             _ => Err(plan_err(format!("cannot resolve table {}", parts.join(".")))),
         }
@@ -1911,7 +1911,7 @@ impl TableFunctionImpl for IndexesFunction {
         let [Expr::Literal(ScalarValue::Utf8(Some(name)) | ScalarValue::LargeUtf8(Some(name)) | ScalarValue::Utf8View(Some(name)), _)] = args.exprs() else {
             return Err(plan_err("iceberg_indexes expects one string argument: 'namespace.table'"));
         };
-        let default_ns = self.schema_slot.lock().unwrap().clone();
+        let default_ns = mutex_lock(&self.schema_slot, "schema slot").map_err(df)?.clone();
         let ident = match name.rsplit_once('.') {
             Some((ns, t)) => TableIdent::new(NamespaceIdent::new(ns.to_string()), t.to_string()),
             None => TableIdent::new(NamespaceIdent::new(default_ns), name.clone()),
@@ -1951,7 +1951,10 @@ impl TableProvider for IndexesTable {
             .map(|d| Some(current.field_by_id(d.column_field_id).is_some_and(|f| f.name == d.column)))
             .collect();
         let mut cols = batch.columns().to_vec();
-        *cols.last_mut().unwrap() = Arc::new(valid);
+        let Some(last) = cols.last_mut() else {
+            return Err(plan_err("index definition batch has no columns"));
+        };
+        *last = Arc::new(valid);
         batch = RecordBatch::try_new(defs_schema(), cols)?;
         MemTable::try_new(defs_schema(), vec![vec![batch]])?
             .scan(state, projection, filters, limit)

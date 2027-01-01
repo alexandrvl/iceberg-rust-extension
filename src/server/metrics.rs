@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use iceberg::spec::Datum;
 use prometheus::{Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts, Registry, TextEncoder};
 
+use crate::error::mutex_lock;
 use crate::optimize::FlightWindow;
 use crate::query::LookupStats;
 
@@ -123,7 +124,7 @@ struct Prom {
 }
 
 impl Prom {
-    fn new() -> Self {
+    fn new() -> iceberg::Result<Self> {
         let registry = Registry::new();
         let write_stage = hist(
             "iceberg_index_write_stage_duration_seconds",
@@ -131,15 +132,15 @@ impl Prom {
             &["table", "stage"],
             &WRITE_BUCKETS,
             &registry,
-        );
+        )?;
         let write_attempts = hist(
             "iceberg_index_write_attempts",
             "Commit attempts per write request. Greater than 1 after a conflict retry.",
             &["table"],
             &[1.0, 2.0, 3.0, 4.0, 5.0, 8.0],
             &registry,
-        );
-        Self {
+        )?;
+        Ok(Self {
             write_stage,
             write_attempts,
             write_requests: counter(
@@ -147,249 +148,249 @@ impl Prom {
                 "Write requests that finished (ok, conflict, or error).",
                 &["table"],
                 &registry,
-            ),
+            )?,
             write_conflicts: counter(
                 "iceberg_index_write_conflicts_total",
                 "Write requests that failed with a catalog commit conflict.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             write_errors: counter(
                 "iceberg_index_write_errors_total",
                 "Write requests that failed for a reason other than conflict.",
                 &["table"],
                 &registry,
-            ),
-            write_rows: counter("iceberg_index_write_rows_total", "Incoming rows on successful writes.", &["table"], &registry),
+            )?,
+            write_rows: counter("iceberg_index_write_rows_total", "Incoming rows on successful writes.", &["table"], &registry)?,
             write_index_entries: counter(
                 "iceberg_index_write_index_entries_total",
                 "Index entries written on successful writes.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             query_stage: hist(
                 "iceberg_index_query_stage_duration_seconds",
                 "Lookup duration by stage (plan, index, point_read, data_scan, total).",
                 &["table", "stage"],
                 &QUERY_BUCKETS,
                 &registry,
-            ),
+            )?,
             query_requests: counter(
                 "iceberg_index_query_requests_total",
                 "Key-lookup requests that finished.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             query_layout_scans: counter(
                 "iceberg_index_query_layout_scans_total",
                 "Lookups that scanned because the dominant file has no offset index.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             query_used_index: counter(
                 "iceberg_index_query_used_index_total",
                 "Lookups that used a secondary index.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             query_catchup_files: counter(
                 "iceberg_index_query_catchup_files_total",
                 "Base files scanned because the index lagged the snapshot.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             query_footer_hits: counter(
                 "iceberg_index_query_footer_hits_total",
                 "Parquet footers served from the metadata cache.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             query_footer_misses: counter(
                 "iceberg_index_query_footer_misses_total",
                 "Parquet footers loaded from storage.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             optimize_stage: hist(
                 "iceberg_index_optimize_stage_duration_seconds",
                 "Background data compact / manifest rewrite duration by stage (lock_wait, total).",
                 &["table", "stage"],
                 &WRITE_BUCKETS,
                 &registry,
-            ),
+            )?,
             optimize_runs: counter(
                 "iceberg_index_optimize_runs_total",
                 "Optimizer ticks that ran a compact or manifest rewrite (ok or fail).",
                 &["table"],
                 &registry,
-            ),
+            )?,
             optimize_failures: counter(
                 "iceberg_index_optimize_failures_total",
                 "Optimizer ticks that returned an error.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             optimize_skips: counter(
                 "iceberg_index_optimize_skips_total",
                 "Optimizer ticks that decided Skip.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             index_compact_duration: hist(
                 "iceberg_index_index_compact_duration_seconds",
                 "Background index compaction duration.",
                 &["table"],
                 &WRITE_BUCKETS,
                 &registry,
-            ),
+            )?,
             index_compact_runs: counter(
                 "iceberg_index_index_compact_runs_total",
                 "Background index compaction attempts.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             index_compact_failures: counter(
                 "iceberg_index_index_compact_failures_total",
                 "Background index compaction attempts that failed.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             index_compact_files_rewritten: counter(
                 "iceberg_index_index_compact_files_rewritten_total",
                 "Index files removed because their bucket was rewritten.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             index_compact_files_kept: counter(
                 "iceberg_index_index_compact_files_kept_total",
                 "Index files left on their existing paths by a bucket rewrite.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             ingest_admissions: counter(
                 "iceberg_index_ingest_admissions_total",
                 "Requests admitted to a ring. One event per request, not per waiter.",
                 &["table", "group", "mode"],
                 &registry,
-            ),
+            )?,
             ingest_rejections: counter(
                 "iceberg_index_ingest_rejections_total",
                 "Requests refused before or instead of a base submission.",
                 &["table", "group", "mode", "reason"],
                 &registry,
-            ),
+            )?,
             ingest_seals: counter(
                 "iceberg_index_ingest_seals_total",
                 "Physical buckets sealed. One event per slot generation.",
                 &["group", "reason"],
                 &registry,
-            ),
+            )?,
             ingest_flushes: counter(
                 "iceberg_index_ingest_flushes_total",
                 "Terminal outcomes of one destination batch. Not multiplied by waiters.",
                 &["table", "group", "mode", "outcome"],
                 &registry,
-            ),
+            )?,
             ingest_catalog_attempts: counter(
                 "iceberg_index_ingest_catalog_attempts_total",
                 "Sink calls for a destination flush, including conflict retries.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             ingest_flush_index_entries: counter(
                 "iceberg_index_ingest_flush_index_entries_total",
                 "Index entries from one successful destination flush, counted once.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             ingest_flush_rows: counter(
                 "iceberg_index_ingest_flush_rows_total",
                 "Rows written by one successful destination flush, counted once.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             ingest_pool_high_water: gauge(
                 "iceberg_index_ingest_pool_high_water_bytes",
                 "Peak bytes held in an ingestion ledger pool. This is the ledger, not process RSS.",
                 &["pool"],
                 &registry,
-            ),
+            )?,
             table_data_files: gauge(
                 "iceberg_index_table_data_files",
                 "Live data files in the current snapshot.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             table_mean_file_bytes: gauge(
                 "iceberg_index_table_mean_file_bytes",
                 "Mean live data-file size in bytes.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             table_manifests: gauge(
                 "iceberg_index_table_manifests",
                 "Manifests in the current snapshot's manifest list.",
                 &["table"],
                 &registry,
-            ),
-            table_snapshots: gauge("iceberg_index_table_snapshots", "Snapshots in table metadata.", &["table"], &registry),
+            )?,
+            table_snapshots: gauge("iceberg_index_table_snapshots", "Snapshots in table metadata.", &["table"], &registry)?,
             table_delete_files: gauge(
                 "iceberg_index_table_delete_files",
                 "Delete files referenced by the current snapshot. Counted from the file plan, not by reading delete files.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             table_data_files_threshold: gauge(
                 "iceberg_index_table_data_files_threshold",
                 "Prometheus alert input for data-file count. This process does not alert.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             table_manifests_threshold: gauge(
                 "iceberg_index_table_manifests_threshold",
                 "Prometheus alert input for manifest count. This process does not alert.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             table_delete_files_threshold: gauge(
                 "iceberg_index_table_delete_files_threshold",
                 "Prometheus alert input for delete-file count, equal to min_delete_files. This process does not alert.",
                 &["table"],
                 &registry,
-            ),
+            )?,
             table_open_partition: gauge(
                 "iceberg_index_table_open_partition",
                 "1 for the open partition. partition=\"table\" is the whole table when the spec is unpartitioned.",
                 &["table", "partition"],
                 &registry,
-            ),
+            )?,
             registry,
-        }
+        })
     }
 }
 
-fn gauge(name: &'static str, help: &'static str, labels: &[&str], registry: &Registry) -> IntGaugeVec {
-    let v = IntGaugeVec::new(Opts::new(name, help), labels).unwrap_or_else(|e| panic!("prometheus {name}: {e}"));
+fn gauge(name: &'static str, help: &'static str, labels: &[&str], registry: &Registry) -> iceberg::Result<IntGaugeVec> {
+    let v = IntGaugeVec::new(Opts::new(name, help), labels).map_err(crate::error::ext(&format!("prometheus {name}")))?;
     registry
         .register(Box::new(v.clone()))
-        .unwrap_or_else(|e| panic!("prometheus register {name}: {e}"));
-    v
+        .map_err(crate::error::ext(&format!("prometheus register {name}")))?;
+    Ok(v)
 }
 
-fn hist(name: &'static str, help: &'static str, labels: &[&str], buckets: &[f64], registry: &Registry) -> HistogramVec {
-    let v = HistogramVec::new(HistogramOpts::new(name, help).buckets(buckets.to_vec()), labels).unwrap_or_else(|e| panic!("prometheus {name}: {e}"));
+fn hist(name: &'static str, help: &'static str, labels: &[&str], buckets: &[f64], registry: &Registry) -> iceberg::Result<HistogramVec> {
+    let v = HistogramVec::new(HistogramOpts::new(name, help).buckets(buckets.to_vec()), labels).map_err(crate::error::ext(&format!("prometheus {name}")))?;
     registry
         .register(Box::new(v.clone()))
-        .unwrap_or_else(|e| panic!("prometheus register {name}: {e}"));
-    v
+        .map_err(crate::error::ext(&format!("prometheus register {name}")))?;
+    Ok(v)
 }
 
-fn counter(name: &'static str, help: &'static str, labels: &[&str], registry: &Registry) -> IntCounterVec {
-    let v = IntCounterVec::new(Opts::new(name, help), labels).unwrap_or_else(|e| panic!("prometheus {name}: {e}"));
+fn counter(name: &'static str, help: &'static str, labels: &[&str], registry: &Registry) -> iceberg::Result<IntCounterVec> {
+    let v = IntCounterVec::new(Opts::new(name, help), labels).map_err(crate::error::ext(&format!("prometheus {name}")))?;
     registry
         .register(Box::new(v.clone()))
-        .unwrap_or_else(|e| panic!("prometheus register {name}: {e}"));
-    v
+        .map_err(crate::error::ext(&format!("prometheus register {name}")))?;
+    Ok(v)
 }
 
 /// Lock-protected rings keyed by `namespace.table`, plus a private Prometheus registry.
@@ -398,21 +399,15 @@ pub(crate) struct FlightRing {
     prom: Prom,
 }
 
-impl Default for FlightRing {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl FlightRing {
-    pub(crate) fn new() -> Self {
-        Self {
+    pub(crate) fn new() -> iceberg::Result<Self> {
+        Ok(Self {
             inner: Mutex::new(HashMap::new()),
-            prom: Prom::new(),
-        }
+            prom: Prom::new()?,
+        })
     }
 
-    pub(crate) fn record_query(&self, table: &str, column: &str, keys: &[Datum], stats: &LookupStats) {
+    pub(crate) fn record_query(&self, table: &str, column: &str, keys: &[Datum], stats: &LookupStats) -> iceberg::Result<()> {
         let mut stored = keys.to_vec();
         stored.truncate(KEY_CAP);
         let duration_us = stats.plan_us + stats.index_us + stats.point_read_us + stats.data_scan_us;
@@ -430,7 +425,7 @@ impl FlightRing {
                 plan_cached: stats.plan_cached,
                 plan_us: stats.plan_us,
             },
-        );
+        )?;
         let t = &[table];
         let p = &self.prom;
         p.query_requests.with_label_values(t).inc();
@@ -448,9 +443,10 @@ impl FlightRing {
         p.query_stage.with_label_values(&[table, "point_read"]).observe(us_to_s(stats.point_read_us));
         p.query_stage.with_label_values(&[table, "data_scan"]).observe(us_to_s(stats.data_scan_us));
         p.query_stage.with_label_values(&[table, "total"]).observe(us_to_s(duration_us));
+        Ok(())
     }
 
-    pub(crate) fn record_write(&self, table: &str, sample: WriteSample) {
+    pub(crate) fn record_write(&self, table: &str, sample: WriteSample) -> iceberg::Result<()> {
         self.push(
             table,
             Sample::Write {
@@ -458,7 +454,7 @@ impl FlightRing {
                 duration_ms: sample.duration_ms,
                 index_entries: sample.index_entries,
             },
-        );
+        )?;
         let t = &[table];
         let p = &self.prom;
         p.write_requests.with_label_values(t).inc();
@@ -479,6 +475,7 @@ impl FlightRing {
         if sample.attempts > 0 {
             p.write_attempts.with_label_values(t).observe(f64::from(sample.attempts));
         }
+        Ok(())
     }
 
     pub(crate) fn record_optimize(&self, table: &str, ok: bool, skipped: bool, duration_ms: u64, lock_wait_ms: u64) {
@@ -552,19 +549,20 @@ impl FlightRing {
         }
     }
 
-    fn push(&self, table: &str, sample: Sample) {
-        let mut map = self.inner.lock().unwrap();
+    fn push(&self, table: &str, sample: Sample) -> iceberg::Result<()> {
+        let mut map = mutex_lock(&self.inner, "flight ring")?;
         let ring = map.entry(table.to_string()).or_default();
         if ring.len() >= CAP {
             ring.pop_front();
         }
         ring.push_back(sample);
+        Ok(())
     }
 
-    pub(crate) fn window(&self, table: &str) -> FlightWindow {
-        let map = self.inner.lock().unwrap();
+    pub(crate) fn window(&self, table: &str) -> iceberg::Result<FlightWindow> {
+        let map = mutex_lock(&self.inner, "flight ring")?;
         let Some(ring) = map.get(table) else {
-            return FlightWindow::default();
+            return Ok(FlightWindow::default());
         };
         let mut out = FlightWindow::default();
         let mut write_ms = Vec::new();
@@ -610,7 +608,7 @@ impl FlightRing {
         }
         out.write_p50_ms = p50_f64(&mut write_ms);
         out.plan_us_p50 = p50_u64(&mut plan_us);
-        out
+        Ok(out)
     }
 
     /// Gauges from one [`crate::optimize::TableHealth`]. Thresholds are scrape values, not alerts.
@@ -645,10 +643,10 @@ impl FlightRing {
         Ok((buf, encoder.format_type().to_string()))
     }
 
-    pub(crate) fn column_history(&self, table: &str, column: &str) -> ColumnHistory {
-        let map = self.inner.lock().unwrap();
+    pub(crate) fn column_history(&self, table: &str, column: &str) -> iceberg::Result<ColumnHistory> {
+        let map = mutex_lock(&self.inner, "flight ring")?;
         let Some(ring) = map.get(table) else {
-            return ColumnHistory::default();
+            return Ok(ColumnHistory::default());
         };
         let mut out = ColumnHistory::default();
         for s in ring {
@@ -686,14 +684,14 @@ impl FlightRing {
                 out.replay.push(keys.clone());
             }
         }
-        out
+        Ok(out)
     }
 
     /// Query counts per column, highest first.
-    pub(crate) fn query_columns(&self, table: &str) -> Vec<(String, u32)> {
-        let map = self.inner.lock().unwrap();
+    pub(crate) fn query_columns(&self, table: &str) -> iceberg::Result<Vec<(String, u32)>> {
+        let map = mutex_lock(&self.inner, "flight ring")?;
         let Some(ring) = map.get(table) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut counts: HashMap<String, u32> = HashMap::new();
         for s in ring {
@@ -703,7 +701,7 @@ impl FlightRing {
         }
         let mut v: Vec<(String, u32)> = counts.into_iter().collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        v
+        Ok(v)
     }
 }
 
@@ -737,14 +735,14 @@ mod tests {
 
     #[test]
     fn wraps_and_exposes_prometheus_text() {
-        let ring = FlightRing::default();
+        let ring = FlightRing::new().unwrap();
         let stats = LookupStats {
             layout_scan: true,
             plan_us: 1_000,
             ..LookupStats::default()
         };
         for _ in 0..CAP + 10 {
-            ring.record_query("ns.a", "email", &[Datum::string("a@x")], &stats);
+            ring.record_query("ns.a", "email", &[Datum::string("a@x")], &stats).unwrap();
         }
         ring.record_write(
             "ns.b",
@@ -759,19 +757,20 @@ mod tests {
                 attempts: 1,
                 rows: 2,
             },
-        );
-        let a = ring.window("ns.a");
+        )
+        .unwrap();
+        let a = ring.window("ns.a").unwrap();
         assert_eq!(a.queries, CAP as u32);
         assert_eq!(a.layout_scans, CAP as u32);
         assert_eq!(a.conflicts, 0);
-        let b = ring.window("ns.b");
+        let b = ring.window("ns.b").unwrap();
         assert_eq!(b.conflicts, 1);
         assert_eq!(b.queries, 0);
         assert_eq!(b.writes, 1);
-        let hist = ring.column_history("ns.a", "email");
+        let hist = ring.column_history("ns.a", "email").unwrap();
         assert_eq!(hist.queries, CAP as u32);
         assert_eq!(hist.median_keys(), 1);
-        assert_eq!(ring.query_columns("ns.a")[0].0, "email");
+        assert_eq!(ring.query_columns("ns.a").unwrap()[0].0, "email");
 
         let (body, content_type) = ring.encode_prometheus().unwrap();
         let text = String::from_utf8(body).unwrap();
@@ -789,7 +788,7 @@ mod tests {
 
     #[test]
     fn replay_counts_four_admissions_one_seal_two_flushes() {
-        let ring = FlightRing::default();
+        let ring = FlightRing::new().unwrap();
         let group = "shared:telemetry";
         ring.record_ingest_admission("ns.meter_readings", group, "merge_on_read");
         ring.record_ingest_admission("ns.alerts", group, "append");

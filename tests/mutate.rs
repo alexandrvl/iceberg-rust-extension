@@ -19,8 +19,7 @@ use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator,
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
-use iceberg_index_ext::commit::{CatalogSwapCommitter, TableChange, TableCommitter};
-use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
+use iceberg_index_ext::{CatalogSwapCommitter, CommitInterceptor, InterceptingCommitter, RowFilter, TableChange, TableCommitter, UpdateFn};
 use iceberg_index_ext::{
     CreateIndexOptions, DataCompactionOptions, IndexManager, IndexOrigin, IndexUse, IndexedQuery, Maintenance, RefreshOutcome, RowMutator, Selection, WriteMode,
 };
@@ -324,19 +323,21 @@ async fn predicate_delete_without_index_and_lagging_index() {
     assert_eq!(m.delete(&env.ident, Selection::All, None).await.unwrap().rows, 0);
 }
 
-/// Committer that commits an unrelated append before the first real commit, forcing one
-/// conflict + retry.
+fn hooked(catalog: Arc<dyn Catalog>, hook: impl CommitInterceptor + 'static) -> Arc<dyn TableCommitter> {
+    Arc::new(InterceptingCommitter::new(Arc::new(CatalogSwapCommitter::new(catalog)), Arc::new(hook)))
+}
+
+/// Commits an unrelated append before the first real commit, forcing one conflict + retry.
 #[derive(Debug)]
 struct Racing {
-    inner: CatalogSwapCommitter,
     raced: std::sync::atomic::AtomicBool,
     catalog: Arc<dyn Catalog>,
     ident: TableIdent,
 }
 
 #[async_trait::async_trait]
-impl TableCommitter for Racing {
-    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+impl CommitInterceptor for Racing {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
         if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let env_like = Env {
                 _dir: tempfile::tempdir().unwrap(),
@@ -345,10 +346,7 @@ impl TableCommitter for Racing {
             };
             append(&env_like, 5100..5110, 10).await;
         }
-        self.inner.commit(changes).await
-    }
-    fn atomic_multi_table(&self) -> bool {
-        false
+        Ok(())
     }
 }
 
@@ -356,27 +354,29 @@ impl TableCommitter for Racing {
 async fn conflict_is_retried() {
     let env = setup(FormatVersion::V3).await;
     append(&env, 0..100, 100).await;
+    let files_before = warehouse_table_files(&env);
     let racing = Racing {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         raced: false.into(),
         catalog: env.catalog.clone(),
         ident: env.ident.clone(),
     };
-    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
     let o = m.delete(&env.ident, by_email(&["user1@example.com"]), None).await.unwrap();
     assert_eq!(o.attempts, 2);
     assert_eq!(o.rows, 1);
+    assert!(o.snapshot_id.is_some(), "{o:?}");
     assert_eq!(scan_rows(&env, Some(&["user1@example.com"])).await, vec![]);
     assert_eq!(scan_rows(&env, None).await.len(), 99 + 10);
+    // Concurrent append plus the reused deletion vector. A replan would write the delete again.
+    assert_eq!(warehouse_table_files(&env), files_before + 2);
 
     // With retries disabled the conflict surfaces.
     let racing = Racing {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         raced: false.into(),
         catalog: env.catalog.clone(),
         ident: env.ident.clone(),
     };
-    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing)).with_max_attempts(1);
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing)).with_max_attempts(1);
     let e = m.delete(&env.ident, by_email(&["user2@example.com"]), None).await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::CatalogCommitConflicts);
 }
@@ -388,15 +388,15 @@ async fn overlapping_conflict_is_replanned() {
     let env = setup(FormatVersion::V3).await;
     append(&env, 0..20, 20).await;
     let racing = Rewriting {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         raced: false.into(),
         catalog: env.catalog.clone(),
         ident: env.ident.clone(),
     };
-    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
     let o = m.delete(&env.ident, Selection::All, Some(id_filter(|id| id == 1))).await.unwrap();
     assert_eq!(o.attempts, 2);
     assert_eq!(o.rows, 1);
+    assert!(o.snapshot_id.is_some(), "{o:?}");
     assert!(scan_rows(&env, Some(&["user1@example.com"])).await.is_empty());
     assert_eq!(scan_rows(&env, None).await.len(), 19);
 }
@@ -404,23 +404,19 @@ async fn overlapping_conflict_is_replanned() {
 /// Rewrites every current data file before the caller's commit, so the caller's files are gone.
 #[derive(Debug)]
 struct Rewriting {
-    inner: CatalogSwapCommitter,
     raced: std::sync::atomic::AtomicBool,
     catalog: Arc<dyn Catalog>,
     ident: TableIdent,
 }
 
 #[async_trait::async_trait]
-impl TableCommitter for Rewriting {
-    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+impl CommitInterceptor for Rewriting {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
         if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let inner = RowMutator::new(self.catalog.clone(), Arc::new(CatalogSwapCommitter::new(self.catalog.clone())));
             inner.update(&self.ident, Selection::All, None, add_amount(0)).await?;
         }
-        self.inner.commit(changes).await
-    }
-    fn atomic_multi_table(&self) -> bool {
-        false
+        Ok(())
     }
 }
 
@@ -456,7 +452,7 @@ async fn stale_pointers_after_rewrite_are_dropped() {
 #[tokio::test]
 async fn rest_commit_request_shape_and_status_mapping() {
     use iceberg::{TableRequirement, TableUpdate};
-    use iceberg_index_ext::rest_commit::RestCommitter;
+    use iceberg_index_ext::RestCommitter;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let change = TableChange {
@@ -516,26 +512,22 @@ async fn rest_commit_request_shape_and_status_mapping() {
     assert!(lower.contains("authorization: bearer tok"));
 }
 
-/// Committer that applies the commit and then reports a failure (lost response).
+/// Applies the commit and then reports a failure (lost response).
 #[derive(Debug)]
 struct LostResponse {
-    inner: CatalogSwapCommitter,
     conflict: bool,
 }
 
 #[async_trait::async_trait]
-impl TableCommitter for LostResponse {
-    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
-        self.inner.commit(changes).await?;
+impl CommitInterceptor for LostResponse {
+    async fn after_commit(&self, _changes: &[TableChange], result: iceberg::Result<()>) -> iceberg::Result<()> {
+        result?;
         let kind = if self.conflict {
             ErrorKind::CatalogCommitConflicts
         } else {
             ErrorKind::Unexpected
         };
         Err(iceberg::Error::new(kind, "response lost"))
-    }
-    fn atomic_multi_table(&self) -> bool {
-        false
     }
 }
 
@@ -544,11 +536,8 @@ async fn applied_commit_with_error_is_not_reapplied() {
     for conflict in [true, false] {
         let env = setup(FormatVersion::V3).await;
         append(&env, 0..100, 100).await;
-        let c = LostResponse {
-            inner: CatalogSwapCommitter::new(env.catalog.clone()),
-            conflict,
-        };
-        let m = RowMutator::new(env.catalog.clone(), Arc::new(c));
+        let c = LostResponse { conflict };
+        let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), c));
         let o = m.update(&env.ident, by_email(&["user1@example.com"]), None, add_amount(1)).await.unwrap();
         assert_eq!((o.rows, o.attempts), (1, 1));
         // Exactly one increment despite the error.
@@ -560,7 +549,7 @@ async fn applied_commit_with_error_is_not_reapplied() {
 async fn swap_committer_detects_concurrent_transaction() {
     let env = setup(FormatVersion::V3).await;
     let t = append(&env, 0..10, 10).await;
-    let mut snap = iceberg_index_ext::snapshot::SnapshotBuilder::new(&t);
+    let mut snap = iceberg_index_ext::SnapshotBuilder::new(&t);
     snap.set_summary_property("x", "y");
     let change = snap.build().await.unwrap();
     // A normal Transaction commits in between (moves the metadata location, not `main`).
@@ -581,7 +570,7 @@ async fn swap_committer_detects_concurrent_transaction() {
 async fn equality_delete(env: &Env, ids: &[i64]) {
     use iceberg::arrow::arrow_schema_to_schema;
     use iceberg::writer::base_writer::equality_delete_writer::{EqualityDeleteFileWriterBuilder, EqualityDeleteWriterConfig};
-    use iceberg_index_ext::snapshot::SnapshotBuilder;
+    use iceberg_index_ext::SnapshotBuilder;
 
     let table = env.catalog.load_table(&env.ident).await.unwrap();
     let schema = table.metadata().current_schema().clone();
@@ -1105,6 +1094,7 @@ async fn write_rows_append_matches_scan(version: FormatVersion) {
     let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
     assert!(o.index_entries > 0, "{o:?}");
     assert_eq!(o.rows, 2);
+    assert!(o.snapshot_id.is_some(), "{o:?}");
     assert_eq!(scan_ids(&env, None).await, vec![(0, 0), (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)]);
     assert_eq!(lookup_ids(&env, &[4, 5]).await, scan_ids(&env, Some(&[4, 5])).await);
 }
@@ -1118,6 +1108,7 @@ async fn write_rows_merge_on_read(version: FormatVersion, fmt: DataFileFormat) {
     let o = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap();
     assert!(o.index_entries > 0, "{o:?}");
     assert_eq!(o.rows, 2);
+    assert!(o.snapshot_id.is_some(), "{o:?}");
     let expect = vec![(0, 0), (1, 999), (2, 20), (3, 30), (9, 90)];
     assert_eq!(scan_ids(&env, None).await, expect);
     assert_eq!(lookup_ids(&env, &[0, 1, 2, 3, 9]).await, scan_ids(&env, Some(&[0, 1, 2, 3, 9])).await);
@@ -1150,6 +1141,8 @@ async fn write_rows_merge_on_write(version: FormatVersion) {
     let batch = id_batch(&env, &[(1, "replaced@example.com", 999), (9, "new@example.com", 90)]).await;
     let o = m.write_rows(&env.ident, WriteMode::MergeOnWrite, Some("id"), vec![batch]).await.unwrap();
     assert!(o.index_entries > 0, "{o:?}");
+    assert_eq!(o.rows, 2);
+    assert!(o.snapshot_id.is_some(), "{o:?}");
     let expect = vec![(0, 0), (1, 999), (2, 20), (3, 30), (9, 90)];
     assert_eq!(scan_ids(&env, None).await, expect);
     assert_eq!(lookup_ids(&env, &[0, 1, 2, 3, 9]).await, scan_ids(&env, Some(&[0, 1, 2, 3, 9])).await);
@@ -1308,25 +1301,28 @@ async fn write_rows_rejects_duplicate_primary_key() {
 async fn write_rows_conflict_is_retried() {
     let env = setup(FormatVersion::V3).await;
     append(&env, 0..10, 10).await;
+    let parquet_before = warehouse_table_files(&env);
     let racing = Racing {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         raced: false.into(),
         catalog: env.catalog.clone(),
         ident: env.ident.clone(),
     };
-    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
     let batch = id_batch(&env, &[(20, "n@example.com", 1)]).await;
     let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
     assert_eq!(o.attempts, 2);
+    assert_eq!(o.rows, 1);
+    assert!(o.snapshot_id.is_some(), "{o:?}");
     let all = scan_ids(&env, None).await;
     assert_eq!(all.iter().filter(|r| r.0 == 20).count(), 1);
     assert_eq!(all.len(), 21);
+    // Concurrent append plus the reused seed file. A replan would write the seed a second time.
+    assert_eq!(warehouse_table_files(&env), parquet_before + 2);
 }
 
 /// Inserts one more row for `id` into a new data file on the first commit call.
 #[derive(Debug)]
 struct SameKeyInsert {
-    inner: CatalogSwapCommitter,
     raced: std::sync::atomic::AtomicBool,
     catalog: Arc<dyn Catalog>,
     ident: TableIdent,
@@ -1334,8 +1330,8 @@ struct SameKeyInsert {
 }
 
 #[async_trait::async_trait]
-impl TableCommitter for SameKeyInsert {
-    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+impl CommitInterceptor for SameKeyInsert {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
         if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let env_like = Env {
                 _dir: tempfile::tempdir().unwrap(),
@@ -1344,21 +1340,20 @@ impl TableCommitter for SameKeyInsert {
             };
             append(&env_like, self.id..self.id + 1, 1).await;
         }
-        self.inner.commit(changes).await
-    }
-    fn atomic_multi_table(&self) -> bool {
-        false
+        Ok(())
     }
 }
 
-fn same_key_insert(env: &Env, id: i64) -> Arc<SameKeyInsert> {
-    Arc::new(SameKeyInsert {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
-        raced: false.into(),
-        catalog: env.catalog.clone(),
-        ident: env.ident.clone(),
-        id,
-    })
+fn same_key_insert(env: &Env, id: i64) -> Arc<dyn TableCommitter> {
+    hooked(
+        env.catalog.clone(),
+        SameKeyInsert {
+            raced: false.into(),
+            catalog: env.catalog.clone(),
+            ident: env.ident.clone(),
+            id,
+        },
+    )
 }
 
 /// A same-key insert in another file is file-disjoint, so it must be planned again.
@@ -1416,7 +1411,7 @@ async fn i08_char_snapshot_requirements_are_uuid_and_ref() {
     let table = append(&env, 0..2, 2).await;
     let schema_id = table.metadata().current_schema_id();
     let spec_id = table.metadata().default_partition_spec_id();
-    let mut snap = iceberg_index_ext::snapshot::SnapshotBuilder::new(&table);
+    let mut snap = iceberg_index_ext::SnapshotBuilder::new(&table);
     snap.set_summary_property("probe", "1");
     let change = snap.build().await.unwrap();
     assert_eq!(change.requirements.len(), 4, "{:?}", change.requirements);
@@ -1440,7 +1435,6 @@ async fn i08_char_snapshot_requirements_are_uuid_and_ref() {
 /// Records base-table requirements, and appends unrelated rows on the first commit.
 #[derive(Debug)]
 struct RecordRestage {
-    inner: CatalogSwapCommitter,
     base: TableIdent,
     catalog: Arc<dyn Catalog>,
     raced: std::sync::atomic::AtomicBool,
@@ -1448,8 +1442,8 @@ struct RecordRestage {
 }
 
 #[async_trait::async_trait]
-impl TableCommitter for RecordRestage {
-    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+impl CommitInterceptor for RecordRestage {
+    async fn before_commit(&self, changes: &[TableChange]) -> iceberg::Result<()> {
         if let Some(change) = changes.iter().find(|change| change.ident == self.base) {
             self.seen.lock().unwrap().push(serde_json::to_value(&change.requirements).unwrap());
         }
@@ -1461,10 +1455,7 @@ impl TableCommitter for RecordRestage {
             };
             append(&env_like, 5100..5110, 10).await;
         }
-        self.inner.commit(changes).await
-    }
-    fn atomic_multi_table(&self) -> bool {
-        false
+        Ok(())
     }
 }
 
@@ -1480,13 +1471,12 @@ async fn i08_append_restage_keeps_admitted_schema_requirement() {
     let spec_id = table.metadata().default_partition_spec_id();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let racing = RecordRestage {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         base: env.ident.clone(),
         catalog: env.catalog.clone(),
         raced: false.into(),
         seen: seen.clone(),
     };
-    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
     let batch = id_batch(&env, &[(20, "n@example.com", 1)]).await;
     let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
     assert_eq!(o.attempts, 2, "{o:?}");
@@ -1512,15 +1502,14 @@ async fn i08_append_restage_keeps_admitted_schema_requirement() {
 /// without touching data files. The in-flight merge no longer matches its admitted schema.
 #[derive(Debug)]
 struct SchemaChange {
-    inner: CatalogSwapCommitter,
     raced: std::sync::atomic::AtomicBool,
     catalog: Arc<dyn Catalog>,
     ident: TableIdent,
 }
 
 #[async_trait::async_trait]
-impl TableCommitter for SchemaChange {
-    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+impl CommitInterceptor for SchemaChange {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
         if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let table = self.catalog.load_table(&self.ident).await?;
             let tx = Transaction::new(&table);
@@ -1530,10 +1519,7 @@ impl TableCommitter for SchemaChange {
                 .apply(tx)?;
             tx.commit(self.catalog.as_ref()).await?;
         }
-        self.inner.commit(changes).await
-    }
-    fn atomic_multi_table(&self) -> bool {
-        false
+        Ok(())
     }
 }
 
@@ -1544,16 +1530,15 @@ async fn i08_schema_change_is_binding_changed() {
     index_id(&env).await;
     let before = env.catalog.load_table(&env.ident).await.unwrap().metadata().current_schema_id();
     let racing = SchemaChange {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         raced: false.into(),
         catalog: env.catalog.clone(),
         ident: env.ident.clone(),
     };
-    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
     let batch = id_batch(&env, &[(1, "replaced@example.com", 999)]).await;
     let err = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap_err();
     assert!(err.to_string().contains("binding_changed"), "{err}");
-    assert!(!iceberg_index_ext::commit::is_conflict(&err), "{err}");
+    assert!(!iceberg_index_ext::is_conflict(&err), "{err}");
     assert_eq!(scan_ids(&env, Some(&[1])).await, vec![(1, 10)]);
     assert_eq!(lookup_ids(&env, &[1]).await, scan_ids(&env, Some(&[1])).await);
     let after = env.catalog.load_table(&env.ident).await.unwrap().metadata().current_schema_id();
@@ -1565,17 +1550,15 @@ async fn i08_schema_change_is_binding_changed() {
 /// success and the merge is not planned again.
 #[derive(Debug)]
 struct LostBase {
-    inner: CatalogSwapCommitter,
     base: TableIdent,
     conflict: bool,
 }
 
 #[async_trait::async_trait]
-impl TableCommitter for LostBase {
-    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
-        let base = changes.iter().any(|change| change.ident == self.base);
-        self.inner.commit(changes).await?;
-        if base {
+impl CommitInterceptor for LostBase {
+    async fn after_commit(&self, changes: &[TableChange], result: iceberg::Result<()>) -> iceberg::Result<()> {
+        result?;
+        if changes.iter().any(|change| change.ident == self.base) {
             let kind = if self.conflict {
                 ErrorKind::CatalogCommitConflicts
             } else {
@@ -1584,9 +1567,6 @@ impl TableCommitter for LostBase {
             return Err(iceberg::Error::new(kind, "response lost"));
         }
         Ok(())
-    }
-    fn atomic_multi_table(&self) -> bool {
-        false
     }
 }
 
@@ -1600,11 +1580,13 @@ async fn i08_char_lost_response_is_not_replanned() {
             index_id(&env).await;
             let m = RowMutator::new(
                 env.catalog.clone(),
-                Arc::new(LostBase {
-                    inner: CatalogSwapCommitter::new(env.catalog.clone()),
-                    base: env.ident.clone(),
-                    conflict,
-                }),
+                hooked(
+                    env.catalog.clone(),
+                    LostBase {
+                        base: env.ident.clone(),
+                        conflict,
+                    },
+                ),
             );
             let batch = id_batch(&env, &[(1, "replaced@example.com", 999)]).await;
             let o = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap();
@@ -1620,12 +1602,9 @@ async fn i08_char_lost_response_is_not_replanned() {
 struct UnknownCommit;
 
 #[async_trait::async_trait]
-impl TableCommitter for UnknownCommit {
-    async fn commit(&self, _changes: Vec<TableChange>) -> iceberg::Result<()> {
-        Err(iceberg::Error::new(ErrorKind::CatalogCommitConflicts, "response lost").with_context(iceberg_index_ext::commit::COMMIT_STATE_UNKNOWN, "true"))
-    }
-    fn atomic_multi_table(&self) -> bool {
-        false
+impl CommitInterceptor for UnknownCommit {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
+        Err(iceberg::Error::new(ErrorKind::CatalogCommitConflicts, "response lost").with_context(iceberg_index_ext::COMMIT_STATE_UNKNOWN, "true"))
     }
 }
 
@@ -1635,11 +1614,11 @@ async fn i08_char_unknown_commit_is_not_retried() {
     append(&env, 0..4, 10).await;
     index_id(&env).await;
     let before = env.catalog.load_table(&env.ident).await.unwrap().metadata().current_snapshot_id();
-    let m = RowMutator::new(env.catalog.clone(), Arc::new(UnknownCommit));
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), UnknownCommit));
     let batch = id_batch(&env, &[(1, "replaced@example.com", 999)]).await;
     let err = m.write_rows(&env.ident, WriteMode::MergeOnRead, Some("id"), vec![batch]).await.unwrap_err();
-    assert!(err.to_string().contains(iceberg_index_ext::commit::COMMIT_STATE_UNKNOWN), "{err}");
-    assert!(!iceberg_index_ext::commit::is_conflict(&err));
+    assert!(err.to_string().contains(iceberg_index_ext::COMMIT_STATE_UNKNOWN), "{err}");
+    assert!(!iceberg_index_ext::is_conflict(&err));
     let after = env.catalog.load_table(&env.ident).await.unwrap().metadata().current_snapshot_id();
     assert_eq!(after, before);
     assert_eq!(scan_ids(&env, Some(&[1])).await, vec![(1, 10)]);
@@ -1660,8 +1639,27 @@ async fn append_one(env: &Env, id: i64) -> iceberg_index_ext::WriteOutcome {
 
 async fn idx_id_table(env: &Env) -> Table {
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_id").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), "idx_id").unwrap().unwrap();
     env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap()
+}
+
+fn warehouse_table_files(env: &Env) -> usize {
+    fn walk(path: &std::path::Path, n: &mut usize) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, n);
+            } else if matches!(path.extension().and_then(|ext| ext.to_str()), Some("parquet" | "puffin")) {
+                *n += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    walk(env._dir.path(), &mut n);
+    n
 }
 
 async fn index_data_files(env: &Env) -> BTreeSet<String> {
@@ -1925,7 +1923,7 @@ async fn shadow_index_is_maintained() {
     assert!(!r.stats.used_index, "{:?}", r.stats);
     assert_eq!(r.num_rows(), 1);
     let table = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(table.metadata(), "auto_email").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(table.metadata(), "auto_email").unwrap().unwrap();
     let forced = q.get_by_keys_on(&table, Some(&def), "email", &k, None).await.unwrap();
     assert!(forced.stats.used_index, "{:?}", forced.stats);
     assert_eq!(forced.num_rows(), 1);
@@ -1972,7 +1970,6 @@ async fn disabled_index_skipped_by_writers() {
 /// forcing repeated rebase conflicts on the same `CommitSeed`.
 #[derive(Debug)]
 struct MultiRacing {
-    inner: CatalogSwapCommitter,
     remaining: std::sync::atomic::AtomicI64,
     next_id: std::sync::atomic::AtomicI64,
     catalog: Arc<dyn Catalog>,
@@ -1980,8 +1977,8 @@ struct MultiRacing {
 }
 
 #[async_trait::async_trait]
-impl TableCommitter for MultiRacing {
-    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+impl CommitInterceptor for MultiRacing {
+    async fn before_commit(&self, changes: &[TableChange]) -> iceberg::Result<()> {
         let touches_base = changes.iter().any(|c| c.ident == self.ident);
         if touches_base && self.remaining.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0 {
             let base_id = self.next_id.fetch_add(10, std::sync::atomic::Ordering::SeqCst);
@@ -1992,11 +1989,7 @@ impl TableCommitter for MultiRacing {
             };
             append(&env_like, base_id..(base_id + 5), 5).await;
         }
-        self.inner.commit(changes).await
-    }
-
-    fn atomic_multi_table(&self) -> bool {
-        false
+        Ok(())
     }
 }
 
@@ -2006,33 +1999,43 @@ async fn rebase_retries_on_repeated_conflict_reusing_seed() {
     append(&env, 0..10, 10).await;
     index_id_with(&env, 4).await;
     let idx_files_before = index_data_files(&env).await.len();
+    let parquet_before = warehouse_table_files(&env);
 
     let racing = MultiRacing {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         remaining: std::sync::atomic::AtomicI64::new(2),
         next_id: std::sync::atomic::AtomicI64::new(5000),
         catalog: env.catalog.clone(),
         ident: env.ident.clone(),
     };
-    let m = RowMutator::new(env.catalog.clone(), Arc::new(racing));
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
     let batch = id_batch(&env, &[(20, "n@example.com", 200)]).await;
     let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
     // Initial attempt conflicted -> rebase 1 conflicted -> rebase 2 committed with the same seed.
     assert_eq!(o.attempts, 3, "{o:?}");
+    assert_eq!(o.rows, 1, "{o:?}");
+    assert!(o.snapshot_id.is_some(), "{o:?}");
+    // Concurrent appends leave the index behind the new parent, so rebase does not count those entries.
     // Non-atomic index commit from attempt 1 landed once and was NOT duplicated across rebases.
     assert_eq!(index_data_files(&env).await.len(), idx_files_before + 1);
     let all = scan_ids(&env, None).await;
     assert_eq!(all.iter().filter(|r| r.0 == 20).count(), 1);
     assert_eq!(all.len(), 21);
+    // Concurrent disjoint appends from the racing committer stay visible after rebase.
+    assert!(all.iter().any(|r| r.0 == 5000), "{all:?}");
+    assert!(all.iter().any(|r| r.0 == 5010), "{all:?}");
 
     let q = IndexedQuery::new(env.catalog.clone());
     let got = q.get_by_keys(&env.ident, "id", &[Datum::long(20)], None).await.unwrap();
     assert_eq!(rows(&got.batches), scan_ids(&env, Some(&[20])).await);
+    assert_eq!(lookup_ids(&env, &[5000]).await, scan_ids(&env, Some(&[5000])).await);
+    assert_eq!(lookup_ids(&env, &[5010]).await, scan_ids(&env, Some(&[5010])).await);
+    // Seed data, seed index, and two concurrent append files. A replan would write the seed again.
+    assert_eq!(warehouse_table_files(&env), parquet_before + 4);
 }
 
 async fn named_index_data_files(env: &Env, name: &str) -> usize {
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), name).unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), name).unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let tasks: Vec<_> = idx.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
     tasks.iter().map(|t| t.data_file_path().to_string()).collect::<BTreeSet<_>>().len()
@@ -2192,6 +2195,416 @@ async fn lookup_readings(env: &Env, keys: &[&str]) -> Vec<(String, String, bool)
         .await
         .unwrap();
     reading_rows(&r.batches)
+}
+
+/// A conflict with retries disabled must surface. Raising the attempt cap lets rebase finish.
+#[tokio::test]
+async fn rebase_stops_when_max_attempts_is_exhausted() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..10, 10).await;
+    index_id_with(&env, 4).await;
+    let racing = MultiRacing {
+        remaining: std::sync::atomic::AtomicI64::new(8),
+        next_id: std::sync::atomic::AtomicI64::new(8000),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing)).with_max_attempts(1);
+    let batch = id_batch(&env, &[(30, "m@example.com", 300)]).await;
+    let err = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+    assert!(scan_ids(&env, Some(&[30])).await.is_empty());
+}
+
+/// An append that loses to a concurrent disjoint delete still rebases, and the index stays usable.
+#[tokio::test]
+async fn append_rebases_after_a_disjoint_delete_and_keeps_the_index_current() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..20, 20).await;
+    index_id_with(&env, 4).await;
+    let idx_files_before = index_data_files(&env).await.len();
+    let racing = DisjointDelete {
+        raced: false.into(),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let batch = id_batch(&env, &[(40, "p@example.com", 400)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+    assert_eq!(o.attempts, 2, "{o:?}");
+    assert_eq!(o.rows, 1, "{o:?}");
+    assert!(o.snapshot_id.is_some(), "{o:?}");
+    assert!(o.index_entries > 0, "{o:?}");
+    assert!(scan_ids(&env, Some(&[1])).await.is_empty());
+    assert_eq!(lookup_ids(&env, &[40]).await, scan_ids(&env, Some(&[40])).await);
+    assert_eq!(lookup_ids(&env, &[2]).await, scan_ids(&env, Some(&[2])).await);
+    let base = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), "idx_id").unwrap().unwrap();
+    assert_eq!(def.synced_snapshot_id, base.metadata().current_snapshot_id());
+    // Rebase reuses the index file that already landed. A full replan would append another.
+    assert_eq!(index_data_files(&env).await.len(), idx_files_before + 1);
+}
+
+/// Committer that deletes one unrelated row before the first real commit.
+#[derive(Debug)]
+struct DisjointDelete {
+    raced: std::sync::atomic::AtomicBool,
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+}
+
+#[async_trait::async_trait]
+impl CommitInterceptor for DisjointDelete {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
+        if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let inner = RowMutator::new(self.catalog.clone(), Arc::new(CatalogSwapCommitter::new(self.catalog.clone())));
+            inner.delete(&self.ident, by_email(&["user1@example.com"]), None).await?;
+        }
+        Ok(())
+    }
+}
+
+/// A schema change during an append is not rebased. The retry reports `binding_changed`.
+#[tokio::test]
+async fn append_schema_change_is_binding_changed() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..4, 10).await;
+    index_id_with(&env, 4).await;
+    let racing = SchemaChange {
+        raced: false.into(),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let batch = id_batch(&env, &[(9, "s@example.com", 9)]).await;
+    let err = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap_err();
+    assert!(err.to_string().contains("binding_changed"), "{err}");
+    assert!(scan_ids(&env, Some(&[9])).await.is_empty());
+}
+
+/// A concurrent equality delete is not disjoint, so the append is planned again.
+#[tokio::test]
+async fn append_replans_after_a_concurrent_equality_delete() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..20, 20).await;
+    index_id_with(&env, 4).await;
+    let racing = EqualityRace {
+        raced: false.into(),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let batch = id_batch(&env, &[(40, "p@example.com", 400)]).await;
+    let files_before = warehouse_table_files(&env);
+    let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+    assert_eq!(o.attempts, 2, "{o:?}");
+    assert!(scan_ids(&env, Some(&[7])).await.is_empty());
+    assert_eq!(lookup_ids(&env, &[40]).await, scan_ids(&env, Some(&[40])).await);
+    assert_eq!(lookup_ids(&env, &[8]).await, scan_ids(&env, Some(&[8])).await);
+    // Equality delete, first-attempt data and index, and the replanned data file. A rebase would reuse the seed.
+    assert_eq!(warehouse_table_files(&env), files_before + 4);
+}
+
+/// Committer that writes an equality delete before the first real commit.
+#[derive(Debug)]
+struct EqualityRace {
+    raced: std::sync::atomic::AtomicBool,
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+}
+
+#[async_trait::async_trait]
+impl CommitInterceptor for EqualityRace {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
+        if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let env_like = Env {
+                _dir: tempfile::tempdir().unwrap(),
+                catalog: self.catalog.clone(),
+                ident: self.ident.clone(),
+            };
+            equality_delete(&env_like, &[7]).await;
+        }
+        Ok(())
+    }
+}
+
+/// After a conflict, a delete rebases onto a concurrent disjoint append and still removes the key.
+#[tokio::test]
+async fn delete_rebases_after_a_disjoint_append() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..20, 20).await;
+    let parquet_before = warehouse_table_files(&env);
+    let racing = Racing {
+        raced: false.into(),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let o = m.delete(&env.ident, by_email(&["user1@example.com"]), None).await.unwrap();
+    assert_eq!(o.attempts, 2, "{o:?}");
+    assert_eq!(o.rows, 1, "{o:?}");
+    assert!(o.snapshot_id.is_some(), "{o:?}");
+    assert!(scan_rows(&env, Some(&["user1@example.com"])).await.is_empty());
+    assert_eq!(scan_rows(&env, None).await.len(), 19 + 10);
+    // Concurrent append plus the reused deletion vector. A replan would write the delete again.
+    assert_eq!(warehouse_table_files(&env), parquet_before + 2);
+}
+
+/// Four disjoint conflicts exhaust the default attempt cap. One extra rebase would commit.
+#[tokio::test]
+async fn append_rebase_stops_at_max_attempts() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..10, 10).await;
+    index_id_with(&env, 4).await;
+    let racing = MultiRacing {
+        remaining: std::sync::atomic::AtomicI64::new(4),
+        next_id: std::sync::atomic::AtomicI64::new(9000),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let batch = id_batch(&env, &[(20, "n@example.com", 200)]).await;
+    let err = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+    assert!(scan_ids(&env, Some(&[20])).await.is_empty());
+}
+
+/// Same attempt cap on the delete rebase loop.
+#[tokio::test]
+async fn delete_rebase_stops_at_max_attempts() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..20, 20).await;
+    let racing = MultiRacing {
+        remaining: std::sync::atomic::AtomicI64::new(4),
+        next_id: std::sync::atomic::AtomicI64::new(9000),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let err = m.delete(&env.ident, by_email(&["user1@example.com"]), None).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+    assert_eq!(scan_ids(&env, Some(&[1])).await, vec![(1, 10)]);
+}
+
+/// A delete that loses two disjoint races still rebases the second time.
+#[tokio::test]
+async fn delete_rebases_twice_after_repeated_disjoint_appends() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..20, 20).await;
+    let racing = MultiRacing {
+        remaining: std::sync::atomic::AtomicI64::new(2),
+        next_id: std::sync::atomic::AtomicI64::new(6000),
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let o = m.delete(&env.ident, by_email(&["user1@example.com"]), None).await.unwrap();
+    assert_eq!(o.attempts, 3, "{o:?}");
+    assert!(scan_ids(&env, Some(&[1])).await.is_empty());
+    assert_eq!(scan_ids(&env, Some(&[6000])).await, vec![(6000, 60000)]);
+    assert_eq!(scan_ids(&env, Some(&[6010])).await, vec![(6010, 60100)]);
+}
+
+/// Committer that conflicts the first base commit, then returns a non-conflict error.
+#[derive(Debug)]
+struct FailAfterConflict {
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+    base_calls: std::sync::atomic::AtomicU32,
+    fail_on: u32,
+}
+
+#[async_trait::async_trait]
+impl CommitInterceptor for FailAfterConflict {
+    async fn before_commit(&self, changes: &[TableChange]) -> iceberg::Result<()> {
+        let touches_base = changes.iter().any(|c| c.ident == self.ident);
+        if touches_base {
+            let n = self.base_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let env_like = Env {
+                    _dir: tempfile::tempdir().unwrap(),
+                    catalog: self.catalog.clone(),
+                    ident: self.ident.clone(),
+                };
+                append(&env_like, 5100..5110, 10).await;
+                return Ok(());
+            }
+            if n == self.fail_on {
+                return Err(iceberg::Error::new(ErrorKind::Unexpected, "rebase boom"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn append_rebase_surfaces_a_non_conflict_error() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..10, 10).await;
+    let racing = FailAfterConflict {
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+        base_calls: std::sync::atomic::AtomicU32::new(0),
+        fail_on: 1,
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let batch = id_batch(&env, &[(20, "n@example.com", 200)]).await;
+    let err = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unexpected, "{err}");
+    assert!(err.to_string().contains("rebase boom"), "{err}");
+    assert!(scan_ids(&env, Some(&[20])).await.is_empty());
+}
+
+#[tokio::test]
+async fn delete_rebase_surfaces_a_non_conflict_error() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..20, 20).await;
+    let racing = FailAfterConflict {
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+        base_calls: std::sync::atomic::AtomicU32::new(0),
+        fail_on: 1,
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let err = m.delete(&env.ident, by_email(&["user1@example.com"]), None).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unexpected, "{err}");
+    assert!(err.to_string().contains("rebase boom"), "{err}");
+    assert_eq!(scan_rows(&env, Some(&["user1@example.com"])).await.len(), 1);
+}
+
+/// A non-conflict error on the first commit is returned. Retrying would hide it.
+#[derive(Debug)]
+struct FailFirstBase {
+    ident: TableIdent,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl CommitInterceptor for FailFirstBase {
+    async fn before_commit(&self, changes: &[TableChange]) -> iceberg::Result<()> {
+        if changes.iter().any(|c| c.ident == self.ident) && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(iceberg::Error::new(ErrorKind::Unexpected, "first commit boom"));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn append_does_not_retry_a_non_conflict_commit_error() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..10, 10).await;
+    let racing = FailFirstBase {
+        ident: env.ident.clone(),
+        failed: false.into(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let batch = id_batch(&env, &[(20, "n@example.com", 200)]).await;
+    let err = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unexpected, "{err}");
+    assert!(scan_ids(&env, Some(&[20])).await.is_empty());
+}
+
+#[tokio::test]
+async fn delete_does_not_retry_a_non_conflict_commit_error() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..20, 20).await;
+    let racing = FailFirstBase {
+        ident: env.ident.clone(),
+        failed: false.into(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let err = m.delete(&env.ident, by_email(&["user1@example.com"]), None).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unexpected, "{err}");
+    assert_eq!(scan_rows(&env, Some(&["user1@example.com"])).await.len(), 1);
+}
+
+/// First commit reports a conflict and applies nothing, so rebase must write the index files.
+#[derive(Debug)]
+struct ConflictOnce {
+    failed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl CommitInterceptor for ConflictOnce {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
+        if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(iceberg::Error::new(ErrorKind::CatalogCommitConflicts, "injected").with_retryable(true));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn append_rebase_writes_index_files_when_the_first_commit_lands_nothing() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..10, 10).await;
+    index_id_with(&env, 4).await;
+    let idx_files_before = index_data_files(&env).await.len();
+    let racing = ConflictOnce { failed: false.into() };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let batch = id_batch(&env, &[(20, "n@example.com", 200)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+    assert_eq!(o.attempts, 2, "{o:?}");
+    assert!(o.index_entries > 0, "{o:?}");
+    assert_eq!(lookup_ids(&env, &[20]).await, scan_ids(&env, Some(&[20])).await);
+    assert_eq!(index_data_files(&env).await.len(), idx_files_before + 1);
+}
+
+/// Rebase commit applies, then reports a lost response. The landed snapshot is success.
+#[derive(Debug)]
+struct LoseRebaseResponse {
+    catalog: Arc<dyn Catalog>,
+    ident: TableIdent,
+    base_calls: std::sync::atomic::AtomicU32,
+    lose_response: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl CommitInterceptor for LoseRebaseResponse {
+    async fn before_commit(&self, changes: &[TableChange]) -> iceberg::Result<()> {
+        let touches_base = changes.iter().any(|c| c.ident == self.ident);
+        if touches_base {
+            let n = self.base_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let env_like = Env {
+                    _dir: tempfile::tempdir().unwrap(),
+                    catalog: self.catalog.clone(),
+                    ident: self.ident.clone(),
+                };
+                append(&env_like, 5100..5110, 10).await;
+            } else {
+                self.lose_response.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+
+    async fn after_commit(&self, _changes: &[TableChange], result: iceberg::Result<()>) -> iceberg::Result<()> {
+        result?;
+        if self.lose_response.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(iceberg::Error::new(ErrorKind::Unexpected, "response lost"));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn append_rebase_treats_a_landed_snapshot_as_success() {
+    let env = setup(FormatVersion::V3).await;
+    append(&env, 0..10, 10).await;
+    index_id_with(&env, 4).await;
+    let racing = LoseRebaseResponse {
+        catalog: env.catalog.clone(),
+        ident: env.ident.clone(),
+        base_calls: std::sync::atomic::AtomicU32::new(0),
+        lose_response: false.into(),
+    };
+    let m = RowMutator::new(env.catalog.clone(), hooked(env.catalog.clone(), racing));
+    let batch = id_batch(&env, &[(20, "n@example.com", 200)]).await;
+    let o = m.write_rows(&env.ident, WriteMode::Append, None, vec![batch]).await.unwrap();
+    assert_eq!(o.attempts, 2, "{o:?}");
+    assert_eq!(scan_ids(&env, Some(&[20])).await, vec![(20, 200)]);
+    assert_eq!(lookup_ids(&env, &[20]).await, scan_ids(&env, Some(&[20])).await);
 }
 
 fn reading_rows(batches: &[RecordBatch]) -> Vec<(String, String, bool)> {

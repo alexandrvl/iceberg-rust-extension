@@ -363,7 +363,10 @@ impl TableSink for HttpSink {
         let (outcome, _) = with_commit_table(job.table.clone(), async {
             // Hold through lookup and commit. Scoping the guard to the `if` drops it too early.
             let _guard = if job.mode == WriteMode::MergeOnRead {
-                fresh_merge_guard(self.committer.as_ref()).await
+                match fresh_merge_guard(self.committer.as_ref()).await {
+                    Ok(guard) => guard,
+                    Err(err) => return Err(err),
+                }
             } else {
                 None
             };

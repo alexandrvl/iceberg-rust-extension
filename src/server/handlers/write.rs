@@ -122,7 +122,7 @@ pub async fn write(
         attempts: outcome.as_ref().map_or(0, |ok| ok.attempts),
         rows: outcome.as_ref().map_or(0, |ok| ok.rows),
     };
-    state.metrics.record_write(&key, sample);
+    state.metrics.record_write(&key, sample)?;
     let outcome = outcome.map_err(|err| if managed { ApiError::managed(err) } else { ApiError::from(err) })?;
     if outcome.snapshot_id.is_some() {
         super::super::state::schedule_index_compaction(&state, &loaded, &ident);
@@ -195,7 +195,10 @@ async fn direct_write(
     let (result, lock_wait_us) = with_commit_table(key.to_string(), async {
         // Hold through lookup and commit. An `if`-scoped guard drops before write_rows.
         let _guard = if fresh_guard {
-            fresh_merge_guard(state.committer.as_ref()).await
+            match fresh_merge_guard(state.committer.as_ref()).await {
+                Ok(guard) => guard,
+                Err(err) => return Err(err),
+            }
         } else {
             None
         };

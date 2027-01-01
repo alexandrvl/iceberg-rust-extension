@@ -14,6 +14,9 @@
 //!   and single-process setups.
 //! * `RestCommitter` (feature `rest-multi-commit`) — `POST /v1/{prefix}/transactions/commit`,
 //!   atomic across tables, optimistic concurrency enforced by the REST server.
+//!
+//! [`TableCommitter`] is sealed: only this crate implements it. Wrap a supported committer
+//! with [`InterceptingCommitter`] to observe a commit or inject a fault.
 
 use std::fmt::Debug;
 use std::str::FromStr;
@@ -54,11 +57,25 @@ pub enum CommitPhase {
     Rebase,
 }
 
+/// In-crate sealing token. Downstream crates cannot name this trait, so they cannot
+/// implement [`TableCommitter`].
+pub(crate) mod private {
+    pub trait Sealed {}
+}
+
 /// Commits [`TableChange`]s to a catalog.
+///
+/// Sealed: construct [`CatalogSwapCommitter`] or `RestCommitter`, or wrap one with
+/// [`InterceptingCommitter`]. Downstream crates cannot implement this trait.
 #[async_trait]
-pub trait TableCommitter: Send + Sync + Debug {
+pub trait TableCommitter: Send + Sync + Debug + private::Sealed {
     /// Commit all changes. A failed requirement must surface as
     /// [`ErrorKind::CatalogCommitConflicts`] so callers can rebase and retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a requirement fails, a metadata write fails, or the catalog
+    /// rejects the commit. A conflict uses [`ErrorKind::CatalogCommitConflicts`].
     async fn commit(&self, changes: Vec<TableChange>) -> Result<()>;
 
     /// Whether a multi-table `commit` is all-or-nothing.
@@ -70,8 +87,12 @@ pub trait TableCommitter: Send + Sync + Debug {
     /// local commits (e.g. `LockingCommitter`) return a guard that stays held across
     /// non-atomic index+base commits and across `can_rebase` + `rebase` + `commit`, and
     /// must not re-acquire the same lock while a guard from this task is active.
-    async fn acquire_commit_guard(&self, _phase: CommitPhase) -> Option<CommitGuard> {
-        None
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a local commit lock cannot be taken.
+    async fn acquire_commit_guard(&self, _phase: CommitPhase) -> Result<Option<CommitGuard>> {
+        Ok(None)
     }
 }
 
@@ -85,11 +106,16 @@ pub fn is_conflict(e: &iceberg::Error) -> bool {
 /// Context key marking an error after which the commit may or may not have been applied.
 pub const COMMIT_STATE_UNKNOWN: &str = "commit_state_unknown";
 
+/// True when `e` carries [`COMMIT_STATE_UNKNOWN`].
 pub fn is_state_unknown(e: &iceberg::Error) -> bool {
     e.to_string().contains(COMMIT_STATE_UNKNOWN)
 }
 
 /// Validate `change.requirements` against `table` and apply `change.updates`.
+///
+/// # Errors
+///
+/// Returns an error when a requirement fails or an update cannot be applied.
 pub fn apply_change(table: &Table, change: &TableChange) -> Result<TableMetadata> {
     for r in &change.requirements {
         r.check(Some(table.metadata()))?;
@@ -112,6 +138,7 @@ pub struct CatalogSwapCommitter {
 static SWAP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 impl CatalogSwapCommitter {
+    /// Swap committer for `catalog`.
     pub fn new(catalog: Arc<dyn Catalog>) -> Self {
         Self { catalog }
     }
@@ -140,6 +167,8 @@ impl CatalogSwapCommitter {
     }
 }
 
+impl private::Sealed for CatalogSwapCommitter {}
+
 #[async_trait]
 impl TableCommitter for CatalogSwapCommitter {
     async fn commit(&self, changes: Vec<TableChange>) -> Result<()> {
@@ -158,5 +187,122 @@ impl TableCommitter for CatalogSwapCommitter {
 
     fn atomic_multi_table(&self) -> bool {
         false
+    }
+}
+
+/// Hook around a [`TableCommitter`]. Implement this to observe a commit or inject a fault.
+///
+/// A successful [`Self::before_commit`] always runs the inner committer. The hook cannot
+/// replace catalog commit logic.
+#[async_trait]
+pub trait CommitInterceptor: Send + Sync + Debug {
+    /// Runs before the inner commit. `Err` skips the inner commit and becomes the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error to fail the commit without calling the inner committer.
+    async fn before_commit(&self, _changes: &[TableChange]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Runs after the inner commit, or after [`Self::before_commit`] failed.
+    /// Default: return `result` unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the commit error, or a replacement error such as a lost response.
+    async fn after_commit(&self, _changes: &[TableChange], result: Result<()>) -> Result<()> {
+        result
+    }
+}
+
+/// Wraps a [`TableCommitter`] with a [`CommitInterceptor`].
+#[derive(Debug)]
+pub struct InterceptingCommitter {
+    inner: Arc<dyn TableCommitter>,
+    interceptor: Arc<dyn CommitInterceptor>,
+}
+
+impl InterceptingCommitter {
+    /// Intercept commits on `inner` with `interceptor`.
+    pub fn new(inner: Arc<dyn TableCommitter>, interceptor: Arc<dyn CommitInterceptor>) -> Self {
+        Self { inner, interceptor }
+    }
+}
+
+impl private::Sealed for InterceptingCommitter {}
+
+#[async_trait]
+impl TableCommitter for InterceptingCommitter {
+    async fn commit(&self, changes: Vec<TableChange>) -> Result<()> {
+        let result = match self.interceptor.before_commit(&changes).await {
+            Ok(()) => self.inner.commit(changes.clone()).await,
+            Err(err) => Err(err),
+        };
+        self.interceptor.after_commit(&changes, result).await
+    }
+
+    fn atomic_multi_table(&self) -> bool {
+        self.inner.atomic_multi_table()
+    }
+
+    async fn acquire_commit_guard(&self, phase: CommitPhase) -> Result<Option<CommitGuard>> {
+        self.inner.acquire_commit_guard(phase).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use iceberg::CatalogBuilder;
+    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn swap_committer_multi_table_commit_is_not_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = MemoryCatalogBuilder::default()
+            .load(
+                "mem",
+                HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), dir.path().to_str().unwrap().to_string())]),
+            )
+            .await
+            .unwrap();
+        let committer = CatalogSwapCommitter::new(Arc::new(catalog));
+        assert!(
+            !committer.atomic_multi_table(),
+            "CatalogSwapCommitter writes and swaps each table in turn, so a multi-table commit is not all-or-nothing"
+        );
+    }
+
+    #[derive(Debug)]
+    struct FailBefore;
+
+    #[async_trait]
+    impl CommitInterceptor for FailBefore {
+        async fn before_commit(&self, _changes: &[TableChange]) -> Result<()> {
+            Err(iceberg::Error::new(ErrorKind::Unexpected, "blocked"))
+        }
+    }
+
+    #[tokio::test]
+    async fn interceptor_before_error_skips_inner_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = MemoryCatalogBuilder::default()
+            .load(
+                "mem",
+                HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), dir.path().to_str().unwrap().to_string())]),
+            )
+            .await
+            .unwrap();
+        let inner = Arc::new(CatalogSwapCommitter::new(Arc::new(catalog)));
+        let committer = InterceptingCommitter::new(inner, Arc::new(FailBefore));
+        assert!(!committer.atomic_multi_table());
+        let err = committer.commit(Vec::new()).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert!(err.to_string().contains("blocked"), "{err}");
     }
 }

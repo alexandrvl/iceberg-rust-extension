@@ -71,11 +71,13 @@ pub fn check_indexable(ty: &Type) -> Result<()> {
 }
 
 /// Index table schema for the given key type and no included columns.
+#[cfg(test)]
 pub fn index_schema(key_type: &Type) -> Result<Schema> {
     index_schema_with(key_type, &[])
 }
 
 /// Index table schema. `included` columns are appended at field ids `5+` in order.
+#[cfg(test)]
 pub fn index_schema_with(key_type: &Type, included: &[IncludedField]) -> Result<Schema> {
     index_schema_with_extras(key_type, included, &[])
 }
@@ -187,6 +189,7 @@ pub fn included_fields(base: &Schema, included: &[IncludedColumn]) -> Result<Vec
         .collect()
 }
 
+#[cfg(test)]
 pub fn index_partition_spec(buckets: u32) -> Result<UnboundPartitionSpec> {
     index_partition_spec_with(buckets, &[])
 }

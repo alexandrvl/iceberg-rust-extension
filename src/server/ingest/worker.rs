@@ -5,15 +5,13 @@
 //! cannot skip a table that was already waiting. The ring is not borrowed across the sink
 //! call. A conflict retries that destination only.
 //!
-//! The HTTP handler drives [`Scheduler::dispatch_one`] for ring routes.
+//! The HTTP hub drives [`Scheduler::dispatch_when`] for ring routes.
 //!
 //! Lock order: copy ready batches from each ring, then take the scheduler mutex.
 //! Never lock a ring while that mutex is held. [`crate::server::ingest::hub::IngestHub::admit_rows`]
 //! holds the ring across [`Scheduler::subscribe`], which takes the scheduler mutex. The opposite
 //! nesting deadlocks both `std` mutexes and stops the runtime, so in-flight writes and lookups
 //! never return.
-
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -137,6 +135,7 @@ where
     }
 
     /// Single-ring helper for unit tests.
+    #[cfg(test)]
     pub(crate) async fn dispatch_one(&self, ring_key: &str, ring: Arc<Mutex<IngestRing>>, budget: &Budget) -> Result<bool> {
         let rings = BTreeMap::from([(ring_key.to_string(), ring)]);
         self.dispatch_when(&rings, budget, DispatchWhen::open(), || 0).await
@@ -334,6 +333,7 @@ pub(crate) struct DispatchWhen {
 }
 
 impl DispatchWhen {
+    #[cfg(test)]
     pub(crate) fn open() -> Self {
         Self {
             flush_deadline_ms: u64::MAX,
@@ -1150,7 +1150,7 @@ mod tests {
         use crate::server::ingest::ManualClock;
         use crate::server::metrics::FlightRing;
 
-        let metrics = Arc::new(FlightRing::default());
+        let metrics = Arc::new(FlightRing::new().unwrap());
         let mut clock = ManualClock::new();
         clock.advance_to(100).unwrap();
         let credits = budget(&[("ns.meter_readings", 10_000), ("ns.alerts", 10_000)]);
@@ -1247,7 +1247,7 @@ mod tests {
             assert_eq!(ring.view(1).unwrap().state, SlotState::Open);
             assert_eq!(ring.view(1).unwrap().requests, 2);
         }
-        let metrics = Arc::new(FlightRing::default());
+        let metrics = Arc::new(FlightRing::new().unwrap());
         let scheduler = Scheduler::new(ScriptedSink {
             calls: Mutex::new(Vec::new()),
             fail_remaining: Mutex::new(HashMap::new()),

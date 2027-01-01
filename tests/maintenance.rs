@@ -19,8 +19,7 @@ use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator,
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
-use iceberg_index_ext::commit::{CatalogSwapCommitter, TableChange, TableCommitter};
-use iceberg_index_ext::mutate::{RowFilter, UpdateFn};
+use iceberg_index_ext::{CatalogSwapCommitter, CommitInterceptor, InterceptingCommitter, RowFilter, TableChange, TableCommitter, UpdateFn};
 use iceberg_index_ext::{
     CreateIndexOptions, DataCompactionOptions, ExpireOptions, FlightWindow, IndexManager, IndexedQuery, Maintenance, ManifestRewrite, OptimizeAction,
     OptimizePolicy, PartitionStrategy, RefreshOutcome, RowMutator, Selection, WriteMode, decide, inspect_table,
@@ -239,7 +238,7 @@ async fn delete_files(env: &Env) -> usize {
 
 async fn index_rows(env: &Env) -> u64 {
     let table = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(table.metadata(), "idx_email").unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let b: Vec<RecordBatch> = idx.scan().build().unwrap().to_arrow().await.unwrap().try_collect().await.unwrap();
     b.iter().map(|b| b.num_rows() as u64).sum()
@@ -679,6 +678,7 @@ async fn orphan_files_are_removed() {
     );
 }
 
+#[cfg(feature = "opendal-s3")]
 #[tokio::test]
 async fn orphan_files_are_removed_with_opendal_lister() {
     use iceberg_index_ext::{OpendalFileLister, OrphanOptions};
@@ -720,7 +720,7 @@ async fn orphan_files_are_removed_with_opendal_lister() {
 
 async fn index_paths_by_bucket(env: &Env) -> BTreeMap<i32, BTreeSet<String>> {
     let table = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(table.metadata(), "idx_email").unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let tasks: Vec<iceberg::scan::FileScanTask> = idx.scan().build().unwrap().plan_files().await.unwrap().try_collect().await.unwrap();
     let mut counts: BTreeMap<i32, BTreeSet<String>> = BTreeMap::new();
@@ -1186,7 +1186,7 @@ async fn rewrite_manifests_packs_small_manifests() {
     let table = env.catalog.load_table(&env.ident).await.unwrap();
     let snap = table.metadata().current_snapshot().unwrap().clone();
     let before = table.manifest_list_reader(&snap).load().await.unwrap().entries().len();
-    assert!(before > iceberg_index_ext::snapshot::MANIFEST_BINPACK_MIN_MANIFESTS, "manifests={before}");
+    assert!(before > iceberg_index_ext::MANIFEST_BINPACK_MIN_MANIFESTS, "manifests={before}");
     let r: ManifestRewrite = maint(&env).rewrite_manifests(&env.ident).await.unwrap();
     assert!(r.committed, "{r:?}");
     assert!(r.manifests_after < r.manifests_before, "{r:?}");
@@ -1299,7 +1299,7 @@ async fn fold_keeps_rows_newer_than_sync(version: FormatVersion) {
         refresh_email(&env, id, &fat).await;
     }
     let table = env.catalog.load_table(&env.ident).await.unwrap();
-    let old = iceberg_index_ext::registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
+    let old = iceberg_index_ext::get_index(table.metadata(), "idx_email").unwrap().unwrap();
     refresh_email(&env, 50, &fresh).await;
     set_prop(&env, &env.ident, old.property_key(), old.to_property_value().unwrap()).await;
     let rows_before = index_rows(&env).await;
@@ -1326,7 +1326,7 @@ async fn fold_keeps_rows_newer_than_sync_v3() {
 async fn equality_delete(env: &Env, ids: &[i64]) {
     use iceberg::arrow::arrow_schema_to_schema;
     use iceberg::writer::base_writer::equality_delete_writer::{EqualityDeleteFileWriterBuilder, EqualityDeleteWriterConfig};
-    use iceberg_index_ext::snapshot::SnapshotBuilder;
+    use iceberg_index_ext::SnapshotBuilder;
 
     let table = env.catalog.load_table(&env.ident).await.unwrap();
     let schema = table.metadata().current_schema().clone();
@@ -1397,7 +1397,6 @@ async fn equality_deletes_keep_the_file_on_both_paths_v3() {
 
 #[derive(Debug)]
 struct AppendIndex {
-    inner: CatalogSwapCommitter,
     catalog: Arc<dyn Catalog>,
     ident: TableIdent,
     email: String,
@@ -1407,8 +1406,8 @@ struct AppendIndex {
 }
 
 #[async_trait::async_trait]
-impl TableCommitter for AppendIndex {
-    async fn commit(&self, changes: Vec<TableChange>) -> iceberg::Result<()> {
+impl CommitInterceptor for AppendIndex {
+    async fn before_commit(&self, _changes: &[TableChange]) -> iceberg::Result<()> {
         if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let env = Env {
                 _dir: tempfile::tempdir().unwrap(),
@@ -1428,11 +1427,7 @@ impl TableCommitter for AppendIndex {
             }
             *self.added.lock().unwrap() = added;
         }
-        self.inner.commit(changes).await
-    }
-
-    fn atomic_multi_table(&self) -> bool {
-        false
+        Ok(())
     }
 }
 
@@ -1448,7 +1443,6 @@ async fn fold_conflicts_when_an_index_append_lands() {
     refresh_email(&env, 100, &thin).await;
     let added = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
     let racing = AppendIndex {
-        inner: CatalogSwapCommitter::new(env.catalog.clone()),
         catalog: env.catalog.clone(),
         ident: env.ident.clone(),
         email: thin,
@@ -1456,10 +1450,16 @@ async fn fold_conflicts_when_an_index_append_lands() {
         raced: false.into(),
         added: Arc::clone(&added),
     };
-    let ic = Maintenance::new(env.catalog.clone(), Arc::new(racing))
-        .compact_index(&env.ident, "idx_email")
-        .await
-        .unwrap();
+    let ic = Maintenance::new(
+        env.catalog.clone(),
+        Arc::new(InterceptingCommitter::new(
+            Arc::new(CatalogSwapCommitter::new(env.catalog.clone())),
+            Arc::new(racing),
+        )),
+    )
+    .compact_index(&env.ident, "idx_email")
+    .await
+    .unwrap();
     assert!(ic.committed, "{ic:?}");
     let added = added.lock().unwrap().clone();
     assert!(!added.is_empty(), "the racing refresh did not add an index file");
@@ -1472,7 +1472,7 @@ async fn fold_conflicts_when_an_index_append_lands() {
 
 async fn stored_index_paths(env: &Env) -> Vec<String> {
     let table = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(table.metadata(), "idx_email").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(table.metadata(), "idx_email").unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let batches: Vec<RecordBatch> = idx
         .scan()
@@ -1588,7 +1588,7 @@ fn day_datum(day: i64) -> Datum {
 
 async fn index_paths(env: &Env, name: &str, filter: Option<(&str, Datum)>) -> BTreeSet<String> {
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), name).unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), name).unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let mut scan = idx.scan();
     if let Some((column, value)) = filter {
@@ -1694,7 +1694,7 @@ async fn aligned_lookup_prunes_other_days(version: FormatVersion) {
 
     let idx = {
         let base = env.catalog.load_table(&env.ident).await.unwrap();
-        let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email").unwrap().unwrap();
+        let def = iceberg_index_ext::get_index(base.metadata(), "idx_email").unwrap().unwrap();
         assert!(def.partition_sources.iter().any(|s| s.name == "ts" && s.index_field_id > 4));
         env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap()
     };
@@ -1872,7 +1872,7 @@ async fn aligned_spec_change_refuses_refresh() {
         .await
         .unwrap();
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), "idx_email").unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let before = idx.metadata().current_snapshot_id();
     let wrapped = Arc::new(SpecInject {
@@ -1971,7 +1971,7 @@ async fn drop_partition_removes_aligned_files_without_rewrite_v3() {
 #[tokio::test]
 async fn drop_partition_rest_commits_both_or_neither() {
     use iceberg::ErrorKind;
-    use iceberg_index_ext::rest_commit::RestCommitter;
+    use iceberg_index_ext::RestCommitter;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let env = setup_day(FormatVersion::V2).await;
@@ -2784,7 +2784,7 @@ async fn writer_uses_target_property_unless_overridden() {
     set_prop(
         &rolled,
         &rolled.ident,
-        iceberg_index_ext::arrow_util::PROP_PARQUET_COMPRESSION_CODEC.into(),
+        iceberg_index_ext::PROP_PARQUET_COMPRESSION_CODEC.into(),
         "uncompressed".into(),
     )
     .await;
@@ -2874,7 +2874,7 @@ async fn zero_copy_pack_matches_scan_and_stamps_the_new_sequence(version: Format
 async fn index_sequences(env: &Env, data_path: &str) -> Vec<i64> {
     let base = env.catalog.load_table(&env.ident).await.unwrap();
     let location = base.metadata().location().to_string();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), "idx_email").unwrap().unwrap();
     let idx = env.catalog.load_table(&def.index_ident().unwrap()).await.unwrap();
     let batches: Vec<RecordBatch> = idx.scan().build().unwrap().to_arrow().await.unwrap().try_collect().await.unwrap();
     let mut out = Vec::new();

@@ -104,7 +104,8 @@ services:
       ROOT_CLIENT_ID: ${ROOT_CLIENT_ID:-root}
       ROOT_CLIENT_SECRET: ${ROOT_CLIENT_SECRET:-s3cr3t}
     volumes:
-      - ./config/loadtest.yaml:/app/loadtest.yaml:ro
+      - ${LOADTEST_YAML_PATH:-./config/loadtest.yaml}:/app/loadtest.yaml:ro
+      - ./runner:/app
 
   trino:
     image: ${TRINO_IMAGE:-trinodb/trino:484}
@@ -204,11 +205,15 @@ services:
       REVISION_RATE: ${REVISION_RATE:-0}
       MANAGED_INGEST: ${MANAGED_INGEST:-}
       DYNAMIC_INDEXES: ${DYNAMIC_INDEXES:-0}
+      TARGET_RATE_ROWS_PER_SEC: ${TARGET_RATE_ROWS_PER_SEC:-0}
+      QUERY_CONCURRENCY: ${QUERY_CONCURRENCY:-8}
+      LOADTEST_CONFIG_ID: ${LOADTEST_CONFIG_ID:-stock}
       LOADTEST_CONFIG: /app/loadtest.yaml
-      REPORTS_DIR: /reports
+      REPORTS_DIR: ${REPORTS_DIR:-/reports}
     volumes:
-      - ./reports:/reports
-      - ./config/loadtest.yaml:/app/loadtest.yaml:ro
+      - ${LOADTEST_REPORTS_DIR:-./reports}:/reports
+      - ${LOADTEST_YAML_PATH:-./config/loadtest.yaml}:/app/loadtest.yaml:ro
+      - ./runner:/app
       - ./sql/invariants.sql:/app/sql/invariants.sql:ro
 
 volumes:

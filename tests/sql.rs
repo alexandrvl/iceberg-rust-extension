@@ -200,7 +200,7 @@ fn count(b: &[RecordBatch]) -> u64 {
 
 #[tokio::test]
 async fn sql_delete_and_update() {
-    use iceberg_index_ext::commit::CatalogSwapCommitter;
+    use iceberg_index_ext::CatalogSwapCommitter;
     let env = setup().await;
     append(&env, 0..2000, 500).await;
     let committer = Arc::new(CatalogSwapCommitter::new(env.catalog.clone()));
@@ -388,7 +388,7 @@ async fn create_index_with_page_and_row_group_options() {
     .await;
 
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email").unwrap().unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), "idx_email").unwrap().unwrap();
     let idx_ident = def.index_ident().unwrap();
     let idx_table = env.catalog.load_table(&idx_ident).await.unwrap();
     let props = idx_table.metadata().properties();

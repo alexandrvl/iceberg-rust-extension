@@ -70,10 +70,13 @@ Query body: `column`, `keys`, optional `select`, optional `limit`, and optional 
 accepts optional `strategy`: `global` (default) or `aligned`. The response `rows` array is
 capped at `min(limit, max_rows)`. `stats.matched_rows` is the lookup row count,
 `files_scanned` is point-read plus fallback plus scan-routed plus catch-up files, and
-`duration_ms` is those stages' microseconds converted to milliseconds. `used_index` is false
-when the lookup fell back to a scan. Additive `stats` fields split that duration:
+`duration_ms` is those stages' microseconds converted to milliseconds. `used_index` is true
+only when an Iceberg index table was used. A sidecar probe leaves `used_index` false.
+Additive `stats` fields split that duration:
 `plan_us`, `index_us`, `point_read_us`, `data_scan_us`, plus `plan_cached`, `catchup_files`,
-`layout_scan`, `footer_hits`, `footer_misses`, `index_files_planned`, and `index_files_opened`.
+`layout_scan`, `footer_hits`, `footer_misses`, `index_files_planned`, `index_files_opened`,
+`fallback_files`, `sidecar_files`, `sidecar_scan_files`, and `xray_files`. `data_scan_us` is
+set on a no-index scan as well as on fallback and catch-up scans.
 
 `GET /metrics` is Prometheus text format (`text/plain; version=0.0.4`). Histograms use seconds
 and a `table` label (`ns.table`). Write stages are `prepare`, `lock_wait`, `mutate`, and `total`

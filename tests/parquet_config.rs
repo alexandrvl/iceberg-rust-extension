@@ -18,9 +18,7 @@ use iceberg::writer::file_writer::location_generator::{DefaultFileNameGenerator,
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
-use iceberg_index_ext::arrow_util::writer_properties_for_table;
-use iceberg_index_ext::commit::CatalogSwapCommitter;
-use iceberg_index_ext::mutate::RowFilter;
+use iceberg_index_ext::{CatalogSwapCommitter, RowFilter, writer_properties_for_table};
 use iceberg_index_ext::{
     CreateIndexOptions, DataCompactionOptions, IndexManager, IndexedQuery, Maintenance, ParquetWriterConfig, RowMutator, Selection, WriteMode,
 };
@@ -330,7 +328,7 @@ async fn index_table_properties_honored_across_create_refresh_rebuild_compaction
     // 5. Test rebuild preserves properties into generation g2
     // Force a rebuild by making synced_snapshot_id a non-existent snapshot
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let mut def = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email").unwrap().unwrap();
+    let mut def = iceberg_index_ext::get_index(base.metadata(), "idx_email").unwrap().unwrap();
     def.synced_snapshot_id = Some(999999);
     set_prop(&env, &env.ident, def.property_key(), def.to_property_value().unwrap()).await;
 
@@ -338,7 +336,7 @@ async fn index_table_properties_honored_across_create_refresh_rebuild_compaction
     assert!(matches!(rebuild_outcome, iceberg_index_ext::RefreshOutcome::Rebuilt { .. }));
 
     let base = env.catalog.load_table(&env.ident).await.unwrap();
-    let def_g2 = iceberg_index_ext::registry::get_index(base.metadata(), "idx_email").unwrap().unwrap();
+    let def_g2 = iceberg_index_ext::get_index(base.metadata(), "idx_email").unwrap().unwrap();
     assert_eq!(def_g2.generation, 1);
     let idx_ident_g2 = def_g2.index_ident().unwrap();
     let idx_table_g2 = env.catalog.load_table(&idx_ident_g2).await.unwrap();
