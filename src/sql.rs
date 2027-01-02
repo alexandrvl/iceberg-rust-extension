@@ -490,6 +490,10 @@ impl ExecutionPlan for IcebergInsertExec {
                 .map(|b| align_insert(b, &arrow))
                 .collect::<iceberg::Result<Vec<_>>>()
                 .map_err(df)?;
+            #[cfg(feature = "pg")]
+            if let Some(n) = crate::pg::buffer_insert_if_open(&ident, mode, pk.clone(), aligned.clone()).await.map_err(df)? {
+                return Ok(RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(vec![n]))])?);
+            }
             let n = commit_insert(
                 ident,
                 mode,
@@ -585,6 +589,12 @@ impl TableProvider for IndexedTableProvider {
     }
 
     async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        #[cfg(feature = "pg")]
+        if let Some(batches) = crate::pg::overlay_for_scan(&self.ident).await.map_err(df)? {
+            // Overlay rows are the session view. Leave filters and LIMIT to DataFusion.
+            let mem = MemTable::try_new(self.schema(), vec![batches])?;
+            return mem.scan(state, projection, &[], None).await;
+        }
         let table = self.query.catalog().load_table(&self.ident).await.map_err(df)?;
         let indexes = visible_indexes(registry::list_indexes(table.metadata()).map_err(df)?);
         let schema = self.schema();
@@ -655,6 +665,10 @@ impl TableProvider for IndexedTableProvider {
     }
 
     fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        #[cfg(feature = "pg")]
+        if crate::pg::overlay_active(&self.ident) {
+            return Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()]);
+        }
         Ok(filters
             .iter()
             .map(|f| {
@@ -689,12 +703,18 @@ impl TableProvider for IndexedTableProvider {
 
     async fn delete_from(&self, state: &dyn Session, filters: Vec<Expr>) -> DFResult<Arc<dyn ExecutionPlan>> {
         let mutator = self.mutator()?.clone();
+        #[cfg(feature = "pg")]
+        let overlay_filter = full_row_filter(state, &self.schema(), &filters)?;
         let (selection, filter, cols) = self.dml_selection(state, &filters).await?;
         let ident = self.ident.clone();
         let table = ident.to_string();
         Ok(Arc::new(IcebergDmlExec::new("DELETE", &self.ident, move || {
             let guard_mutator = Arc::clone(&mutator);
             Box::pin(async move {
+                #[cfg(feature = "pg")]
+                if let Some(n) = crate::pg::buffer_delete_if_open(&ident, overlay_filter.clone()).await? {
+                    return Ok(n);
+                }
                 guarded_mutation(table, guard_mutator, async move {
                     mutator.delete_with_filter_columns(&ident, selection, filter, &cols).await.map(|o| o.rows)
                 })
@@ -737,6 +757,10 @@ impl TableProvider for IndexedTableProvider {
         Ok(Arc::new(IcebergDmlExec::new("UPDATE", &self.ident, move || {
             let guard_mutator = Arc::clone(&mutator);
             Box::pin(async move {
+                #[cfg(feature = "pg")]
+                if let Some(n) = crate::pg::buffer_update_if_open(&ident, filter.clone(), Arc::clone(&transform)).await? {
+                    return Ok(n);
+                }
                 guarded_mutation(table, guard_mutator, async move {
                     mutator.update(&ident, selection, filter, transform).await.map(|o| o.rows)
                 })
@@ -1442,6 +1466,12 @@ impl IndexedSession {
 
     pub fn manager(&self) -> &IndexManager {
         &self.manager
+    }
+
+    /// Mutator installed by [`Self::with_committer`] / [`Self::with_write_lane`].
+    #[cfg(feature = "pg")]
+    pub(crate) fn row_mutator(&self) -> Option<Arc<RowMutator>> {
+        self.mutator.clone()
     }
 
     /// Hold the process table lock around a catalog commit that does not use [`TableCommitter`].

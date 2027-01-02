@@ -133,7 +133,10 @@ s.sql("DROP INDEX IF EXISTS idx_email ON ns.orders").await?;
 
 `INSERT` goes through `RowMutator`, so indexes advance in the same commit. `CREATE TABLE` /
 `DROP TABLE` and `CREATE SCHEMA` / `DROP SCHEMA` are intercepted before DataFusion and applied
-to the Iceberg catalog. See [docs/PG_WIRE.md](docs/PG_WIRE.md) for the statement list.
+to the Iceberg catalog. On the Postgres frontend, `BEGIN` / `COMMIT` / `ROLLBACK` own a
+session-local DML buffer: `COMMIT` writes one snapshot, `ROLLBACK` drops the buffer, and
+`SELECT` inside the transaction sees the latest `main` snapshot plus that buffer. DDL is
+rejected while a transaction is open. See [docs/PG_WIRE.md](docs/PG_WIRE.md) for the statement list.
 
 ```sh
 psql "host=127.0.0.1 port=5432 user=alice password=$ADMIN dbname=ice"
