@@ -835,10 +835,19 @@ async fn pg_metrics_scrape_auth_and_non_empty_registry() {
     assert!(text.lines().any(|line| !line.is_empty() && !line.starts_with('#')), "empty registry: {text}");
     assert!(text.contains("role=\"writer\""), "{text}");
 
+    let v1_missing = wait_get(&client, &format!("http://127.0.0.1:{port}/v1/metrics"), None).await;
+    assert_eq!(v1_missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let v1 = wait_get(&client, &format!("http://127.0.0.1:{port}/v1/metrics"), Some("scrape-token")).await;
+    assert_eq!(v1.status(), reqwest::StatusCode::OK);
+    let v1_text = v1.text().await.unwrap();
+    assert!(v1_text.contains("iceberg_index_metrics_process_up"), "{v1_text}");
+
     let flight_missing = wait_get(&client, &format!("http://127.0.0.1:{port}/v1/flight"), None).await;
     assert_eq!(flight_missing.status(), reqwest::StatusCode::UNAUTHORIZED);
     let flight = wait_get(&client, &format!("http://127.0.0.1:{port}/v1/flight"), Some("scrape-token")).await;
     assert_eq!(flight.status(), reqwest::StatusCode::OK);
+    let flight_body: serde_json::Value = flight.json().await.unwrap();
+    assert!(flight_body["tables"].is_object(), "{flight_body}");
 }
 
 async fn wait_get(client: &reqwest::Client, url: &str, token: Option<&str>) -> reqwest::Response {

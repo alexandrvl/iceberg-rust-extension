@@ -54,7 +54,9 @@ admin_tokens:
 When `metrics.listen` is set, the process serves `GET /health` (unauthenticated), `GET /metrics`,
 `GET /v1/metrics`, and `GET /v1/flight` on that port. `/metrics` and `/v1/flight` require
 `Authorization: Bearer` with `metrics.scrape_token`. Do not reuse a Postgres password as the
-scrape token. REST `GET /metrics` can aggregate these producer registries.
+scrape token. `GET /v1/flight` returns the per-table `FlightWindow` plus `column_history`,
+including replay keys, which Prometheus counters cannot rebuild. REST `GET /metrics` can
+aggregate these producer registries.
 
 The startup database name is `pg.catalog_name`. That name is also the DataFusion catalog, and
 `pg.schema` is the initial `search_path`. Passwords are the token lists. A read login can `SELECT`.

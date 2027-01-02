@@ -692,6 +692,22 @@ impl FlightRing {
         for table in tables {
             let window = self.window(&table)?;
             let columns = self.query_columns(&table)?;
+            let mut history = serde_json::Map::new();
+            for (name, _) in &columns {
+                let hist = self.column_history(&table, name)?;
+                history.insert(
+                    name.clone(),
+                    json!({
+                        "queries": hist.queries,
+                        "used_index": hist.used_index,
+                        "layout_scans": hist.layout_scans,
+                        "catchup": hist.catchup,
+                        "scan_routed_no_point": hist.scan_routed_no_point,
+                        "key_counts": hist.key_counts,
+                        "replay": hist.replay,
+                    }),
+                );
+            }
             out.insert(
                 table,
                 json!({
@@ -706,6 +722,7 @@ impl FlightRing {
                     "plan_cached": window.plan_cached,
                     "plan_us_p50": window.plan_us_p50,
                     "query_columns": columns.iter().map(|(name, n)| json!({"column": name, "queries": n})).collect::<Vec<_>>(),
+                    "column_history": history,
                 }),
             );
         }
@@ -897,6 +914,16 @@ fn absorb(families: &mut BTreeMap<String, Family>, text: &str, part: Option<&Scr
         let family_name = family_of(&sample_name);
         if current.is_empty() {
             current = family_name.clone();
+        }
+        // Table-health gauges come from maintain. Ingest pool gauges come from the writer.
+        // Role stays on those series, so the merge key would otherwise keep replica copies.
+        if drop_instance && let Some(part) = part {
+            if family_name.starts_with("iceberg_index_table_") && part.role != "maintain" {
+                continue;
+            }
+            if family_name.contains("ingest_pool_high_water") && part.role != "writer" {
+                continue;
+            }
         }
         if let Some(part) = part {
             labels.entry("role".into()).or_insert_with(|| part.role.clone());
@@ -1312,6 +1339,144 @@ iceberg_index_query_requests_total{instance=\"q1\",role=\"query\",table=\"ns.ord
             merged.contains("iceberg_index_metrics_scrape_up{instance=\"m1\",role=\"maintain\"} 0"),
             "{merged}"
         );
+        assert!(
+            merged.contains("iceberg_index_metrics_scrape_duration_seconds{instance=\"m1\",role=\"maintain\"}"),
+            "{merged}"
+        );
+    }
+
+    #[test]
+    fn merge_sums_histograms_and_query_replica_counters() {
+        let q1 = "\
+# TYPE iceberg_index_query_requests_total counter
+iceberg_index_query_requests_total{instance=\"q1\",role=\"query\",table=\"ns.orders\"} 2
+# TYPE iceberg_index_query_stage_duration_seconds histogram
+iceberg_index_query_stage_duration_seconds_bucket{instance=\"q1\",le=\"0.001\",role=\"query\",stage=\"total\",table=\"ns.orders\"} 1
+iceberg_index_query_stage_duration_seconds_sum{instance=\"q1\",role=\"query\",stage=\"total\",table=\"ns.orders\"} 0.0004
+iceberg_index_query_stage_duration_seconds_count{instance=\"q1\",role=\"query\",stage=\"total\",table=\"ns.orders\"} 1
+";
+        let q2 = "\
+# TYPE iceberg_index_query_requests_total counter
+iceberg_index_query_requests_total{instance=\"q2\",role=\"query\",table=\"ns.orders\"} 3
+# TYPE iceberg_index_query_stage_duration_seconds histogram
+iceberg_index_query_stage_duration_seconds_bucket{instance=\"q2\",le=\"0.001\",role=\"query\",stage=\"total\",table=\"ns.orders\"} 2
+iceberg_index_query_stage_duration_seconds_sum{instance=\"q2\",role=\"query\",stage=\"total\",table=\"ns.orders\"} 0.0006
+iceberg_index_query_stage_duration_seconds_count{instance=\"q2\",role=\"query\",stage=\"total\",table=\"ns.orders\"} 2
+";
+        let merged = merge_scrapes(
+            None,
+            &[
+                ScrapePart {
+                    role: "query".into(),
+                    instance: "q1".into(),
+                    duration_secs: 0.01,
+                    text: Some(q1.into()),
+                },
+                ScrapePart {
+                    role: "query".into(),
+                    instance: "q2".into(),
+                    duration_secs: 0.01,
+                    text: Some(q2.into()),
+                },
+            ],
+        );
+        assert!(
+            merged.contains("iceberg_index_query_requests_total{role=\"query\",table=\"ns.orders\"} 5"),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("iceberg_index_query_stage_duration_seconds_bucket{le=\"0.001\",role=\"query\",stage=\"total\",table=\"ns.orders\"} 3"),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("iceberg_index_query_stage_duration_seconds_count{role=\"query\",stage=\"total\",table=\"ns.orders\"} 3"),
+            "{merged}"
+        );
+        assert!(!merged.contains("instance=\"q1\",role=\"query\",table="), "{merged}");
+    }
+
+    #[test]
+    fn merge_takes_maintain_table_gauges_and_writer_pool_gauges() {
+        let query = "\
+# TYPE iceberg_index_table_data_files gauge
+iceberg_index_table_data_files{instance=\"q1\",role=\"query\",table=\"ns.orders\"} 9
+# TYPE iceberg_index_ingest_pool_high_water_bytes gauge
+iceberg_index_ingest_pool_high_water_bytes{instance=\"q1\",pool=\"flush\",role=\"query\"} 99
+";
+        let writer = "\
+# TYPE iceberg_index_ingest_pool_high_water_bytes gauge
+iceberg_index_ingest_pool_high_water_bytes{instance=\"w1\",pool=\"flush\",role=\"writer\"} 40
+# TYPE iceberg_index_table_data_files gauge
+iceberg_index_table_data_files{instance=\"w1\",role=\"writer\",table=\"ns.orders\"} 8
+";
+        let maintain = "\
+# TYPE iceberg_index_table_data_files gauge
+iceberg_index_table_data_files{instance=\"m1\",role=\"maintain\",table=\"ns.orders\"} 3
+";
+        let merged = merge_scrapes(
+            None,
+            &[
+                ScrapePart {
+                    role: "query".into(),
+                    instance: "q1".into(),
+                    duration_secs: 0.01,
+                    text: Some(query.into()),
+                },
+                ScrapePart {
+                    role: "writer".into(),
+                    instance: "w1".into(),
+                    duration_secs: 0.01,
+                    text: Some(writer.into()),
+                },
+                ScrapePart {
+                    role: "maintain".into(),
+                    instance: "m1".into(),
+                    duration_secs: 0.01,
+                    text: Some(maintain.into()),
+                },
+            ],
+        );
+        assert!(
+            merged.contains("iceberg_index_table_data_files{role=\"maintain\",table=\"ns.orders\"} 3"),
+            "{merged}"
+        );
+        assert!(!merged.contains("iceberg_index_table_data_files{role=\"query\""), "{merged}");
+        assert!(!merged.contains("iceberg_index_table_data_files{role=\"writer\""), "{merged}");
+        assert!(
+            merged.contains("iceberg_index_ingest_pool_high_water_bytes{pool=\"flush\",role=\"writer\"} 40"),
+            "{merged}"
+        );
+        assert!(
+            !merged.contains("iceberg_index_ingest_pool_high_water_bytes{pool=\"flush\",role=\"query\"}"),
+            "{merged}"
+        );
+    }
+
+    #[cfg(feature = "pg")]
+    #[test]
+    fn flight_json_includes_column_history_and_replay() {
+        let ring = FlightRing::with_identity(Some(ProcessIdentity {
+            role: "query".into(),
+            instance: "pg-query".into(),
+        }))
+        .unwrap();
+        ring.record_query(
+            "ns.orders",
+            "email",
+            &[Datum::string("a@x")],
+            &LookupStats {
+                used_index: true,
+                plan_us: 100,
+                ..LookupStats::default()
+            },
+        )
+        .unwrap();
+        let body = ring.flight_json().unwrap();
+        let table = &body["tables"]["ns.orders"];
+        assert_eq!(table["queries"], 1);
+        assert_eq!(table["column_history"]["email"]["queries"], 1);
+        assert_eq!(table["column_history"]["email"]["used_index"], 1);
+        assert_eq!(table["column_history"]["email"]["replay"][0][0]["type"], "string");
     }
 
     fn sample_line(text: &str, name: &str) -> bool {
