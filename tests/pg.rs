@@ -1,7 +1,7 @@
 //! Postgres wire frontend: CRUD through `tokio-postgres`, against a memory catalog.
 #![cfg(feature = "pg")]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -11,9 +11,10 @@ use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::spec::FormatVersion;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
-use iceberg_index_ext::pg::{PgConfig, PgSection, ProducerMetrics, serve_metrics_on, serve_on};
+use iceberg_index_ext::pg::{PgConfig, PgSection, PgTableSection, ProducerMetrics, serve_metrics_on, serve_on};
 use iceberg_index_ext::{
-    CatalogKind, CatalogSection, CatalogSwapCommitter, CommitInterceptor, InterceptingCommitter, PartitionStrategy, StorageKind, StorageSection, TableChange,
+    CatalogKind, CatalogSection, CatalogSwapCommitter, CommitInterceptor, IndexDefaults, InterceptingCommitter, PartitionStrategy, StorageKind, StorageSection,
+    TableChange,
 };
 use tokio::net::TcpListener;
 use tokio_postgres::{Client, NoTls};
@@ -56,6 +57,10 @@ async fn boot() -> Boot {
 }
 
 async fn boot_with(linger_ms: u64, max_rows: u64) -> Boot {
+    boot_with_tables(linger_ms, max_rows, BTreeMap::new()).await
+}
+
+async fn boot_with_tables(linger_ms: u64, max_rows: u64, tables: BTreeMap<String, PgTableSection>) -> Boot {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_str().unwrap().to_string();
     let catalog = MemoryCatalogBuilder::default()
@@ -94,6 +99,7 @@ async fn boot_with(linger_ms: u64, max_rows: u64) -> Boot {
         read_tokens: vec!["read-secret".to_string()],
         write_tokens: vec![],
         admin_tokens: vec!["secret".to_string()],
+        tables,
     };
     let served = Arc::clone(&catalog);
     let commits = Arc::new(AtomicUsize::new(0));
@@ -866,4 +872,126 @@ async fn wait_get(client: &reqwest::Client, url: &str, token: Option<&str>) -> r
         }
     }
     panic!("GET {url}: {}", last.unwrap());
+}
+
+async fn index_table_props(catalog: &Arc<dyn Catalog>, index: &str) -> HashMap<String, String> {
+    let ident = TableIdent::new(NamespaceIdent::new("ns".to_string()), "orders".to_string());
+    let base = catalog.load_table(&ident).await.unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), index).unwrap().unwrap();
+    catalog.load_table(&def.index_ident().unwrap()).await.unwrap().metadata().properties().clone()
+}
+
+fn yaml_index_defaults() -> BTreeMap<String, PgTableSection> {
+    BTreeMap::from([(
+        "ns.orders".to_string(),
+        PgTableSection {
+            index_defaults: Some(IndexDefaults {
+                page_size_bytes: Some(131072),
+                page_row_limit: Some(2000),
+                row_group_size_bytes: Some(16777216),
+                row_group_row_limit: Some(25000),
+            }),
+        },
+    )])
+}
+
+#[tokio::test]
+async fn pg_create_index_omitted_with_uses_yaml_defaults() {
+    let boot = boot_with_tables(0, 50_000, yaml_index_defaults()).await;
+    let client = connect(boot.port, "secret").await;
+    exec(&client, "CREATE SCHEMA ns").await;
+    exec(
+        &client,
+        "CREATE TABLE ns.orders (id bigint not null, email varchar, amount bigint) WITH (format_version = 2, primary_key = 'id', write_mode = 'merge_on_read')",
+    )
+    .await;
+    exec(&client, "CREATE INDEX idx_id ON ns.orders (id)").await;
+    exec(&client, "CREATE INDEX idx_email ON ns.orders (email) WITH (buckets = 4)").await;
+    let props = index_table_props(&boot.catalog, "idx_email").await;
+    assert_eq!(props.get("write.parquet.page-size-bytes").map(String::as_str), Some("131072"));
+    assert_eq!(props.get("write.parquet.page-row-limit").map(String::as_str), Some("2000"));
+    assert_eq!(props.get("write.parquet.row-group-size-bytes").map(String::as_str), Some("16777216"));
+    assert_eq!(props.get("write.parquet.row-group-row-limit").map(String::as_str), Some("25000"));
+
+    exec(
+        &client,
+        "CREATE INDEX idx_amount ON ns.orders (amount) WITH (page_size_bytes = 65536, page_row_limit = 1000, row_group_size_bytes = 4194304, row_group_row_limit = 10000)",
+    )
+    .await;
+    let props = index_table_props(&boot.catalog, "idx_amount").await;
+    assert_eq!(props.get("write.parquet.page-size-bytes").map(String::as_str), Some("65536"));
+    assert_eq!(props.get("write.parquet.page-row-limit").map(String::as_str), Some("1000"));
+    assert_eq!(props.get("write.parquet.row-group-size-bytes").map(String::as_str), Some("4194304"));
+    assert_eq!(props.get("write.parquet.row-group-row-limit").map(String::as_str), Some("10000"));
+}
+
+async fn pg_omitted_with_lookup_matches_scan(version: FormatVersion) {
+    let boot = boot_with_tables(0, 50_000, yaml_index_defaults()).await;
+    let client = connect(boot.port, "secret").await;
+    let ver = match version {
+        FormatVersion::V2 => "2",
+        FormatVersion::V3 => "3",
+        FormatVersion::V1 => panic!("this frontend creates format version 2 or 3"),
+    };
+    exec(&client, "CREATE SCHEMA ns").await;
+    exec(
+        &client,
+        &format!(
+            "CREATE TABLE ns.orders (id bigint not null, email varchar, amount bigint) WITH (format_version = {ver}, primary_key = 'id', write_mode = 'merge_on_read')"
+        ),
+    )
+    .await;
+    exec(&client, "CREATE INDEX idx_id ON ns.orders (id)").await;
+    exec(&client, "CREATE INDEX idx_email ON ns.orders (email)").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10), (2, 'b@x', 20)").await;
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 10)]);
+    exec(&client, "DELETE FROM ns.orders WHERE id = 2").await;
+    assert!(scan_oracle(&client, "b@x").await.is_empty());
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 10)]);
+
+    let listed = client
+        .query(
+            "SELECT name, use_state, origin, synced, current_snapshot_id FROM iceberg_indexes('ns.orders') WHERE name = 'idx_email'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].get::<_, String>("use_state"), "active");
+    assert_eq!(listed[0].get::<_, String>("origin"), "user");
+    assert!(listed[0].get::<_, bool>("synced"));
+    assert!(listed[0].get::<_, Option<i64>>("current_snapshot_id").is_some());
+}
+
+#[tokio::test]
+async fn pg_omitted_with_lookup_matches_scan_v2() {
+    pg_omitted_with_lookup_matches_scan(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn pg_omitted_with_lookup_matches_scan_v3() {
+    pg_omitted_with_lookup_matches_scan(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn pg_read_login_lists_indexes_and_cannot_change_them() {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, FormatVersion::V2).await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10)").await;
+
+    let reader = connect(boot.port, "read-secret").await;
+    let listed = reader
+        .query("SELECT name, use_state, origin, synced FROM iceberg_indexes('ns.orders')", &[])
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    for sql in [
+        "CREATE INDEX idx_amount ON ns.orders (amount) WITH (buckets = 4)",
+        "DROP INDEX idx_email ON ns.orders",
+        "REFRESH INDEX idx_email ON ns.orders",
+    ] {
+        let err = exec_err(&reader, sql).await;
+        assert_eq!(db_code(&err).as_deref(), Some("42501"), "{sql}: {err}");
+    }
 }

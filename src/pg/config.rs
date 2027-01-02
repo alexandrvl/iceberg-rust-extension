@@ -1,5 +1,6 @@
 //! YAML for `iceberg-pg-server`. The `catalog` section is the same one the HTTP server uses.
 
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -7,6 +8,7 @@ use serde::Deserialize;
 
 use crate::catalog_io::{CatalogSection, validate_catalog};
 use crate::error::{ext, invalid};
+use crate::runtime::IndexDefaults;
 
 fn default_listen() -> String {
     "127.0.0.1:5432".to_string()
@@ -78,6 +80,15 @@ impl Default for MetricsSection {
     }
 }
 
+/// Optional per-table policy for `iceberg-pg-server`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PgTableSection {
+    /// Page and row-group defaults applied when `CREATE INDEX` omits those `WITH` keys.
+    #[serde(default)]
+    pub index_defaults: Option<IndexDefaults>,
+}
+
 /// Process configuration. Passwords are the read, write, and admin token lists.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,6 +103,9 @@ pub struct PgConfig {
     pub write_tokens: Vec<String>,
     #[serde(default)]
     pub admin_tokens: Vec<String>,
+    /// Per-table policy keyed `namespace.table`. Empty means crate defaults only.
+    #[serde(default)]
+    pub tables: BTreeMap<String, PgTableSection>,
 }
 
 impl PgConfig {
@@ -137,7 +151,38 @@ impl PgConfig {
                 return Err(invalid(format!("{name} contains an empty token")));
             }
         }
-        validate_catalog(&self.catalog)
+        validate_catalog(&self.catalog)?;
+        for (key, table) in &self.tables {
+            let Some((ns, name)) = key.split_once('.') else {
+                return Err(invalid(format!("table key {key:?} must be namespace.table")));
+            };
+            if ns.is_empty() || name.is_empty() || name.contains('.') || ns.contains('/') || name.contains('/') {
+                return Err(invalid(format!("table key {key:?} must be a single namespace and table")));
+            }
+            if let Some(defaults) = &table.index_defaults {
+                if defaults.page_size_bytes == Some(0) {
+                    return Err(invalid(format!("{key} index_defaults.page_size_bytes must be > 0")));
+                }
+                if defaults.page_row_limit == Some(0) {
+                    return Err(invalid(format!("{key} index_defaults.page_row_limit must be > 0")));
+                }
+                if defaults.row_group_size_bytes == Some(0) {
+                    return Err(invalid(format!("{key} index_defaults.row_group_size_bytes must be > 0")));
+                }
+                if defaults.row_group_row_limit == Some(0) {
+                    return Err(invalid(format!("{key} index_defaults.row_group_row_limit must be > 0")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Index defaults keyed `namespace.table` for [`crate::sql::IndexedSession`].
+    pub fn index_defaults_map(&self) -> HashMap<String, IndexDefaults> {
+        self.tables
+            .iter()
+            .filter_map(|(key, table)| table.index_defaults.clone().map(|defaults| (key.clone(), defaults)))
+            .collect()
     }
 
     fn expand(&mut self, get: impl Fn(&str) -> Option<String>) -> iceberg::Result<()> {
@@ -228,6 +273,13 @@ catalog:
 read_tokens: ["${READ_TOKEN}"]
 write_tokens: ["${WRITE_TOKEN}"]
 admin_tokens: ["${ADMIN_TOKEN}"]
+tables:
+  "metering.meter_readings":
+    index_defaults:
+      page_size_bytes: 65536
+      page_row_limit: 1000
+      row_group_size_bytes: 8388608
+      row_group_row_limit: 50000
 "#;
         let mut config: PgConfig = serde_saphyr::from_str(text).unwrap();
         config
@@ -244,6 +296,11 @@ admin_tokens: ["${ADMIN_TOKEN}"]
         assert_eq!(config.catalog.warehouse.as_deref(), Some("test-CATALOG_NAME"));
         assert_eq!(config.read_tokens, vec!["test-READ_TOKEN".to_string()]);
         assert!(config.metrics.listen.is_none());
+        let defaults = config.tables["metering.meter_readings"].index_defaults.as_ref().unwrap();
+        assert_eq!(defaults.page_size_bytes, Some(65536));
+        assert_eq!(defaults.page_row_limit, Some(1000));
+        assert_eq!(defaults.row_group_size_bytes, Some(8388608));
+        assert_eq!(defaults.row_group_row_limit, Some(50000));
     }
 
     #[test]
@@ -264,5 +321,26 @@ admin_tokens: ["admin"]
         config.expand(|_| None).unwrap();
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("metrics.scrape_token"), "{err}");
+    }
+
+    #[test]
+    fn rejects_zero_index_defaults() {
+        let text = r#"
+pg:
+  listen: "127.0.0.1:5432"
+catalog:
+  type: memory
+  storage:
+    type: local
+    warehouse_path: /tmp/iceberg
+admin_tokens: ["secret"]
+tables:
+  "ns.orders":
+    index_defaults:
+      page_size_bytes: 0
+"#;
+        let config: PgConfig = serde_saphyr::from_str(text).unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("page_size_bytes must be > 0"), "{err}");
     }
 }

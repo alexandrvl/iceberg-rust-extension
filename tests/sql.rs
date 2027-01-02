@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
 use datafusion::prelude::SessionContext;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::io::LocalFsStorageFactory;
@@ -18,7 +18,10 @@ use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_index_ext::sql::IndexedSession;
-use iceberg_index_ext::{IndexManager, IndexUse};
+use iceberg_index_ext::{
+    CreateIndexOptions, DEFAULT_INDEX_PAGE_ROW_LIMIT, DEFAULT_INDEX_PAGE_SIZE_BYTES, DEFAULT_INDEX_ROW_GROUP_SIZE_BYTES, IndexDefaults, IndexManager,
+    IndexOrigin, IndexUse,
+};
 use parquet::file::properties::WriterProperties;
 
 struct Env {
@@ -462,4 +465,155 @@ async fn alter_table_with_invalid_properties() {
 
     let err = s.sql("ALTER TABLE ns.orders SET PROPERTIES (compression_codec = 'bogus')").await.unwrap_err();
     assert!(err.to_string().contains("unsupported compression codec"), "{err}");
+}
+
+async fn index_props(env: &Env, name: &str) -> HashMap<String, String> {
+    let base = env.catalog.load_table(&env.ident).await.unwrap();
+    let def = iceberg_index_ext::get_index(base.metadata(), name).unwrap().unwrap();
+    env.catalog
+        .load_table(&def.index_ident().unwrap())
+        .await
+        .unwrap()
+        .metadata()
+        .properties()
+        .clone()
+}
+
+fn utf8<'a>(batch: &'a RecordBatch, name: &str) -> &'a StringArray {
+    batch.column_by_name(name).unwrap().as_any().downcast_ref::<StringArray>().unwrap()
+}
+
+fn boolean<'a>(batch: &'a RecordBatch, name: &str) -> &'a BooleanArray {
+    batch.column_by_name(name).unwrap().as_any().downcast_ref::<BooleanArray>().unwrap()
+}
+
+fn int64<'a>(batch: &'a RecordBatch, name: &str) -> &'a Int64Array {
+    batch.column_by_name(name).unwrap().as_any().downcast_ref::<Int64Array>().unwrap()
+}
+
+#[tokio::test]
+async fn create_index_omitted_with_uses_crate_defaults() {
+    let env = setup().await;
+    append(&env, 0..100, 50).await;
+    let s = session(&env).await;
+    collect(&s, "CREATE INDEX idx_email ON ns.orders (email)").await;
+    let props = index_props(&env, "idx_email").await;
+    assert_eq!(props.get("write.parquet.page-size-bytes"), Some(&DEFAULT_INDEX_PAGE_SIZE_BYTES.to_string()));
+    assert_eq!(props.get("write.parquet.page-row-limit"), Some(&DEFAULT_INDEX_PAGE_ROW_LIMIT.to_string()));
+    assert_eq!(
+        props.get("write.parquet.row-group-size-bytes"),
+        Some(&DEFAULT_INDEX_ROW_GROUP_SIZE_BYTES.to_string())
+    );
+    assert!(!props.contains_key("write.parquet.row-group-row-limit"));
+
+    let q = "SELECT id FROM ice.ns.orders WHERE email = 'user7@example.com'";
+    assert!(explain(&s, q).await.contains("IndexedIcebergScanExec"));
+    assert_eq!(ids(&collect(&s, q).await), vec![7]);
+}
+
+#[tokio::test]
+async fn create_index_omitted_with_uses_index_defaults() {
+    let env = setup().await;
+    append(&env, 0..100, 50).await;
+    let s = IndexedSession::new(SessionContext::new(), "ice", env.catalog.clone())
+        .await
+        .unwrap()
+        .with_index_defaults(HashMap::from([(
+            "ns.orders".to_string(),
+            IndexDefaults {
+                page_size_bytes: Some(131072),
+                page_row_limit: Some(2000),
+                row_group_size_bytes: Some(16777216),
+                row_group_row_limit: Some(25000),
+            },
+        )]));
+    collect(&s, "CREATE INDEX idx_email ON ns.orders (email) WITH (buckets = 4)").await;
+    let props = index_props(&env, "idx_email").await;
+    assert_eq!(props.get("write.parquet.page-size-bytes").map(String::as_str), Some("131072"));
+    assert_eq!(props.get("write.parquet.page-row-limit").map(String::as_str), Some("2000"));
+    assert_eq!(props.get("write.parquet.row-group-size-bytes").map(String::as_str), Some("16777216"));
+    assert_eq!(props.get("write.parquet.row-group-row-limit").map(String::as_str), Some("25000"));
+
+    collect(
+        &s,
+        "CREATE INDEX idx_id ON ns.orders (id) WITH (page_size_bytes = 65536, page_row_limit = 1000, row_group_size_bytes = 4194304, row_group_row_limit = 10000)",
+    )
+    .await;
+    let props = index_props(&env, "idx_id").await;
+    assert_eq!(props.get("write.parquet.page-size-bytes").map(String::as_str), Some("65536"));
+    assert_eq!(props.get("write.parquet.page-row-limit").map(String::as_str), Some("1000"));
+    assert_eq!(props.get("write.parquet.row-group-size-bytes").map(String::as_str), Some("4194304"));
+    assert_eq!(props.get("write.parquet.row-group-row-limit").map(String::as_str), Some("10000"));
+
+    let q = "SELECT id FROM ice.ns.orders WHERE email = 'user7@example.com'";
+    assert!(explain(&s, q).await.contains("IndexedIcebergScanExec"));
+    assert_eq!(ids(&collect(&s, q).await), vec![7]);
+}
+
+#[tokio::test]
+async fn iceberg_indexes_lists_state_origin_and_sync() {
+    let env = setup().await;
+    append(&env, 0..200, 100).await;
+    let s = session(&env).await;
+    collect(&s, "CREATE INDEX idx_email ON ns.orders (email) WITH (buckets = 4)").await;
+
+    let listed = collect(
+        &s,
+        "SELECT name, \"column\", use_state, origin, synced_snapshot_id, current_snapshot_id, synced, valid FROM iceberg_indexes('ns.orders')",
+    )
+    .await;
+    assert_eq!(listed.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    let row = &listed[0];
+    assert_eq!(utf8(row, "name").value(0), "idx_email");
+    assert_eq!(utf8(row, "use_state").value(0), "active");
+    assert_eq!(utf8(row, "origin").value(0), "user");
+    assert!(boolean(row, "valid").value(0));
+    assert!(boolean(row, "synced").value(0));
+    assert_eq!(int64(row, "synced_snapshot_id").value(0), int64(row, "current_snapshot_id").value(0));
+
+    append(&env, 200..250, 50).await;
+    let listed = collect(&s, "SELECT synced, current_snapshot_id, synced_snapshot_id FROM iceberg_indexes('ns.orders')").await;
+    assert!(!boolean(&listed[0], "synced").value(0));
+    assert_ne!(
+        int64(&listed[0], "synced_snapshot_id").value(0),
+        int64(&listed[0], "current_snapshot_id").value(0)
+    );
+    let q = "SELECT id FROM ice.ns.orders WHERE email = 'user7@example.com'";
+    assert_eq!(ids(&collect(&s, q).await), vec![7]);
+
+    collect(&s, "REFRESH INDEX idx_email ON ns.orders").await;
+    let listed = collect(&s, "SELECT synced FROM iceberg_indexes('ns.orders')").await;
+    assert!(boolean(&listed[0], "synced").value(0));
+}
+
+#[tokio::test]
+async fn shadow_index_is_listed_and_not_planned() {
+    let env = setup().await;
+    append(&env, 0..300, 100).await;
+    let s = session(&env).await;
+    IndexManager::new(env.catalog.clone())
+        .create_index(
+            &env.ident,
+            "auto_email",
+            "email",
+            CreateIndexOptions {
+                buckets: 4,
+                use_state: IndexUse::Shadow,
+                origin: IndexOrigin::Auto,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let listed = collect(&s, "SELECT name, use_state, origin FROM iceberg_indexes('ns.orders')").await;
+    assert_eq!(listed.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    assert_eq!(utf8(&listed[0], "name").value(0), "auto_email");
+    assert_eq!(utf8(&listed[0], "use_state").value(0), "shadow");
+    assert_eq!(utf8(&listed[0], "origin").value(0), "auto");
+
+    let q = "SELECT id FROM ice.ns.orders WHERE email = 'user7@example.com'";
+    let plan = explain(&s, q).await;
+    assert!(!plan.contains("IndexedIcebergScanExec"), "{plan}");
+    assert_eq!(ids(&collect(&s, q).await), vec![7]);
 }
