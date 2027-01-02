@@ -718,7 +718,10 @@ impl TableProvider for IndexedTableProvider {
                     return Ok(n);
                 }
                 guarded_mutation(table, guard_mutator, async move {
-                    mutator.delete_with_filter_columns(&ident, selection, filter, &cols).await.map(|o| o.rows)
+                    mutator
+                        .delete_with_filter_columns(&ident, selection, filter, &cols)
+                        .await
+                        .map(mutation_as_write)
                 })
                 .await
             })
@@ -764,7 +767,7 @@ impl TableProvider for IndexedTableProvider {
                     return Ok(n);
                 }
                 guarded_mutation(table, guard_mutator, async move {
-                    mutator.update(&ident, selection, filter, transform).await.map(|o| o.rows)
+                    mutator.update(&ident, selection, filter, transform).await.map(mutation_as_write)
                 })
                 .await
             })
@@ -787,12 +790,19 @@ async fn commit_insert(
     if let Some(groups) = &groups
         && matches!(mode, WriteMode::Append | WriteMode::MergeOnRead)
     {
-        return groups.write(&ident, mode, pk, batches, mutator).await;
+        return match groups.write(&ident, mode, pk, batches, mutator).await {
+            Ok(n) => Ok(n),
+            Err(err) => {
+                crate::pg::note_failed_write(&ident.to_string(), &err);
+                Err(err)
+            }
+        };
     }
     #[cfg(feature = "pg")]
     {
         let table = ident.to_string();
-        let (out, _) = crate::write_lock::with_commit_table(table, async move {
+        let started = std::time::Instant::now();
+        let (out, wait) = crate::write_lock::with_commit_table(table.clone(), async move {
             let _guard = if matches!(mode, WriteMode::MergeOnRead | WriteMode::MergeOnWrite) {
                 crate::write_lock::fresh_merge_guard(mutator.committer()).await?
             } else {
@@ -801,11 +811,32 @@ async fn commit_insert(
             mutator.write_rows(&ident, mode, pk.as_deref(), batches).await
         })
         .await;
-        Ok(out?.rows)
+        match out {
+            Ok(mut outcome) => {
+                outcome.lock_wait_us = wait;
+                outcome.mutate_us = (started.elapsed().as_micros() as u64).saturating_sub(wait);
+                crate::pg::note_committed_write(&table, &outcome);
+                Ok(outcome.rows)
+            }
+            Err(err) => {
+                crate::pg::note_failed_write(&table, &err);
+                Err(err)
+            }
+        }
     }
     #[cfg(not(feature = "pg"))]
     {
         Ok(mutator.write_rows(&ident, mode, pk.as_deref(), batches).await?.rows)
+    }
+}
+
+fn mutation_as_write(out: crate::mutate::MutationOutcome) -> crate::mutate::WriteOutcome {
+    crate::mutate::WriteOutcome {
+        rows: out.rows,
+        snapshot_id: out.snapshot_id,
+        index_entries: out.index_entries,
+        attempts: out.attempts,
+        ..crate::mutate::WriteOutcome::default()
     }
 }
 
@@ -814,21 +845,33 @@ async fn commit_insert(
 async fn guarded_mutation(
     table: String,
     mutator: Arc<RowMutator>,
-    fut: impl std::future::Future<Output = iceberg::Result<u64>> + Send,
+    fut: impl std::future::Future<Output = iceberg::Result<crate::mutate::WriteOutcome>> + Send,
 ) -> iceberg::Result<u64> {
     #[cfg(feature = "pg")]
     {
-        let (out, _) = crate::write_lock::with_commit_table(table, async move {
+        let started = std::time::Instant::now();
+        let (out, wait) = crate::write_lock::with_commit_table(table.clone(), async move {
             let _guard = crate::write_lock::fresh_merge_guard(mutator.committer()).await?;
             fut.await
         })
         .await;
-        out
+        match out {
+            Ok(mut outcome) => {
+                outcome.lock_wait_us = wait;
+                outcome.mutate_us = (started.elapsed().as_micros() as u64).saturating_sub(wait);
+                crate::pg::note_committed_write(&table, &outcome);
+                Ok(outcome.rows)
+            }
+            Err(err) => {
+                crate::pg::note_failed_write(&table, &err);
+                Err(err)
+            }
+        }
     }
     #[cfg(not(feature = "pg"))]
     {
         let _ = (table, mutator);
-        fut.await
+        Ok(fut.await?.rows)
     }
 }
 
@@ -1486,6 +1529,45 @@ impl IndexedSession {
     #[cfg(feature = "pg")]
     pub(crate) fn row_mutator(&self) -> Option<Arc<RowMutator>> {
         self.mutator.clone()
+    }
+
+    /// Current `search_path` namespace.
+    #[cfg(feature = "pg")]
+    pub(crate) fn search_path(&self) -> iceberg::Result<String> {
+        mutex_lock(&self.schema_slot, "schema slot")
+            .map(|s| s.clone())
+            .map_err(|e| crate::error::unexpected(e.to_string()))
+    }
+
+    /// DataFusion catalog name, also the startup database.
+    #[cfg(feature = "pg")]
+    pub(crate) fn catalog_name(&self) -> &str {
+        &self.catalog_name
+    }
+
+    /// Insert `batches` through the same path as SQL `INSERT`.
+    #[cfg(feature = "pg")]
+    pub(crate) async fn insert_rows(&self, ident: TableIdent, batches: Vec<RecordBatch>) -> iceberg::Result<u64> {
+        let mutator = self
+            .mutator
+            .clone()
+            .ok_or_else(|| crate::error::unexpected("postgres session needs a committer"))?;
+        let table = self.query.catalog().load_table(&ident).await?;
+        let props = table.metadata().properties();
+        let mode = crate::runtime::effective_write_mode(props)?;
+        let pk = crate::runtime::primary_key_property(props);
+        if matches!(mode, WriteMode::MergeOnRead | WriteMode::MergeOnWrite) && pk.is_none() {
+            return Err(crate::error::invalid(format!(
+                "merge insert into {ident} needs property {}",
+                crate::runtime::PROP_PRIMARY_KEY
+            )));
+        }
+        let arrow = Arc::new(iceberg::arrow::schema_to_arrow_schema(table.metadata().current_schema())?);
+        let aligned = batches.iter().map(|b| align_insert(b, &arrow)).collect::<iceberg::Result<Vec<_>>>()?;
+        if let Some(n) = crate::pg::buffer_insert_if_open(&ident, mode, pk.clone(), aligned.clone()).await? {
+            return Ok(n);
+        }
+        commit_insert(ident, mode, pk, aligned, mutator, self.groups.clone()).await
     }
 
     /// Hold the process table lock around a catalog commit that does not use [`TableCommitter`].

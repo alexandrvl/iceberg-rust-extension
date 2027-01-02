@@ -33,6 +33,11 @@ impl ProducerMetrics {
             }))?),
         })
     }
+
+    /// Shared flight ring this process records into.
+    pub(crate) fn ring(&self) -> Arc<FlightRing> {
+        Arc::clone(&self.ring)
+    }
 }
 
 #[derive(Clone)]
@@ -41,14 +46,19 @@ struct MetricsState {
     token: String,
 }
 
-/// Bind the configured metrics address and serve until the process stops.
-pub(crate) async fn spawn_from_config(config: &PgConfig) -> iceberg::Result<Option<ProducerMetrics>> {
+/// Build the process ring and, when `metrics.listen` is set, serve it.
+pub(crate) async fn start_from_config(config: &PgConfig) -> iceberg::Result<ProducerMetrics> {
+    let instance = config
+        .metrics
+        .instance
+        .clone()
+        .or_else(|| config.metrics.listen.clone())
+        .unwrap_or_else(|| config.pg.listen.clone());
+    let metrics = ProducerMetrics::new(&config.metrics.role, &instance)?;
     let Some(listen) = config.metrics.listen.as_deref() else {
-        return Ok(None);
+        return Ok(metrics);
     };
     let token = config.metrics.scrape_token.clone().unwrap_or_default();
-    let instance = config.metrics.instance.clone().unwrap_or_else(|| listen.to_string());
-    let metrics = ProducerMetrics::new(&config.metrics.role, &instance)?;
     let listener = TcpListener::bind(listen)
         .await
         .map_err(|e| unexpected(format!("metrics listen {listen}: {e}")))?;
@@ -60,7 +70,7 @@ pub(crate) async fn spawn_from_config(config: &PgConfig) -> iceberg::Result<Opti
             tracing::error!("postgres metrics listener stopped: {err}");
         }
     });
-    Ok(Some(metrics))
+    Ok(metrics)
 }
 
 /// Serve health, metrics, and flight on an already bound listener. Tests use this.

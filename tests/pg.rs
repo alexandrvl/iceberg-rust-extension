@@ -856,6 +856,238 @@ async fn pg_metrics_scrape_auth_and_non_empty_registry() {
     assert!(flight_body["tables"].is_object(), "{flight_body}");
 }
 
+fn values_sql(start: i64, n: i64) -> String {
+    let mut sql = String::from("INSERT INTO ns.orders (id, email, amount) VALUES ");
+    for i in 0..n {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        let id = start + i;
+        sql.push_str(&format!("({id}, 'k{id}@x', {id})"));
+    }
+    sql
+}
+
+async fn copy_bytes(client: &Client, sql: &str, data: &[u8]) -> u64 {
+    use futures::SinkExt;
+    let sink = client.copy_in(sql).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+    futures::pin_mut!(sink);
+    sink.send(bytes::Bytes::copy_from_slice(data)).await.unwrap();
+    sink.finish().await.unwrap()
+}
+
+async fn count_rows(client: &Client) -> i64 {
+    client.query_one("SELECT count(*) FROM ns.orders", &[]).await.unwrap().get(0)
+}
+
+async fn lookup_equals_scan(client: &Client, email: &str) {
+    let _ = scan_oracle(client, email).await;
+}
+
+async fn multi_row_insert_case(version: FormatVersion, rows: i64) {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, version).await;
+    exec(&client, &values_sql(1, rows)).await;
+    assert_eq!(count_rows(&client).await, rows);
+    lookup_equals_scan(&client, "k1@x").await;
+    lookup_equals_scan(&client, &format!("k{rows}@x")).await;
+}
+
+#[tokio::test]
+async fn multi_row_insert_4000_v2() {
+    multi_row_insert_case(FormatVersion::V2, 4000).await;
+}
+
+#[tokio::test]
+async fn multi_row_insert_8000_v3() {
+    multi_row_insert_case(FormatVersion::V3, 8000).await;
+}
+
+async fn copy_text_and_csv_case(version: FormatVersion) {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, version).await;
+    let n = copy_bytes(&client, "COPY ns.orders (id, email, amount) FROM STDIN", b"1\ta@x\t10\n2\tb@x\t20\n").await;
+    assert_eq!(n, 2);
+    lookup_equals_scan(&client, "a@x").await;
+    let n = copy_bytes(
+        &client,
+        "COPY ns.orders (id, email, amount) FROM STDIN WITH (FORMAT csv, HEADER true)",
+        b"id,email,amount\n3,c@x,30\n",
+    )
+    .await;
+    assert_eq!(n, 1);
+    lookup_equals_scan(&client, "c@x").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 99)").await;
+    lookup_equals_scan(&client, "a@x").await;
+    let replaced = client.query("SELECT amount FROM ns.orders WHERE id = 1", &[]).await.unwrap();
+    assert_eq!(replaced[0].get::<_, i64>(0), 99);
+}
+
+#[tokio::test]
+async fn copy_text_and_csv_v2() {
+    copy_text_and_csv_case(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn copy_text_and_csv_v3() {
+    copy_text_and_csv_case(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn copy_8000_rows_matches_scan() {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, FormatVersion::V2).await;
+    let mut payload = String::new();
+    for id in 1..=8000 {
+        payload.push_str(&format!("{id}\tk{id}@x\t{id}\n"));
+    }
+    let n = copy_bytes(&client, "COPY ns.orders (id, email, amount) FROM STDIN", payload.as_bytes()).await;
+    assert_eq!(n, 8000);
+    assert_eq!(count_rows(&client).await, 8000);
+    lookup_equals_scan(&client, "k8000@x").await;
+}
+
+async fn copy_in_transaction_case(version: FormatVersion) {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, version).await;
+    exec(&client, "BEGIN").await;
+    let n = copy_bytes(&client, "COPY ns.orders (id, email, amount) FROM STDIN", b"1\ta@x\t10\n").await;
+    assert_eq!(n, 1);
+    lookup_equals_scan(&client, "a@x").await;
+    exec(&client, "ROLLBACK").await;
+    assert_eq!(count_rows(&client).await, 0);
+
+    exec(&client, "BEGIN").await;
+    copy_bytes(&client, "COPY ns.orders (id, email, amount) FROM STDIN", b"2\tb@x\t20\n").await;
+    exec(&client, "COMMIT").await;
+    assert_eq!(count_rows(&client).await, 1);
+    lookup_equals_scan(&client, "b@x").await;
+}
+
+#[tokio::test]
+async fn copy_in_transaction_v2() {
+    copy_in_transaction_case(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn copy_in_transaction_v3() {
+    copy_in_transaction_case(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn open_transaction_copy_does_not_join_insert_groups() {
+    let boot = boot_with(80, 50_000).await;
+    let setup = connect(boot.port, "secret").await;
+    setup_orders(&setup, FormatVersion::V2).await;
+    let before = snapshot_count(&boot.catalog, "orders").await;
+
+    let holder = connect(boot.port, "secret").await;
+    exec(&holder, "BEGIN").await;
+    copy_bytes(&holder, "COPY ns.orders (id, email, amount) FROM STDIN", b"1\ta@x\t10\n").await;
+
+    let peer = connect(boot.port, "secret").await;
+    exec(&peer, "INSERT INTO ns.orders (id, email, amount) VALUES (2, 'b@x', 20)").await;
+    assert_eq!(count_rows(&peer).await, 1);
+    lookup_equals_scan(&peer, "b@x").await;
+    assert_eq!(snapshot_count(&boot.catalog, "orders").await, before + 1);
+
+    exec(&holder, "COMMIT").await;
+    assert_eq!(count_rows(&peer).await, 2);
+    lookup_equals_scan(&peer, "a@x").await;
+}
+
+#[tokio::test]
+async fn read_login_cannot_copy() {
+    let boot = boot().await;
+    let admin = connect(boot.port, "secret").await;
+    setup_orders(&admin, FormatVersion::V2).await;
+    let reader = connect(boot.port, "read-secret").await;
+    let err = match reader.copy_in::<_, bytes::Bytes>("COPY ns.orders (id, email, amount) FROM STDIN").await {
+        Ok(_) => panic!("read login COPY must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(db_code(&err).as_deref(), Some("42501"), "{err}");
+}
+
+#[tokio::test]
+async fn pg_insert_records_write_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
+        .load("mem", HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), path.clone())]))
+        .await
+        .unwrap();
+    let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+    let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pg_port = pg_listener.local_addr().unwrap().port();
+    let metrics_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_port = metrics_listener.local_addr().unwrap().port();
+    drop(metrics_listener);
+    let config = PgConfig {
+        pg: PgSection {
+            listen: format!("127.0.0.1:{pg_port}"),
+            catalog_name: "ice".to_string(),
+            schema: "ns".to_string(),
+            group_commit_linger_ms: 0,
+            group_commit_max_batch_rows: 50_000,
+        },
+        catalog: CatalogSection {
+            kind: CatalogKind::Memory,
+            uri: None,
+            warehouse: None,
+            prefix: None,
+            token: None,
+            storage: StorageSection {
+                kind: StorageKind::Local,
+                endpoint: None,
+                access_key_id: None,
+                secret_access_key: None,
+                region: None,
+                path_style_access: true,
+                warehouse_path: Some(path),
+            },
+        },
+        metrics: iceberg_index_ext::pg::MetricsSection {
+            listen: Some(format!("127.0.0.1:{metrics_port}")),
+            scrape_token: Some("scrape-token".to_string()),
+            role: "writer".to_string(),
+            instance: Some("pg-writer".to_string()),
+        },
+        read_tokens: vec!["read-secret".to_string()],
+        write_tokens: vec![],
+        admin_tokens: vec!["secret".to_string()],
+        tables: BTreeMap::new(),
+    };
+    let served = Arc::clone(&catalog);
+    let committer = Arc::new(CatalogSwapCommitter::new(Arc::clone(&catalog)));
+    tokio::spawn(async move {
+        if let Err(err) = serve_on(pg_listener, config, served, committer).await {
+            eprintln!("pg server: {err}");
+        }
+    });
+    let client = connect(pg_port, "secret").await;
+    setup_orders(&client, FormatVersion::V2).await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10), (2, 'b@x', 20)").await;
+    lookup_equals_scan(&client, "a@x").await;
+
+    let http = reqwest::Client::new();
+    let metrics = wait_get(&http, &format!("http://127.0.0.1:{metrics_port}/metrics"), Some("scrape-token")).await;
+    assert_eq!(metrics.status(), reqwest::StatusCode::OK);
+    let text = metrics.text().await.unwrap();
+    assert!(text.contains("iceberg_index_write_requests_total"), "{text}");
+    assert!(text.contains("iceberg_index_write_rows_total"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("iceberg_index_write_requests_total") && line.contains("ns.orders")),
+        "{text}"
+    );
+}
+
 async fn wait_get(client: &reqwest::Client, url: &str, token: Option<&str>) -> reqwest::Response {
     let mut last = None;
     for _ in 0..50 {
