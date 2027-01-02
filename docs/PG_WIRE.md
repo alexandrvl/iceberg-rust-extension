@@ -4,7 +4,7 @@
 SQL against an Iceberg catalog. The HTTP server is a separate process and does not link DataFusion.
 Both use `catalog_io` to open a memory or REST catalog.
 
-`BEGIN` opens a session-local DML buffer. `INSERT`, `UPDATE`, and `DELETE` inside that
+`BEGIN` opens a session-local DML buffer. `INSERT`, `COPY FROM STDIN`, `UPDATE`, and `DELETE` inside that
 transaction stay in the buffer. `COMMIT` writes the buffer as one `RowMutator` snapshot,
 including mixed DML, and replies only after that snapshot is on `main`. `ROLLBACK` drops the
 buffer and makes no catalog commit. `SELECT` inside the transaction reads the latest `main`
@@ -18,7 +18,7 @@ statement enters the aborted state; later statements return `25P02` until `ROLLB
 `pg.group_commit_max_batch_rows`; overflow is `54000`. A transaction may touch one base table.
 
 The process holds the same per-table write lock as the HTTP server. Autocommit append and
-merge-on-read `INSERT` statements that arrive within `pg.group_commit_linger_ms` and fit
+merge-on-read `INSERT` and `COPY FROM STDIN` statements that arrive within `pg.group_commit_linger_ms` and fit
 `pg.group_commit_max_batch_rows` share one Iceberg snapshot. Each statement still returns its
 own row count. Autocommit `UPDATE`, `DELETE`, and merge-on-write each commit their own
 snapshot, and they take the lock before the key lookup. A failed commit is not submitted
@@ -64,7 +64,10 @@ When `metrics.listen` is set, the process serves `GET /health` (unauthenticated)
 `Authorization: Bearer` with `metrics.scrape_token`. Do not reuse a Postgres password as the
 scrape token. `GET /v1/flight` returns the per-table `FlightWindow` plus `column_history`,
 including replay keys, which Prometheus counters cannot rebuild. REST `GET /metrics` can
-aggregate these producer registries.
+aggregate these producer registries. Autocommit `INSERT`, `COPY`, `UPDATE`,
+`DELETE`, and a nonempty `COMMIT` record write samples on that ring
+(`iceberg_index_write_*`). Query samples are still recorded only on the HTTP
+`/query` path.
 
 The startup database name is `pg.catalog_name`. That name is also the DataFusion catalog, and
 `pg.schema` is the initial `search_path`. Passwords are the token lists. A read login can `SELECT`.
@@ -84,6 +87,7 @@ Names are one namespace deep (`ns.table`). Unqualified names use `search_path`.
 |---|---|
 | `SELECT`, `EXPLAIN` | Indexed scan when the predicate is an equality or `IN` on an indexed column |
 | `INSERT` | `RowMutator::write_rows`. Indexes advance in that commit |
+| `COPY ... FROM STDIN` | Text or CSV rows through the same insert path as `INSERT` |
 | `UPDATE`, `DELETE` | `RowMutator`, same as DataFusion SQL |
 | `CREATE SCHEMA` / `DROP SCHEMA` | Iceberg namespace. The session catalog provider is reloaded |
 | `CREATE TABLE ns.t (...) WITH (...)` | Real `TableCreation`. See options below |
@@ -99,7 +103,13 @@ Names are one namespace deep (`ns.table`). Unqualified names use `search_path`.
 Parquet keys `ALTER TABLE` already accepts. `primary_key` and `write_mode` are stored as
 `ext.primary-key` and `ext.write-mode`. Merge inserts need an index on that primary key.
 
-`ON CONFLICT`, overwrite, `COPY`, and `ADD COLUMN` are rejected.
+`COPY table FROM STDIN` accepts text (default) and CSV, including `HEADER`.
+Decoded rows take the same insert path as `INSERT`: autocommit append and
+merge-on-read may join `InsertGroups`; an open transaction buffers the rows
+until `COMMIT`. `COPY TO`, `COPY` from a file, and binary `COPY` are rejected.
+A read login cannot `COPY` (`42501`).
+
+`ON CONFLICT`, overwrite, and `ADD COLUMN` are rejected.
 
 `int`, `bigint`, `text`, `bool`, and float columns are native Postgres types. Date, timestamp,
 uuid, numeric, and bytea values are returned as text. A decimal column can be indexed; a decimal
@@ -228,6 +238,8 @@ DROP INDEX ns.orders.idx_email;
 
 -- Writes. Indexes advance in the same commit. ON CONFLICT and overwrite are rejected.
 INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10), (2, 'b@x', 20);
+COPY ns.orders (id, email, amount) FROM STDIN;
+COPY ns.orders (id, email, amount) FROM STDIN WITH (FORMAT csv, HEADER true);
 UPDATE ns.orders SET amount = 11 WHERE email = 'a@x';
 UPDATE ns.orders SET email = 'vip@example.com', amount = amount + 1 WHERE id < 3;
 DELETE FROM ns.orders WHERE id = 2;

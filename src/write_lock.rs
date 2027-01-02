@@ -346,6 +346,9 @@ impl InsertGroups {
             .await?;
         }
         let out = rx.await.map_err(|_| crate::error::unexpected("write group dropped"))?;
+        if let Ok(outcome) = &out {
+            crate::pg::note_committed_write(&table, outcome);
+        }
         // Followers share the snapshot. The row count stays this statement's.
         out.map(|_| rows).map_err(|err| match Arc::try_unwrap(err) {
             Ok(err) => err,
@@ -398,7 +401,8 @@ impl InsertGroups {
         } else {
             tokio::time::sleep(self.linger).await;
         }
-        let (pieces, committed) = with_commit_table(table.to_string(), async {
+        let started = Instant::now();
+        let ((pieces, committed), wait) = with_commit_table(table.to_string(), async {
             // Two merge-on-read batches revising different keys can replace the same delete vector.
             // Queue before the lookup, not after producing files that must be discarded.
             let guard = if mode == WriteMode::MergeOnRead {
@@ -415,8 +419,13 @@ impl InsertGroups {
             drop(guard);
             (pieces, committed)
         })
-        .await
-        .0;
+        .await;
+        let mutate_us = started.elapsed().as_micros() as u64;
+        let committed = committed.map(|mut outcome| {
+            outcome.lock_wait_us = wait;
+            outcome.mutate_us = mutate_us.saturating_sub(wait);
+            outcome
+        });
         let shared = committed.map_err(Arc::new);
         for piece in pieces {
             let one = shared.clone().map(|outcome| WriteOutcome { rows: piece.rows, ..outcome });

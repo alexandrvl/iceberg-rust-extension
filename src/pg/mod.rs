@@ -1,13 +1,17 @@
 //! PostgreSQL wire frontend. One connection is one [`IndexedSession`]. `BEGIN` / `COMMIT` /
-//! `ROLLBACK` own a session-local DML buffer. Autocommit append and merge-on-read `INSERT`s
-//! that arrive together share one snapshot. Open transactions never join that grouper.
+//! `ROLLBACK` own a session-local DML buffer. Autocommit append and merge-on-read `INSERT`
+//! and `COPY FROM STDIN` that arrive together share one snapshot. Open transactions never
+//! join that grouper. Committed writes record samples on the process [`FlightRing`].
 
 mod config;
+mod copy;
 mod encode;
 mod metrics;
 mod tx;
+mod write_metrics;
 
 pub(crate) use tx::{SESSION_TX, buffer_delete_if_open, buffer_insert_if_open, buffer_update_if_open, overlay_active, overlay_for_scan};
+pub(crate) use write_metrics::{WRITE_REPORT, WriteReport, note_committed_write, note_failed_write, record_commit, record_write_report};
 
 use std::sync::{Arc, Mutex};
 
@@ -34,10 +38,13 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::commit::TableCommitter;
 use crate::error::{mutex_lock, unexpected};
+use crate::metrics::FlightRing;
 use crate::mutate::{RowMutator, WriteMode};
 use crate::runtime::WRITE_MODE_OVERRIDE;
 use crate::sql::IndexedSession;
 use crate::write_lock::{InsertGroups, LockingCommitter, TableWriteLocks};
+
+use copy::{CopyInState, decode_copy, plan_copy, table_arrow_schema};
 
 use tx::{SessionTx, TxState, commit_buffer};
 
@@ -59,9 +66,11 @@ struct PgSession {
     catalog: Arc<dyn Catalog>,
     mutator: Arc<RowMutator>,
     tx: Arc<SessionTx>,
+    metrics: Arc<FlightRing>,
     catalog_name: String,
     role: Mutex<Option<Role>>,
     write_mode: Mutex<Option<WriteMode>>,
+    copy: Mutex<Option<CopyInState>>,
     read_tokens: Vec<String>,
     write_tokens: Vec<String>,
     admin_tokens: Vec<String>,
@@ -76,6 +85,7 @@ impl PgSession {
         committer: Arc<dyn TableCommitter>,
         groups: Arc<InsertGroups>,
         locks: TableWriteLocks,
+        metrics: Arc<FlightRing>,
     ) -> Result<Self> {
         let session_config = SessionConfig::new()
             .with_default_catalog_and_schema(config.pg.catalog_name.clone(), config.pg.schema.clone())
@@ -92,9 +102,11 @@ impl PgSession {
             tx: Arc::new(SessionTx::new(Arc::clone(&catalog), config.pg.group_commit_max_batch_rows)),
             catalog,
             mutator,
+            metrics,
             catalog_name: config.pg.catalog_name.clone(),
             role: Mutex::new(None),
             write_mode: Mutex::new(None),
+            copy: Mutex::new(None),
             read_tokens: config.read_tokens.clone(),
             write_tokens: config.write_tokens.clone(),
             admin_tokens: config.admin_tokens.clone(),
@@ -210,7 +222,21 @@ impl PgSession {
                 "not supported: DDL and maintenance are not allowed while a transaction is open",
             )));
         }
+        if let Statement::Copy { .. } = stmt {
+            return self.start_copy(stmt).await;
+        }
         self.run_sql(sql).await
+    }
+
+    async fn start_copy(&self, stmt: &Statement) -> std::result::Result<Response, Box<ErrorInfo>> {
+        let search_path = self.session.search_path().map_err(|e| Box::new(error_info("XX000", e.to_string())))?;
+        let plan = plan_copy(stmt, self.session.catalog_name(), &search_path).map_err(|e| Box::new(error_info(sqlstate_for(&e.to_string()), e.to_string())))?;
+        let (_schema, columns) = table_arrow_schema(self.catalog.as_ref(), &plan.ident)
+            .await
+            .map_err(|e| Box::new(error_info(sqlstate_for(&e.to_string()), e.to_string())))?;
+        let columns = if plan.columns.is_empty() { columns } else { plan.columns.len() };
+        *mutex_lock(&self.copy, "copy state").map_err(|e| Box::new(error_info("XX000", e.to_string())))? = Some(CopyInState { plan, data: Vec::new() });
+        Ok(Response::CopyIn(pgwire::api::results::CopyResponse::new(0, columns, vec![0; columns])))
     }
 
     fn begin_tx(&self) -> std::result::Result<Response, Box<ErrorInfo>> {
@@ -258,7 +284,8 @@ impl PgSession {
         let mutator = Arc::clone(&self.mutator);
         let catalog = Arc::clone(&self.catalog);
         let table = ident.to_string();
-        let (out, _) = crate::write_lock::with_commit_table(table, async move {
+        let started = std::time::Instant::now();
+        let (out, wait) = crate::write_lock::with_commit_table(table.clone(), async move {
             let _guard = if keyed {
                 crate::write_lock::fresh_merge_guard(mutator.committer()).await?
             } else {
@@ -267,7 +294,16 @@ impl PgSession {
             commit_buffer(&mutator, catalog.as_ref(), &buffer).await
         })
         .await;
-        match out {
+        let recorded = match out {
+            Ok(mut outcome) => {
+                outcome.lock_wait_us = wait;
+                outcome.mutate_us = (started.elapsed().as_micros() as u64).saturating_sub(wait);
+                Ok(outcome)
+            }
+            Err(err) => Err(err),
+        };
+        record_commit(&self.metrics, &table, started, &recorded);
+        match recorded {
             Ok(_) => {
                 self.tx.finish_commit().map_err(|e| Box::new(error_info("XX000", e.to_string())))?;
                 Ok(Response::TransactionEnd(Tag::new("COMMIT")))
@@ -302,7 +338,15 @@ impl PgSession {
     }
 
     async fn run_sql(&self, sql: &str) -> std::result::Result<Response, Box<ErrorInfo>> {
-        let (schema, batches) = self.collect_sql(sql).await.map_err(|e| Box::new(df_error(&e)))?;
+        let started = std::time::Instant::now();
+        let report = WriteReport::new();
+        let collected = WRITE_REPORT.scope(Arc::clone(&report), self.collect_sql(sql)).await;
+        if is_write_sql(sql)
+            && let Ok(slot) = mutex_lock(&report, "write report")
+        {
+            record_write_report(&self.metrics, started, &slot);
+        }
+        let (schema, batches) = collected.map_err(|e| Box::new(df_error(&e)))?;
         if !returns_rows(sql) {
             return Ok(execution_tag(sql, &schema, &batches));
         }
@@ -478,6 +522,114 @@ impl ExtendedQueryHandler for PgSession {
     }
 }
 
+#[async_trait]
+impl pgwire::api::copy::CopyHandler for PgSession {
+    async fn on_copy_data<C>(&self, _client: &mut C, copy_data: pgwire::messages::copy::CopyData) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let mut slot = mutex_lock(&self.copy, "copy state").map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+        let Some(state) = slot.as_mut() else {
+            return Err(PgWireError::UserError(Box::new(error_info(
+                "08P01",
+                "COPY data received with no COPY in progress",
+            ))));
+        };
+        state.data.extend_from_slice(&copy_data.data);
+        Ok(())
+    }
+
+    async fn on_copy_done<C>(&self, client: &mut C, _done: pgwire::messages::copy::CopyDone) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        match self.finish_copy().await {
+            Ok(rows) => {
+                self.apply_copy_tx_status(client);
+                pgwire::api::query::send_execution_response(client, Tag::new("COPY").with_rows(rows as usize)).await?;
+                // pgwire 0.34 leaves extended-protocol COPY in CopyInProgress, so the
+                // following Sync is dropped and the client waits forever for ReadyForQuery.
+                if matches!(client.state(), PgWireConnectionState::CopyInProgress(true)) {
+                    client.set_state(PgWireConnectionState::ReadyForQuery);
+                }
+                Ok(())
+            }
+            Err(info) => {
+                self.apply_copy_tx_status(client);
+                Err(PgWireError::UserError(info))
+            }
+        }
+    }
+
+    async fn on_copy_fail<C>(&self, client: &mut C, fail: pgwire::messages::copy::CopyFail) -> PgWireError
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let _ = mutex_lock(&self.copy, "copy state").map(|mut slot| slot.take());
+        if matches!(self.tx.state(), Ok(TxState::InTransaction)) {
+            let _ = self.tx.fail();
+        }
+        self.apply_copy_tx_status(client);
+        PgWireError::UserError(Box::new(error_info("57014", format!("COPY IN mode terminated by the user: {}", fail.message))))
+    }
+}
+
+impl PgSession {
+    fn apply_copy_tx_status<C: ClientInfo>(&self, client: &mut C) {
+        let status = match self.tx.state() {
+            Ok(TxState::InTransaction) => pgwire::messages::response::TransactionStatus::Transaction,
+            Ok(TxState::Failed) => pgwire::messages::response::TransactionStatus::Error,
+            _ => pgwire::messages::response::TransactionStatus::Idle,
+        };
+        client.set_transaction_status(status);
+    }
+
+    async fn finish_copy(&self) -> std::result::Result<u64, Box<ErrorInfo>> {
+        let state = mutex_lock(&self.copy, "copy state")
+            .map_err(|e| Box::new(error_info("XX000", e.to_string())))?
+            .take()
+            .ok_or_else(|| Box::new(error_info("08P01", "COPY done received with no COPY in progress")))?;
+        let started = std::time::Instant::now();
+        let report = WriteReport::new();
+        let result = WRITE_REPORT
+            .scope(Arc::clone(&report), async {
+                let (schema, _) = table_arrow_schema(self.catalog.as_ref(), &state.plan.ident).await?;
+                let batch = decode_copy(&schema, &state.plan.columns, &state.plan.format, &state.data)?;
+                if batch.num_rows() == 0 {
+                    return Ok(0);
+                }
+                let mode = *mutex_lock(&self.write_mode, "write mode").map_err(|e| unexpected(e.to_string()))?;
+                let tx = Arc::clone(&self.tx);
+                let session = &self.session;
+                let ident = state.plan.ident.clone();
+                let run = async { SESSION_TX.scope(tx, session.insert_rows(ident, vec![batch])).await };
+                match mode {
+                    Some(mode) => WRITE_MODE_OVERRIDE.scope(mode, run).await,
+                    None => run.await,
+                }
+            })
+            .await;
+        if let Ok(slot) = mutex_lock(&report, "write report") {
+            record_write_report(&self.metrics, started, &slot);
+        }
+        match result {
+            Ok(rows) => Ok(rows),
+            Err(err) => {
+                if matches!(self.tx.state(), Ok(TxState::InTransaction)) {
+                    let _ = self.tx.fail();
+                }
+                Err(Box::new(error_info(sqlstate_for(&err.to_string()), crate::failure::client_message(&err))))
+            }
+        }
+    }
+}
+
 /// Listen on `config.pg.listen`, open the catalog, and serve until the process stops.
 pub async fn serve(config: PgConfig) -> Result<()> {
     config.validate()?;
@@ -485,8 +637,6 @@ pub async fn serve(config: PgConfig) -> Result<()> {
         .await
         .map_err(|e| unexpected(format!("listen {}: {e}", config.pg.listen)))?;
     let (catalog, committer) = crate::catalog_io::connect(&config.catalog).await?;
-    // Keep the producer ring alive for the process. Query/write recording lands in later tasks.
-    let _metrics = metrics::spawn_from_config(&config).await?;
     serve_on(listener, config, catalog, committer).await
 }
 
@@ -503,6 +653,7 @@ pub async fn serve_on(listener: TcpListener, config: PgConfig, catalog: Arc<dyn 
         Arc::clone(&locking),
     ));
     let committer: Arc<dyn TableCommitter> = locking;
+    let metrics = metrics::start_from_config(&config).await?.ring();
     loop {
         let (socket, _) = listener.accept().await.map_err(|e| unexpected(format!("accept: {e}")))?;
         let config = config.clone();
@@ -510,8 +661,9 @@ pub async fn serve_on(listener: TcpListener, config: PgConfig, catalog: Arc<dyn 
         let committer = Arc::clone(&committer);
         let groups = Arc::clone(&groups);
         let locks = locks.clone();
+        let metrics = Arc::clone(&metrics);
         tokio::spawn(async move {
-            if let Err(err) = run_connection(socket, &config, catalog, committer, groups, locks).await {
+            if let Err(err) = run_connection(socket, &config, catalog, committer, groups, locks, metrics).await {
                 tracing::warn!("postgres connection closed: {err}");
             }
         });
@@ -525,8 +677,11 @@ async fn run_connection(
     committer: Arc<dyn TableCommitter>,
     groups: Arc<InsertGroups>,
     locks: TableWriteLocks,
+    metrics: Arc<FlightRing>,
 ) -> std::result::Result<(), String> {
-    let session = PgSession::open(config, catalog, committer, groups, locks).await.map_err(|e| e.to_string())?;
+    let session = PgSession::open(config, catalog, committer, groups, locks, metrics)
+        .await
+        .map_err(|e| e.to_string())?;
     drive_connection(socket, Arc::new(session)).await.map_err(|e| e.to_string())
 }
 
@@ -550,7 +705,6 @@ async fn drive_connection(tcp: TcpStream, session: Arc<PgSession>) -> std::io::R
         return Ok(());
     };
 
-    let copy_handler = Arc::new(NoopHandler);
     let cancel_handler = Arc::new(NoopHandler);
     let error_handler = Arc::new(NoopHandler);
 
@@ -583,7 +737,7 @@ async fn drive_connection(tcp: TcpStream, session: Arc<PgSession>) -> std::io::R
             Arc::clone(&session),
             Arc::clone(&session),
             Arc::clone(&session),
-            Arc::clone(&copy_handler),
+            Arc::clone(&session),
             Arc::clone(&cancel_handler),
         )
         .await
@@ -625,6 +779,10 @@ fn sqlstate_for(message: &str) -> &'static str {
 
 fn returns_rows(sql: &str) -> bool {
     matches!(keyword(sql).as_str(), "select" | "with" | "values" | "explain" | "show" | "table" | "refresh")
+}
+
+fn is_write_sql(sql: &str) -> bool {
+    matches!(keyword(sql).as_str(), "insert" | "update" | "delete")
 }
 
 fn execution_tag(sql: &str, schema: &ArrowSchemaRef, batches: &[RecordBatch]) -> Response {
@@ -680,7 +838,7 @@ fn rejected_in_tx(stmt: &Statement, sql: &str) -> bool {
                 || lower.contains("iceberg_drop_partition")
                 || lower.contains("iceberg_set_index_state")
         }
-        Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => false,
+        Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) | Statement::Copy { .. } => false,
         Statement::Explain { .. }
         | Statement::ExplainTable { .. }
         | Statement::ShowVariable { .. }
