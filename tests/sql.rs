@@ -9,7 +9,7 @@ use datafusion::prelude::SessionContext;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::spec::{DataFileFormat, NestedField, PrimitiveType, Schema, Type};
+use iceberg::spec::{DataFileFormat, FormatVersion, NestedField, PrimitiveType, Schema, Type};
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::file_writer::ParquetWriterBuilder;
@@ -31,6 +31,10 @@ struct Env {
 }
 
 async fn setup() -> Env {
+    setup_version(FormatVersion::V2).await
+}
+
+async fn setup_version(version: FormatVersion) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let catalog = MemoryCatalogBuilder::default()
         .with_storage_factory(Arc::new(LocalFsStorageFactory))
@@ -51,7 +55,7 @@ async fn setup() -> Env {
         ])
         .build()
         .unwrap();
-    let creation = TableCreation::builder().name("orders".into()).schema(schema).build();
+    let creation = TableCreation::builder().name("orders".into()).schema(schema).format_version(version).build();
     catalog.create_table(&ns, creation).await.unwrap();
     Env {
         _dir: dir,
@@ -119,6 +123,27 @@ async fn explain(s: &IndexedSession, sql: &str) -> String {
     arrow_cast::pretty::pretty_format_batches(&b).unwrap().to_string()
 }
 
+async fn explain_analyze(s: &IndexedSession, sql: &str) -> String {
+    let b = collect(s, &format!("EXPLAIN ANALYZE {sql}")).await;
+    arrow_cast::pretty::pretty_format_batches(&b).unwrap().to_string()
+}
+
+async fn scan_oracle_ids(s: &IndexedSession, sql: &str, email: &str) -> Vec<i64> {
+    let indexed = ids(&collect(s, sql).await);
+    let scanned = collect(s, "SELECT id, email FROM ice.ns.orders").await;
+    let mut from_scan: Vec<i64> = scanned
+        .iter()
+        .flat_map(|b| {
+            let id = b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+            let em = b.column_by_name("email").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+            (0..b.num_rows()).filter(|&i| em.value(i) == email).map(|i| id.value(i))
+        })
+        .collect();
+    from_scan.sort();
+    assert_eq!(indexed, from_scan, "indexed lookup must match a full scan");
+    indexed
+}
+
 #[tokio::test]
 async fn create_index_sql_and_indexed_select() {
     let env = setup().await;
@@ -134,6 +159,19 @@ async fn create_index_sql_and_indexed_select() {
     assert!(plan.contains("IndexedIcebergScanExec"), "{plan}");
     let got = ids(&collect(&s, q).await);
     assert_eq!(got, vec![7, 42, 1007, 1042, 2007, 2042]);
+    let scanned = collect(&s, "SELECT id, email FROM ice.ns.orders").await;
+    let mut from_scan: Vec<i64> = scanned
+        .iter()
+        .flat_map(|b| {
+            let id = b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+            let em = b.column_by_name("email").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+            (0..b.num_rows())
+                .filter(|&i| em.value(i) == "user7@example.com" || em.value(i) == "user42@example.com")
+                .map(|i| id.value(i))
+        })
+        .collect();
+    from_scan.sort();
+    assert_eq!(got, from_scan);
 
     // Equality, OR, combined with another predicate (re-applied by DataFusion).
     let q = "SELECT id FROM ice.ns.orders WHERE (email = 'user7@example.com' OR email = 'user8@example.com') AND amount > 10000";
@@ -360,6 +398,16 @@ async fn create_index_include_projects_from_the_index() {
     let b = collect(&s, "SELECT amount FROM ice.ns.orders WHERE email = 'user7@example.com'").await;
     let amount = b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
     assert_eq!(amount, 70);
+    let scanned = collect(&s, "SELECT email, amount FROM ice.ns.orders").await;
+    let from_scan: Vec<i64> = scanned
+        .iter()
+        .flat_map(|b| {
+            let em = b.column_by_name("email").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+            let am = b.column_by_name("amount").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+            (0..b.num_rows()).filter(|&i| em.value(i) == "user7@example.com").map(|i| am.value(i))
+        })
+        .collect();
+    assert_eq!(from_scan, vec![70]);
 }
 
 #[tokio::test]
@@ -616,4 +664,61 @@ async fn shadow_index_is_listed_and_not_planned() {
     let plan = explain(&s, q).await;
     assert!(!plan.contains("IndexedIcebergScanExec"), "{plan}");
     assert_eq!(ids(&collect(&s, q).await), vec![7]);
+}
+
+#[tokio::test]
+async fn explain_analyze_reports_used_index_and_stage_stats() {
+    let env = setup().await;
+    append(&env, 0..300, 100).await;
+    let s = session(&env).await;
+    collect(&s, "CREATE INDEX idx_email ON ns.orders (email) WITH (buckets = 4)").await;
+
+    let indexed = "SELECT id FROM ice.ns.orders WHERE email = 'user7@example.com'";
+    assert_eq!(scan_oracle_ids(&s, indexed, "user7@example.com").await, vec![7]);
+    let analyze = explain_analyze(&s, indexed).await;
+    assert!(analyze.contains("IndexedIcebergScanExec"), "{analyze}");
+    assert!(analyze.contains("used_index=1"), "{analyze}");
+    for field in [
+        "plan_us=",
+        "index_us=",
+        "point_read_us=",
+        "data_scan_us=",
+        "catchup_files=",
+        "fallback_files=",
+        "layout_scan=",
+    ] {
+        assert!(analyze.contains(field), "missing {field} in {analyze}");
+    }
+
+    let scan = "SELECT id FROM ice.ns.orders WHERE amount = 70";
+    let analyze = explain_analyze(&s, scan).await;
+    assert!(!analyze.contains("IndexedIcebergScanExec"), "{analyze}");
+    assert!(analyze.contains("used_index=0"), "{analyze}");
+    assert!(analyze.contains("data_scan_us="), "{analyze}");
+    assert_eq!(ids(&collect(&s, scan).await), vec![7]);
+}
+
+async fn delete_then_lookup_matches_scan(version: FormatVersion) {
+    use iceberg_index_ext::CatalogSwapCommitter;
+    let env = setup_version(version).await;
+    append(&env, 0..200, 50).await;
+    let committer = Arc::new(CatalogSwapCommitter::new(env.catalog.clone()));
+    let s = IndexedSession::with_committer(SessionContext::new(), "ice", env.catalog.clone(), committer)
+        .await
+        .unwrap();
+    collect(&s, "CREATE INDEX idx_email ON ice.ns.orders (email)").await;
+    collect(&s, "DELETE FROM ice.ns.orders WHERE email = 'user5@example.com' AND id > 50").await;
+    let q = "SELECT id FROM ice.ns.orders WHERE email = 'user5@example.com'";
+    assert!(explain(&s, q).await.contains("IndexedIcebergScanExec"));
+    assert_eq!(scan_oracle_ids(&s, q, "user5@example.com").await, vec![5]);
+}
+
+#[tokio::test]
+async fn delete_then_lookup_matches_scan_v2() {
+    delete_then_lookup_matches_scan(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn delete_then_lookup_matches_scan_v3() {
+    delete_then_lookup_matches_scan(FormatVersion::V3).await;
 }

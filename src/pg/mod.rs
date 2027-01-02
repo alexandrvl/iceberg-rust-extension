@@ -34,9 +34,10 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::commit::TableCommitter;
 use crate::error::{mutex_lock, unexpected};
+use crate::metrics::FlightRing;
 use crate::mutate::{RowMutator, WriteMode};
 use crate::runtime::WRITE_MODE_OVERRIDE;
-use crate::sql::IndexedSession;
+use crate::sql::{IndexedSession, LOOKUP_CAPTURE, merge_captured_lookups};
 use crate::write_lock::{InsertGroups, LockingCommitter, TableWriteLocks};
 
 use tx::{SessionTx, TxState, commit_buffer};
@@ -67,6 +68,7 @@ struct PgSession {
     admin_tokens: Vec<String>,
     parameters: DefaultServerParameterProvider,
     parser: Arc<NoopQueryParser>,
+    metrics: Arc<FlightRing>,
 }
 
 impl PgSession {
@@ -76,6 +78,7 @@ impl PgSession {
         committer: Arc<dyn TableCommitter>,
         groups: Arc<InsertGroups>,
         locks: TableWriteLocks,
+        metrics: Arc<FlightRing>,
     ) -> Result<Self> {
         let session_config = SessionConfig::new()
             .with_default_catalog_and_schema(config.pg.catalog_name.clone(), config.pg.schema.clone())
@@ -100,6 +103,7 @@ impl PgSession {
             admin_tokens: config.admin_tokens.clone(),
             parameters,
             parser: Arc::new(NoopQueryParser),
+            metrics,
         })
     }
 
@@ -315,20 +319,37 @@ impl PgSession {
     async fn collect_sql(&self, sql: &str) -> std::result::Result<(ArrowSchemaRef, Vec<RecordBatch>), DataFusionError> {
         let mode = *mutex_lock(&self.write_mode, "write mode").map_err(|e| DataFusionError::External(Box::new(e)))?;
         let tx = Arc::clone(&self.tx);
+        let metrics = Arc::clone(&self.metrics);
+        let capture = Arc::new(Mutex::new(Vec::new()));
         let run = async {
             SESSION_TX
                 .scope(tx, async {
-                    let df = self.session.sql(sql).await?;
-                    let schema = Arc::new(df.schema().as_arrow().clone());
-                    let batches = df.collect().await?;
-                    Ok((schema, batches))
+                    LOOKUP_CAPTURE
+                        .scope(Arc::clone(&capture), async {
+                            let df = self.session.sql(sql).await?;
+                            let schema = Arc::new(df.schema().as_arrow().clone());
+                            let batches = df.collect().await?;
+                            Ok((schema, batches))
+                        })
+                        .await
                 })
                 .await
         };
-        match mode {
+        let result = match mode {
             Some(mode) => WRITE_MODE_OVERRIDE.scope(mode, run).await,
             None => run.await,
+        };
+        if result.is_ok() {
+            let captures = mutex_lock(&capture, "lookup capture")
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .clone();
+            for sample in merge_captured_lookups(captures) {
+                metrics
+                    .record_query(&sample.table, &sample.column, &sample.keys, &sample.stats)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            }
         }
+        result
     }
 
     fn show_write_mode(&self) -> Response {
@@ -485,8 +506,6 @@ pub async fn serve(config: PgConfig) -> Result<()> {
         .await
         .map_err(|e| unexpected(format!("listen {}: {e}", config.pg.listen)))?;
     let (catalog, committer) = crate::catalog_io::connect(&config.catalog).await?;
-    // Keep the producer ring alive for the process. Query/write recording lands in later tasks.
-    let _metrics = metrics::spawn_from_config(&config).await?;
     serve_on(listener, config, catalog, committer).await
 }
 
@@ -495,6 +514,8 @@ pub async fn serve_on(listener: TcpListener, config: PgConfig, catalog: Arc<dyn 
     if let Ok(addr) = listener.local_addr() {
         tracing::info!("postgres wire listening on {addr}");
     }
+    let metrics = metrics::spawn_from_config(&config).await?;
+    let ring = metrics.ring();
     let locks = TableWriteLocks::default();
     let locking = Arc::new(LockingCommitter::new(committer, locks.clone()));
     let groups = Arc::new(InsertGroups::new(
@@ -510,8 +531,9 @@ pub async fn serve_on(listener: TcpListener, config: PgConfig, catalog: Arc<dyn 
         let committer = Arc::clone(&committer);
         let groups = Arc::clone(&groups);
         let locks = locks.clone();
+        let ring = Arc::clone(&ring);
         tokio::spawn(async move {
-            if let Err(err) = run_connection(socket, &config, catalog, committer, groups, locks).await {
+            if let Err(err) = run_connection(socket, &config, catalog, committer, groups, locks, ring).await {
                 tracing::warn!("postgres connection closed: {err}");
             }
         });
@@ -525,8 +547,11 @@ async fn run_connection(
     committer: Arc<dyn TableCommitter>,
     groups: Arc<InsertGroups>,
     locks: TableWriteLocks,
+    metrics: Arc<FlightRing>,
 ) -> std::result::Result<(), String> {
-    let session = PgSession::open(config, catalog, committer, groups, locks).await.map_err(|e| e.to_string())?;
+    let session = PgSession::open(config, catalog, committer, groups, locks, metrics)
+        .await
+        .map_err(|e| e.to_string())?;
     drive_connection(socket, Arc::new(session)).await.map_err(|e| e.to_string())
 }
 

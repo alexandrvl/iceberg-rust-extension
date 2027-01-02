@@ -20,6 +20,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
+#[cfg(feature = "pg")]
+use std::sync::Mutex;
+use std::time::Instant;
 
 use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
@@ -40,7 +43,7 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
-use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
+use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning, PlanProperties};
@@ -67,6 +70,124 @@ use crate::runtime::IndexDefaults;
 
 /// Name marker of index tables, hidden from listings.
 const INDEX_TABLE_MARKER: &str = "__idx_";
+
+#[cfg(feature = "pg")]
+tokio::task_local! {
+    /// Collects one capture per executed scan partition. Postgres drains this after `SELECT`.
+    pub(crate) static LOOKUP_CAPTURE: Arc<Mutex<Vec<CapturedLookup>>>;
+}
+
+/// One executed key lookup (or scan fallback) captured for the process flight ring.
+#[cfg(feature = "pg")]
+#[derive(Clone)]
+pub(crate) struct CapturedLookup {
+    pub table: String,
+    pub column: String,
+    pub keys: Vec<Datum>,
+    pub stats: LookupStats,
+}
+
+#[cfg(feature = "pg")]
+fn capture_lookup(table: &str, column: &str, keys: &[Datum], stats: &LookupStats) {
+    let _ = LOOKUP_CAPTURE.try_with(|buf| {
+        if let Ok(mut slot) = mutex_lock(buf, "lookup capture") {
+            slot.push(CapturedLookup {
+                table: table.to_string(),
+                column: column.to_string(),
+                keys: keys.to_vec(),
+                stats: stats.clone(),
+            });
+        }
+    });
+}
+
+/// Merge per-partition captures of the same table and column into one sample.
+#[cfg(feature = "pg")]
+pub(crate) fn merge_captured_lookups(captures: Vec<CapturedLookup>) -> Vec<CapturedLookup> {
+    let mut merged: Vec<CapturedLookup> = Vec::new();
+    for cap in captures {
+        if let Some(existing) = merged.iter_mut().find(|m| m.table == cap.table && m.column == cap.column) {
+            merge_lookup_stats(&mut existing.stats, &cap.stats);
+            for key in cap.keys {
+                if !existing.keys.contains(&key) {
+                    existing.keys.push(key);
+                }
+            }
+        } else {
+            merged.push(cap);
+        }
+    }
+    merged
+}
+
+#[cfg(feature = "pg")]
+fn merge_lookup_stats(into: &mut LookupStats, add: &LookupStats) {
+    into.index_hits += add.index_hits;
+    into.stale_pointers += add.stale_pointers;
+    into.deleted_rows += add.deleted_rows;
+    into.point_read_files += add.point_read_files;
+    into.fallback_files += add.fallback_files;
+    into.catchup_files += add.catchup_files;
+    into.scan_routed_files += add.scan_routed_files;
+    into.used_index |= add.used_index;
+    into.plan_cached &= add.plan_cached;
+    into.plan_incremental |= add.plan_incremental;
+    into.index_plan_cached &= add.index_plan_cached;
+    into.plan_us += add.plan_us;
+    into.index_us += add.index_us;
+    into.point_read_us += add.point_read_us;
+    into.data_scan_us += add.data_scan_us;
+    into.footer_hits += add.footer_hits;
+    into.footer_misses += add.footer_misses;
+    into.layout_scan |= add.layout_scan;
+    into.indexes_probed += add.indexes_probed;
+    into.index_files_planned += add.index_files_planned;
+    into.index_files_opened += add.index_files_opened;
+    into.sidecar_files += add.sidecar_files;
+    into.sidecar_scan_files += add.sidecar_scan_files;
+    into.xray_files += add.xray_files;
+}
+
+/// Equality or `IN` on exactly one primitive column. Residual filters on other columns are ignored.
+#[cfg(feature = "pg")]
+fn key_lookup_from_filters(schema: &ArrowSchemaRef, filters: &[Expr]) -> Option<(String, Vec<Datum>)> {
+    let mut found: Option<(String, Vec<Datum>)> = None;
+    for field in schema.fields() {
+        let Some(ty) = arrow_to_primitive(field.data_type()) else {
+            continue;
+        };
+        for filter in filters {
+            let Some(keys) = keys_from_filter(filter, field.name(), &ty) else {
+                continue;
+            };
+            match &found {
+                Some((col, _)) if col != field.name() => return None,
+                Some(_) => {}
+                None => found = Some((field.name().clone(), keys)),
+            }
+        }
+    }
+    found
+}
+
+#[cfg(feature = "pg")]
+fn arrow_to_primitive(dt: &DataType) -> Option<PrimitiveType> {
+    Some(match dt {
+        DataType::Int32 => PrimitiveType::Int,
+        DataType::Int64 => PrimitiveType::Long,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => PrimitiveType::String,
+        DataType::Date32 => PrimitiveType::Date,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => PrimitiveType::Binary,
+        DataType::FixedSizeBinary(16) => PrimitiveType::Uuid,
+        DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None) => PrimitiveType::Timestamp,
+        DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(_)) => PrimitiveType::Timestamptz,
+        _ => return None,
+    })
+}
+
+fn wrap_scan_metrics(input: Arc<dyn ExecutionPlan>, table: String, lookup: Option<(String, Vec<Datum>)>) -> Arc<dyn ExecutionPlan> {
+    Arc::new(LookupScanExec::new(input, table, lookup))
+}
 
 fn df(e: iceberg::Error) -> DataFusionError {
     let message = crate::failure::client_message(&e);
@@ -595,7 +716,12 @@ impl TableProvider for IndexedTableProvider {
         if let Some(batches) = crate::pg::overlay_for_scan(&self.ident).await.map_err(df)? {
             // Overlay rows are the session view. Leave filters and LIMIT to DataFusion.
             let mem = MemTable::try_new(self.schema(), vec![batches])?;
-            return mem.scan(state, projection, &[], None).await;
+            let plan = mem.scan(state, projection, &[], None).await?;
+            #[cfg(feature = "pg")]
+            let lookup = key_lookup_from_filters(&self.schema(), filters);
+            #[cfg(not(feature = "pg"))]
+            let lookup = None;
+            return Ok(wrap_scan_metrics(plan, self.ident.to_string(), lookup));
         }
         let table = self.query.catalog().load_table(&self.ident).await.map_err(df)?;
         let indexes = visible_indexes(registry::list_indexes(table.metadata()).map_err(df)?);
@@ -639,11 +765,16 @@ impl TableProvider for IndexedTableProvider {
             }
             // Reuse the already loaded table (no second catalog round-trip, same snapshot).
             None => {
-                IcebergStaticTableProvider::try_new_from_table(table)
+                #[cfg(feature = "pg")]
+                let lookup = key_lookup_from_filters(&schema, filters);
+                #[cfg(not(feature = "pg"))]
+                let lookup = None;
+                let scan = IcebergStaticTableProvider::try_new_from_table(table.clone())
                     .await
                     .map_err(df)?
                     .scan(state, Some(&read_idx), filters, leaf_limit)
-                    .await?
+                    .await?;
+                wrap_scan_metrics(scan, table.identifier().to_string(), lookup)
             }
         };
         let Some(conj) = residual.into_iter().reduce(Expr::and) else {
@@ -1155,7 +1286,8 @@ impl IndexedIcebergScanExec {
     }
 }
 
-/// Lookup counters, registered once per plan node.
+/// Lookup counters, registered once per plan node. `EXPLAIN ANALYZE` prints these
+/// after the lookup runs, including `used_index` and the HTTP stage timings.
 struct LookupCounters {
     index_hits: Count,
     stale_pointers: Count,
@@ -1165,11 +1297,18 @@ struct LookupCounters {
     catchup_files: Count,
     scan_routed_files: Count,
     indexes_probed: Count,
+    used_index: Gauge,
+    layout_scan: Gauge,
+    plan_us: Count,
+    index_us: Count,
+    point_read_us: Count,
+    data_scan_us: Count,
 }
 
 impl LookupCounters {
     fn new(metrics: &ExecutionPlanMetricsSet) -> Self {
         let c = |name: &'static str| MetricBuilder::new(metrics).global_counter(name);
+        let g = |name: &'static str| MetricBuilder::new(metrics).global_gauge(name);
         Self {
             index_hits: c("index_hits"),
             stale_pointers: c("stale_pointers"),
@@ -1179,6 +1318,12 @@ impl LookupCounters {
             catchup_files: c("catchup_files"),
             scan_routed_files: c("scan_routed_files"),
             indexes_probed: c("indexes_probed"),
+            used_index: g("used_index"),
+            layout_scan: g("layout_scan"),
+            plan_us: c("plan_us"),
+            index_us: c("index_us"),
+            point_read_us: c("point_read_us"),
+            data_scan_us: c("data_scan_us"),
         }
     }
 
@@ -1191,6 +1336,16 @@ impl LookupCounters {
         self.catchup_files.add(s.catchup_files);
         self.scan_routed_files.add(s.scan_routed_files);
         self.indexes_probed.add(s.indexes_probed);
+        if s.used_index {
+            self.used_index.set(1);
+        }
+        if s.layout_scan {
+            self.layout_scan.set(1);
+        }
+        self.plan_us.add(s.plan_us as usize);
+        self.index_us.add(s.index_us as usize);
+        self.point_read_us.add(s.point_read_us as usize);
+        self.data_scan_us.add(s.data_scan_us as usize);
     }
 }
 
@@ -1307,11 +1462,143 @@ impl ExecutionPlan for IndexedIcebergScanExec {
             let cols: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
             let r = query.get_probes_shard(&table, &probes, combine, Some(&cols), limit, shard).await.map_err(df)?;
             counters.record(&r.stats);
+            #[cfg(feature = "pg")]
+            if let Some(probe) = probes.first() {
+                capture_lookup(&table.identifier().to_string(), &probe.column, &probe.keys, &r.stats);
+            }
             let batches = r.batches.iter().map(|b| conform(b, &schema).map_err(df)).collect::<DFResult<Vec<_>>>()?;
             Ok::<_, DataFusionError>(futures::stream::iter(batches.into_iter().map(Ok)))
         };
         let stream = futures::stream::once(fut).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream)))
+    }
+}
+
+/// Scan fallback (or session overlay) that reports `used_index=0` and stage timings.
+struct LookupScanExec {
+    input: Arc<dyn ExecutionPlan>,
+    table: String,
+    #[cfg_attr(not(feature = "pg"), allow(dead_code))]
+    lookup: Option<(String, Vec<Datum>)>,
+    metrics: ExecutionPlanMetricsSet,
+    counters: Arc<LookupCounters>,
+}
+
+impl LookupScanExec {
+    fn new(input: Arc<dyn ExecutionPlan>, table: String, lookup: Option<(String, Vec<Datum>)>) -> Self {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let counters = Arc::new(LookupCounters::new(&metrics));
+        Self {
+            input,
+            table,
+            lookup,
+            metrics,
+            counters,
+        }
+    }
+}
+
+impl fmt::Debug for LookupScanExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LookupScanExec").field("table", &self.table).finish()
+    }
+}
+
+impl DisplayAs for LookupScanExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "LookupScanExec: table={}", self.table)
+    }
+}
+
+impl ExecutionPlan for LookupScanExec {
+    fn name(&self) -> &str {
+        "LookupScanExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let input = children
+            .into_iter()
+            .next()
+            .ok_or_else(|| DataFusionError::Internal("LookupScanExec needs one child".into()))?;
+        Ok(Arc::new(Self::new(input, self.table.clone(), self.lookup.clone())))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.input.fetch()
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let input = self.input.with_fetch(limit)?;
+        Some(Arc::new(Self::new(input, self.table.clone(), self.lookup.clone())))
+    }
+
+    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DFResult<SendableRecordBatchStream> {
+        let mut input = self.input.execute(partition, context)?;
+        let schema = self.schema();
+        let mut finish = ScanFinish {
+            counters: self.counters.clone(),
+            table: self.table.clone(),
+            lookup: self.lookup.clone(),
+            started: Instant::now(),
+            finished: false,
+        };
+        let stream = futures::stream::poll_fn(move |cx| match futures::Stream::poll_next(input.as_mut(), cx) {
+            std::task::Poll::Ready(Some(item)) => std::task::Poll::Ready(Some(item)),
+            std::task::Poll::Ready(None) => {
+                finish.finish();
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+}
+
+/// Records scan stats when the stream ends or is dropped after a `LIMIT`.
+struct ScanFinish {
+    counters: Arc<LookupCounters>,
+    #[cfg_attr(not(feature = "pg"), allow(dead_code))]
+    table: String,
+    #[cfg_attr(not(feature = "pg"), allow(dead_code))]
+    lookup: Option<(String, Vec<Datum>)>,
+    started: Instant,
+    finished: bool,
+}
+
+impl ScanFinish {
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let stats = LookupStats {
+            used_index: false,
+            data_scan_us: self.started.elapsed().as_micros() as u64,
+            ..LookupStats::default()
+        };
+        self.counters.record(&stats);
+        #[cfg(feature = "pg")]
+        if let Some((column, keys)) = &self.lookup {
+            capture_lookup(&self.table, column, keys, &stats);
+        }
+    }
+}
+
+impl Drop for ScanFinish {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
