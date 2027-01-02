@@ -63,7 +63,7 @@ memory.
 | `POST /v1/tables/{ns}/{table}/write` | write |
 | `POST /v1/tables/{ns}/{table}/indexes` | write |
 | `POST /v1/tables/{ns}/{table}/indexes/refresh` | write |
-| `GET /metrics` and `GET /v1/metrics` | any known token |
+| `GET /metrics` and `GET /v1/metrics` | dedicated `metrics.scrape_token` when set; otherwise any known token |
 
 Query body: `column`, `keys`, optional `select`, optional `limit`, and optional `partition`
 (`{ column: literal }`, equality on an aligned index's partition sources). Create-index body
@@ -83,7 +83,13 @@ and a `table` label (`ns.table`). Write stages are `prepare`, `lock_wait`, `muta
 on `iceberg_index_write_stage_duration_seconds`. Query stages are `plan`, `index`, `point_read`,
 `data_scan`, and `total` on `iceberg_index_query_stage_duration_seconds`. Counters cover
 conflicts, layout scans, footer cache hits/misses, optimizer runs/skips/failures, and index
-compaction. Scrape with a bearer token:
+compaction. When `metrics.producers` is set, REST fetches each producer `/metrics` with
+`metrics.producer_token`, or `metrics.scrape_token` when that is unset, and merges the series.
+Counters and histograms sum after dropping `instance`. Table-health gauges come from the
+maintain producer. Ingest pool gauges come from the writer. A scrape that reached no producer
+returns 503 with `iceberg_index_metrics_scrape_up` at 0. If some producers answer, REST returns
+200, keeps their series, and sets `scrape_up` to 0 for the failed targets. Health stays
+unauthenticated. Scrape with the dedicated token when `metrics.scrape_token` is set:
 
 ```yaml
 scrape_configs:

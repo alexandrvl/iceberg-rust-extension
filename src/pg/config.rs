@@ -45,12 +45,47 @@ pub struct PgSection {
     pub group_commit_max_batch_rows: u64,
 }
 
+fn default_metrics_role() -> String {
+    "writer".to_string()
+}
+
+/// Prometheus listen on a Postgres process. Separate from the wire port.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsSection {
+    /// When set, this process serves `GET /metrics` on that address.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Dedicated scrape token. Required when `listen` is set. Not a PG password.
+    #[serde(default)]
+    pub scrape_token: Option<String>,
+    /// `writer`, `query`, or `maintain`. Stamped on producer series.
+    #[serde(default = "default_metrics_role")]
+    pub role: String,
+    /// Replica or listen identity. Defaults to `listen` when omitted.
+    #[serde(default)]
+    pub instance: Option<String>,
+}
+
+impl Default for MetricsSection {
+    fn default() -> Self {
+        Self {
+            listen: None,
+            scrape_token: None,
+            role: default_metrics_role(),
+            instance: None,
+        }
+    }
+}
+
 /// Process configuration. Passwords are the read, write, and admin token lists.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PgConfig {
     pub pg: PgSection,
     pub catalog: CatalogSection,
+    #[serde(default)]
+    pub metrics: MetricsSection,
     #[serde(default)]
     pub read_tokens: Vec<String>,
     #[serde(default)]
@@ -78,6 +113,18 @@ impl PgConfig {
         if self.pg.schema.is_empty() {
             return Err(invalid("pg.schema is empty"));
         }
+        if let Some(listen) = &self.metrics.listen {
+            if listen.parse::<SocketAddr>().is_err() {
+                return Err(invalid(format!("metrics.listen {listen} is not an address")));
+            }
+            match self.metrics.scrape_token.as_deref() {
+                Some(token) if !token.is_empty() => {}
+                _ => return Err(invalid("metrics.scrape_token is required when metrics.listen is set")),
+            }
+        }
+        if !matches!(self.metrics.role.as_str(), "writer" | "query" | "maintain") {
+            return Err(invalid(format!("metrics.role must be writer, query, or maintain, got {:?}", self.metrics.role)));
+        }
         if self.read_tokens.is_empty() && self.write_tokens.is_empty() && self.admin_tokens.is_empty() {
             return Err(invalid("configure at least one of read_tokens, write_tokens, or admin_tokens"));
         }
@@ -97,6 +144,10 @@ impl PgConfig {
         self.pg.listen = expand_with(&self.pg.listen, &get)?;
         self.pg.catalog_name = expand_with(&self.pg.catalog_name, &get)?;
         self.pg.schema = expand_with(&self.pg.schema, &get)?;
+        expand_opt(&mut self.metrics.listen, &get)?;
+        expand_opt(&mut self.metrics.scrape_token, &get)?;
+        expand_opt(&mut self.metrics.instance, &get)?;
+        self.metrics.role = expand_with(&self.metrics.role, &get)?;
         expand_list(&mut self.read_tokens, &get)?;
         expand_list(&mut self.write_tokens, &get)?;
         expand_list(&mut self.admin_tokens, &get)?;
@@ -192,5 +243,26 @@ admin_tokens: ["${ADMIN_TOKEN}"]
         assert_eq!(config.pg.schema, "metering");
         assert_eq!(config.catalog.warehouse.as_deref(), Some("test-CATALOG_NAME"));
         assert_eq!(config.read_tokens, vec!["test-READ_TOKEN".to_string()]);
+        assert!(config.metrics.listen.is_none());
+    }
+
+    #[test]
+    fn metrics_listen_requires_scrape_token() {
+        let text = r#"
+pg:
+  listen: "127.0.0.1:5432"
+catalog:
+  type: memory
+  storage:
+    type: local
+    warehouse_path: "/tmp/ice"
+metrics:
+  listen: "127.0.0.1:9091"
+admin_tokens: ["admin"]
+"#;
+        let mut config: PgConfig = serde_saphyr::from_str(text).unwrap();
+        config.expand(|_| None).unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("metrics.scrape_token"), "{err}");
     }
 }

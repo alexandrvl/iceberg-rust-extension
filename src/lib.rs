@@ -30,6 +30,8 @@ mod error;
 pub(crate) mod failure;
 pub(crate) mod maintenance;
 pub(crate) mod manager;
+#[cfg(any(feature = "server", feature = "pg"))]
+pub(crate) mod metrics;
 pub(crate) mod mutate;
 pub(crate) mod optimize;
 #[cfg(feature = "pg")]

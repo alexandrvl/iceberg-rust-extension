@@ -53,6 +53,16 @@ catalog:
     path_style_access: true   # SeaweedFS and MinIO. Set false for virtual-hosted AWS S3.
     warehouse_path: "/var/lib/iceberg"  # memory catalog, local storage
 
+# metrics:
+#   scrape_token: "${METRICS_TOKEN}"
+#   producers:
+#     - role: writer
+#       url: "http://iceberg-pg-writer:9091"
+#     - role: query
+#       url: "http://iceberg-pg-query:9091"
+#     - role: maintain
+#       url: "http://iceberg-pg-maintain:9091"
+
 admin_tokens: ["${ADMIN_TOKEN}"]
 
 tables:

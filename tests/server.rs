@@ -2712,3 +2712,243 @@ fn memory_catalog_yaml_parses() {
     assert_eq!(cfg.server.listen, "127.0.0.1:8080");
     assert_eq!(cfg.catalog.kind, iceberg_index_ext::CatalogKind::Rest);
 }
+
+fn scrape_config(producers_yaml: &str) -> ServerConfig {
+    ServerConfig::from_yaml(&format!(
+        r#"
+server:
+  listen: "127.0.0.1:8080"
+  request_timeout_secs: 30
+  max_json_bytes: 8388608
+  max_rows: 10000
+catalog:
+  type: rest
+  uri: "http://127.0.0.1:9"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+metrics:
+  scrape_token: "scrape-token"
+  producers:
+{producers_yaml}
+admin_tokens: ["admin-token"]
+tables:
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    read_tokens: ["read-token"]
+    write_tokens: ["write-token"]
+"#
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dedicated_scrape_token_and_health() {
+    let env = setup().await;
+    let app = shared_app(&env, scrape_config("    []\n"));
+    let (status, body) = call_on(&app, "GET", "/health", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "ok");
+
+    let (status, body) = call_on(&app, "GET", "/metrics", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "missing_bearer_token");
+
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("admin-token"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "invalid_token");
+
+    let (status, body) = call_on(&app, "GET", "/v1/metrics", Some("read-token"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(text.contains("iceberg_index_metrics_process_up"), "{text}");
+    assert!(text.lines().any(|line| !line.is_empty() && !line.starts_with('#')), "{text}");
+
+    let (status, body) = call_on(&app, "GET", "/v1/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(text.contains("iceberg_index_metrics_process_up"), "{text}");
+}
+
+async fn spawn_prom_stub(body: &'static str) -> u16 {
+    spawn_prom_stub_with_token(body, "scrape-token").await
+}
+
+async fn spawn_prom_stub_with_token(body: &'static str, token: &'static str) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/metrics",
+            axum::routing::get(move |headers: axum::http::HeaderMap| async move {
+                let expected = format!("Bearer {token}");
+                let got = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+                if got != Some(expected.as_str()) {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+                        "unauthorized".to_string(),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+                    body.to_string(),
+                )
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    port
+}
+
+async fn wait_tcp(port: u16) {
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("listener on {port} did not start");
+}
+
+#[tokio::test]
+async fn rest_aggregates_producer_series() {
+    let env = setup().await;
+    let writer_port = spawn_prom_stub("# TYPE iceberg_index_write_requests_total counter\niceberg_index_write_requests_total{table=\"ns.orders\"} 4\n").await;
+    let query_port = spawn_prom_stub("# TYPE iceberg_index_query_requests_total counter\niceberg_index_query_requests_total{table=\"ns.orders\"} 5\n").await;
+    wait_tcp(writer_port).await;
+    wait_tcp(query_port).await;
+    let yaml = format!(
+        "    - role: writer\n      url: \"http://127.0.0.1:{writer_port}\"\n      instance: writer-1\n    - role: query\n      url: \"http://127.0.0.1:{query_port}\"\n      instance: query-1"
+    );
+    let app = shared_app(&env, scrape_config(&yaml));
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(
+        text.contains("iceberg_index_write_requests_total{role=\"writer\",table=\"ns.orders\"} 4"),
+        "{text}"
+    );
+    assert!(
+        text.contains("iceberg_index_query_requests_total{role=\"query\",table=\"ns.orders\"} 5"),
+        "{text}"
+    );
+    assert!(
+        text.contains("iceberg_index_metrics_scrape_up{instance=\"writer-1\",role=\"writer\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("iceberg_index_metrics_scrape_duration_seconds{instance=\"writer-1\",role=\"writer\"}"),
+        "{text}"
+    );
+    assert!(text.contains("iceberg_index_metrics_process_up"), "{text}");
+
+    let (status, body) = call_on(&app, "GET", "/v1/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(
+        text.contains("iceberg_index_write_requests_total{role=\"writer\",table=\"ns.orders\"} 4"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn rest_keeps_series_when_one_producer_is_down() {
+    let env = setup().await;
+    let writer_port = spawn_prom_stub("# TYPE iceberg_index_write_requests_total counter\niceberg_index_write_requests_total{table=\"ns.orders\"} 4\n").await;
+    wait_tcp(writer_port).await;
+    let yaml = format!(
+        "    - role: writer\n      url: \"http://127.0.0.1:{writer_port}\"\n      instance: writer-1\n    - role: query\n      url: \"http://127.0.0.1:1\"\n      instance: query-down"
+    );
+    let app = shared_app(&env, scrape_config(&yaml));
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(
+        text.contains("iceberg_index_write_requests_total{role=\"writer\",table=\"ns.orders\"} 4"),
+        "{text}"
+    );
+    assert!(
+        text.contains("iceberg_index_metrics_scrape_up{instance=\"writer-1\",role=\"writer\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("iceberg_index_metrics_scrape_up{instance=\"query-down\",role=\"query\"} 0"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn rest_sends_producer_token_when_configured() {
+    let env = setup().await;
+    let writer_port = spawn_prom_stub_with_token(
+        "# TYPE iceberg_index_write_requests_total counter\niceberg_index_write_requests_total{table=\"ns.orders\"} 7\n",
+        "producer-token",
+    )
+    .await;
+    wait_tcp(writer_port).await;
+    let mut cfg = scrape_config(&format!(
+        "    - role: writer\n      url: \"http://127.0.0.1:{writer_port}\"\n      instance: writer-1"
+    ));
+    cfg.metrics.producer_token = Some("producer-token".into());
+    let app = shared_app(&env, cfg);
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(
+        text.contains("iceberg_index_write_requests_total{role=\"writer\",table=\"ns.orders\"} 7"),
+        "{text}"
+    );
+}
+
+#[cfg(feature = "pg")]
+#[tokio::test]
+async fn rest_aggregates_live_pg_producer_with_scrape_token() {
+    let env = setup().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let metrics = iceberg_index_ext::pg::ProducerMetrics::new("writer", "pg-writer").unwrap();
+    tokio::spawn(async move {
+        if let Err(err) = iceberg_index_ext::pg::serve_metrics_on(listener, metrics, "scrape-token".into()).await {
+            eprintln!("metrics: {err}");
+        }
+    });
+    wait_tcp(port).await;
+    let yaml = format!("    - role: writer\n      url: \"http://127.0.0.1:{port}\"\n      instance: pg-writer");
+    let app = shared_app(&env, scrape_config(&yaml));
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(text.contains("iceberg_index_metrics_process_up{role=\"writer\"} 1"), "{text}");
+    assert!(
+        text.contains("iceberg_index_metrics_scrape_up{instance=\"pg-writer\",role=\"writer\"} 1"),
+        "{text}"
+    );
+    assert!(!text.contains("iceberg_index_metrics_process_up{instance=\"pg-writer\""), "{text}");
+}
+
+#[tokio::test]
+async fn rest_metrics_503_when_no_producer_answers() {
+    let env = setup().await;
+    let app = shared_app(
+        &env,
+        scrape_config("    - role: writer\n      url: \"http://127.0.0.1:1\"\n      instance: writer-down"),
+    );
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(
+        text.contains("iceberg_index_metrics_scrape_up{instance=\"writer-down\",role=\"writer\"} 0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("iceberg_index_metrics_scrape_duration_seconds{instance=\"writer-down\",role=\"writer\"}"),
+        "{text}"
+    );
+}

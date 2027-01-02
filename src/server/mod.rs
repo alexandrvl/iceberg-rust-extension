@@ -10,6 +10,7 @@ mod handlers;
 mod ingest;
 mod json;
 mod metrics;
+mod scrape;
 mod state;
 
 use std::sync::Arc;

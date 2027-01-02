@@ -32,7 +32,7 @@ pub fn authorize(config: &ServerConfig, method: &str, path: &str, token: Option<
         return Ok(());
     }
     if is_metrics(method, path) {
-        return authorize_known_token(config, token);
+        return authorize_metrics(config, token);
     }
     let Some((table, action)) = route_action(method, path) else {
         return Ok(());
@@ -85,6 +85,27 @@ pub fn is_health(method: &str, path: &str) -> bool {
 
 pub fn is_metrics(method: &str, path: &str) -> bool {
     method.eq_ignore_ascii_case("GET") && (path == "/metrics" || path == "/v1/metrics")
+}
+
+fn authorize_metrics(config: &ServerConfig, token: Option<&str>) -> Result<(), AuthFailure> {
+    if let Some(expected) = config.metrics.scrape_token.as_deref().filter(|t| !t.is_empty()) {
+        let Some(token) = token.filter(|t| !t.is_empty()) else {
+            return Err(AuthFailure {
+                status: 401,
+                body: json!({"error": "missing_bearer_token"}),
+            });
+        };
+        if crate::metrics::token_eq(token, expected) {
+            Ok(())
+        } else {
+            Err(AuthFailure {
+                status: 401,
+                body: json!({"error": "invalid_token"}),
+            })
+        }
+    } else {
+        authorize_known_token(config, token)
+    }
 }
 
 fn authorize_known_token(config: &ServerConfig, token: Option<&str>) -> Result<(), AuthFailure> {
@@ -228,5 +249,22 @@ tables:
         assert_eq!(maint_write.body["error"], "role_does_not_accept_writes");
         let metrics_bad = authorize(&cfg, "GET", "/metrics", Some("nope")).unwrap_err();
         assert_eq!(metrics_bad.body["error"], "invalid_token");
+    }
+
+    #[test]
+    fn dedicated_scrape_token_rejects_table_tokens() {
+        let mut cfg = config();
+        cfg.metrics.scrape_token = Some("scrape-token".into());
+        assert!(authorize(&cfg, "GET", "/health", None).is_ok());
+        let missing = authorize(&cfg, "GET", "/metrics", None).unwrap_err();
+        assert_eq!(missing.status, 401);
+        assert_eq!(missing.body["error"], "missing_bearer_token");
+        let admin = authorize(&cfg, "GET", "/metrics", Some("admin-token")).unwrap_err();
+        assert_eq!(admin.status, 401);
+        assert_eq!(admin.body["error"], "invalid_token");
+        let read = authorize(&cfg, "GET", "/v1/metrics", Some("read-token")).unwrap_err();
+        assert_eq!(read.body["error"], "invalid_token");
+        assert!(authorize(&cfg, "GET", "/metrics", Some("scrape-token")).is_ok());
+        assert!(authorize(&cfg, "GET", "/v1/metrics", Some("scrape-token")).is_ok());
     }
 }
