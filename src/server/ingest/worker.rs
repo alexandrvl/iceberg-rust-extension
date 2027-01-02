@@ -73,7 +73,7 @@ struct CompletedFlush {
 pub(crate) struct Scheduler<S> {
     state: Mutex<SchedState>,
     sink: S,
-    metrics: Option<std::sync::Arc<crate::server::metrics::FlightRing>>,
+    metrics: Option<std::sync::Arc<crate::metrics::FlightRing>>,
 }
 
 impl<S> Scheduler<S>
@@ -93,7 +93,7 @@ where
         }
     }
 
-    pub(crate) fn with_metrics(mut self, metrics: std::sync::Arc<crate::server::metrics::FlightRing>) -> Self {
+    pub(crate) fn with_metrics(mut self, metrics: std::sync::Arc<crate::metrics::FlightRing>) -> Self {
         self.metrics = Some(metrics);
         self
     }
@@ -1147,8 +1147,8 @@ mod tests {
 
     #[tokio::test]
     async fn replay_worked_example_is_one_seal_and_two_flushes() {
+        use crate::metrics::FlightRing;
         use crate::server::ingest::ManualClock;
-        use crate::server::metrics::FlightRing;
 
         let metrics = Arc::new(FlightRing::new().unwrap());
         let mut clock = ManualClock::new();
@@ -1227,8 +1227,8 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_seals_a_held_tail_without_a_second_timer() {
+        use crate::metrics::FlightRing;
         use crate::server::ingest::ManualClock;
-        use crate::server::metrics::FlightRing;
 
         let mut clock = ManualClock::new();
         let credits = budget(&[("ns.meter", 1_000)]);

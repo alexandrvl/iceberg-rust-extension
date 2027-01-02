@@ -11,7 +11,7 @@ use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::spec::FormatVersion;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
-use iceberg_index_ext::pg::{PgConfig, PgSection, serve_on};
+use iceberg_index_ext::pg::{PgConfig, PgSection, ProducerMetrics, serve_metrics_on, serve_on};
 use iceberg_index_ext::{
     CatalogKind, CatalogSection, CatalogSwapCommitter, CommitInterceptor, InterceptingCommitter, PartitionStrategy, StorageKind, StorageSection, TableChange,
 };
@@ -90,6 +90,7 @@ async fn boot_with(linger_ms: u64, max_rows: u64) -> Boot {
                 warehouse_path: Some(path),
             },
         },
+        metrics: Default::default(),
         read_tokens: vec!["read-secret".to_string()],
         write_tokens: vec![],
         admin_tokens: vec!["secret".to_string()],
@@ -803,4 +804,57 @@ async fn begin_while_open_is_rejected() {
     assert_eq!(db_code(&err).as_deref(), Some("25001"), "{err}");
     exec(&client, "ROLLBACK").await;
     exec(&client, "COMMIT").await;
+}
+
+#[tokio::test]
+async fn pg_metrics_scrape_auth_and_non_empty_registry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let metrics = ProducerMetrics::new("writer", "pg-writer").unwrap();
+    tokio::spawn(async move {
+        if let Err(err) = serve_metrics_on(listener, metrics, "scrape-token".into()).await {
+            eprintln!("metrics: {err}");
+        }
+    });
+    let client = reqwest::Client::new();
+    let health = wait_get(&client, &format!("http://127.0.0.1:{port}/health"), None).await;
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = health.json().await.unwrap();
+    assert_eq!(body["status"], "ok");
+
+    let missing = wait_get(&client, &format!("http://127.0.0.1:{port}/metrics"), None).await;
+    assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let wrong = wait_get(&client, &format!("http://127.0.0.1:{port}/metrics"), Some("admin-token")).await;
+    assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let ok = wait_get(&client, &format!("http://127.0.0.1:{port}/metrics"), Some("scrape-token")).await;
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    let text = ok.text().await.unwrap();
+    assert!(text.contains("iceberg_index_metrics_process_up"), "{text}");
+    assert!(text.lines().any(|line| !line.is_empty() && !line.starts_with('#')), "empty registry: {text}");
+    assert!(text.contains("role=\"writer\""), "{text}");
+
+    let flight_missing = wait_get(&client, &format!("http://127.0.0.1:{port}/v1/flight"), None).await;
+    assert_eq!(flight_missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let flight = wait_get(&client, &format!("http://127.0.0.1:{port}/v1/flight"), Some("scrape-token")).await;
+    assert_eq!(flight.status(), reqwest::StatusCode::OK);
+}
+
+async fn wait_get(client: &reqwest::Client, url: &str, token: Option<&str>) -> reqwest::Response {
+    let mut last = None;
+    for _ in 0..50 {
+        let mut req = client.get(url);
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        match req.send().await {
+            Ok(response) => return response,
+            Err(err) => {
+                last = Some(err);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    panic!("GET {url}: {}", last.unwrap());
 }

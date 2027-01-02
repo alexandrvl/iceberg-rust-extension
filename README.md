@@ -184,7 +184,7 @@ docker run --rm -p 8080:8080 \
 ```sh
 curl -s localhost:8080/health
 
-curl -s -H "Authorization: Bearer $ADMIN" localhost:8080/metrics
+curl -s -H "Authorization: Bearer $METRICS_TOKEN" localhost:8080/metrics
 # Ingest series on that scrape: iceberg_index_ingest_admissions_total,
 # iceberg_index_ingest_rejections_total, iceberg_index_ingest_seals_total,
 # iceberg_index_ingest_flushes_total, iceberg_index_ingest_catalog_attempts_total,

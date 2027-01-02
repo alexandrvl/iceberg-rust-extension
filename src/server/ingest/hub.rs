@@ -30,7 +30,7 @@ pub(crate) struct IngestHub {
     rings: HashMap<RingId, Arc<Mutex<IngestRing>>>,
     ring_by_label: BTreeMap<String, Arc<Mutex<IngestRing>>>,
     scheduler: Scheduler<HttpSink>,
-    metrics: Arc<crate::server::metrics::FlightRing>,
+    metrics: Arc<crate::metrics::FlightRing>,
     gate: AdmissionGate,
     flush_timeout_ms: u64,
     drain_timeout_ms: u64,
@@ -82,7 +82,7 @@ impl IngestHub {
         catalog: Arc<dyn Catalog>,
         mutator: Arc<RowMutator>,
         committer: Arc<dyn TableCommitter>,
-        metrics: Arc<crate::server::metrics::FlightRing>,
+        metrics: Arc<crate::metrics::FlightRing>,
     ) -> Result<Self> {
         if plan.pools.is_none() {
             return Err(invalid("ingest hub requires an enabled ring"));

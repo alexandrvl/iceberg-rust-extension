@@ -21,7 +21,7 @@ use super::config::{ProcessRole, ServerConfig};
 use super::group::{COMMIT_SCOPE, LockingCommitter, TableWriteLocks, WriteGroups, with_commit_table};
 use super::ingest::IngestPlan;
 use super::ingest::hub::IngestHub;
-use super::metrics::FlightRing;
+use crate::metrics::FlightRing;
 
 /// Catalog, committer, and the allowlist for one process.
 pub struct AppState {

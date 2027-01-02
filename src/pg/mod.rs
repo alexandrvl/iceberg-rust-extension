@@ -4,6 +4,7 @@
 
 mod config;
 mod encode;
+mod metrics;
 mod tx;
 
 pub(crate) use tx::{SESSION_TX, buffer_delete_if_open, buffer_insert_if_open, buffer_update_if_open, overlay_active, overlay_for_scan};
@@ -40,7 +41,8 @@ use crate::write_lock::{InsertGroups, LockingCommitter, TableWriteLocks};
 
 use tx::{SessionTx, TxState, commit_buffer};
 
-pub use config::{PgConfig, PgSection};
+pub use config::{MetricsSection, PgConfig, PgSection};
+pub use metrics::{ProducerMetrics, serve_metrics_on};
 
 use encode::{EncodedSchema, count_rows, encode_rows, schema_of};
 
@@ -481,6 +483,8 @@ pub async fn serve(config: PgConfig) -> Result<()> {
         .await
         .map_err(|e| unexpected(format!("listen {}: {e}", config.pg.listen)))?;
     let (catalog, committer) = crate::catalog_io::connect(&config.catalog).await?;
+    // Keep the producer ring alive for the process. Query/write recording lands in later tasks.
+    let _metrics = metrics::spawn_from_config(&config).await?;
     serve_on(listener, config, catalog, committer).await
 }
 

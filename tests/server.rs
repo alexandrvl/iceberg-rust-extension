@@ -2712,3 +2712,117 @@ fn memory_catalog_yaml_parses() {
     assert_eq!(cfg.server.listen, "127.0.0.1:8080");
     assert_eq!(cfg.catalog.kind, iceberg_index_ext::CatalogKind::Rest);
 }
+
+fn scrape_config(producers_yaml: &str) -> ServerConfig {
+    ServerConfig::from_yaml(&format!(
+        r#"
+server:
+  listen: "127.0.0.1:8080"
+  request_timeout_secs: 30
+  max_json_bytes: 8388608
+  max_rows: 10000
+catalog:
+  type: rest
+  uri: "http://127.0.0.1:9"
+  warehouse: "wh"
+  prefix: ""
+  storage:
+    type: local
+metrics:
+  scrape_token: "scrape-token"
+  producers:
+{producers_yaml}
+admin_tokens: ["admin-token"]
+tables:
+  "ns.orders":
+    write_mode: append
+    allow_mode_override: false
+    read_tokens: ["read-token"]
+    write_tokens: ["write-token"]
+"#
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dedicated_scrape_token_and_health() {
+    let env = setup().await;
+    let app = shared_app(&env, scrape_config("    []\n"));
+    let (status, body) = call_on(&app, "GET", "/health", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "ok");
+
+    let (status, body) = call_on(&app, "GET", "/metrics", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "missing_bearer_token");
+
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("admin-token"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "invalid_token");
+
+    let (status, body) = call_on(&app, "GET", "/v1/metrics", Some("read-token"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(text.contains("iceberg_index_metrics_process_up"), "{text}");
+    assert!(text.lines().any(|line| !line.is_empty() && !line.starts_with('#')), "{text}");
+}
+
+async fn spawn_prom_stub(body: &'static str) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/metrics",
+            axum::routing::get(move || async move { ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], body) }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    port
+}
+
+#[tokio::test]
+async fn rest_aggregates_producer_series() {
+    let env = setup().await;
+    let writer_port = spawn_prom_stub("# TYPE iceberg_index_write_requests_total counter\niceberg_index_write_requests_total{table=\"ns.orders\"} 4\n").await;
+    let query_port = spawn_prom_stub("# TYPE iceberg_index_query_requests_total counter\niceberg_index_query_requests_total{table=\"ns.orders\"} 5\n").await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let yaml = format!(
+        "    - role: writer\n      url: \"http://127.0.0.1:{writer_port}\"\n      instance: writer-1\n    - role: query\n      url: \"http://127.0.0.1:{query_port}\"\n      instance: query-1"
+    );
+    let app = shared_app(&env, scrape_config(&yaml));
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(
+        text.contains("iceberg_index_write_requests_total{role=\"writer\",table=\"ns.orders\"} 4"),
+        "{text}"
+    );
+    assert!(
+        text.contains("iceberg_index_query_requests_total{role=\"query\",table=\"ns.orders\"} 5"),
+        "{text}"
+    );
+    assert!(
+        text.contains("iceberg_index_metrics_scrape_up{instance=\"writer-1\",role=\"writer\"} 1"),
+        "{text}"
+    );
+    assert!(text.contains("iceberg_index_metrics_process_up"), "{text}");
+}
+
+#[tokio::test]
+async fn rest_metrics_503_when_no_producer_answers() {
+    let env = setup().await;
+    let app = shared_app(
+        &env,
+        scrape_config("    - role: writer\n      url: \"http://127.0.0.1:1\"\n      instance: writer-down"),
+    );
+    let (status, body) = call_on(&app, "GET", "/metrics", Some("scrape-token"), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let text = body.as_str().expect("prometheus text");
+    assert!(
+        text.contains("iceberg_index_metrics_scrape_up{instance=\"writer-down\",role=\"writer\"} 0"),
+        "{text}"
+    );
+}

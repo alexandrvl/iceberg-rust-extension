@@ -572,12 +572,41 @@ pub struct TableSection {
     pub ingest_buffer: TableIngestSection,
 }
 
+/// One Postgres producer scraped by REST `/metrics`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsProducer {
+    /// `writer`, `query`, or `maintain`.
+    pub role: String,
+    /// Base URL, for example `http://iceberg-pg-writer:9091`.
+    pub url: String,
+    /// Scrape identity. Defaults to `url`.
+    #[serde(default)]
+    pub instance: Option<String>,
+}
+
+/// REST scrape settings. Empty `producers` keeps the local HTTP registry.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsSection {
+    /// Dedicated scrape token. When set, `/metrics` accepts only this token.
+    #[serde(default)]
+    pub scrape_token: Option<String>,
+    /// Token REST sends to producers. Defaults to `scrape_token`.
+    #[serde(default)]
+    pub producer_token: Option<String>,
+    #[serde(default)]
+    pub producers: Vec<MetricsProducer>,
+}
+
 /// Loaded server configuration. Tokens have already been expanded from the environment.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub server: ServerSection,
     pub catalog: CatalogSection,
+    #[serde(default)]
+    pub metrics: MetricsSection,
     #[serde(default)]
     pub admin_tokens: Vec<String>,
     pub tables: BTreeMap<String, TableSection>,
@@ -630,6 +659,13 @@ impl ServerConfig {
         expand_opt(&mut self.catalog.storage.region, get)?;
         expand_opt(&mut self.catalog.storage.warehouse_path, get)?;
         expand_list(&mut self.admin_tokens, get)?;
+        expand_opt(&mut self.metrics.scrape_token, get)?;
+        expand_opt(&mut self.metrics.producer_token, get)?;
+        for producer in &mut self.metrics.producers {
+            producer.role = expand_with(&producer.role, get)?;
+            producer.url = expand_with(&producer.url, get)?;
+            expand_opt(&mut producer.instance, get)?;
+        }
         for table in self.tables.values_mut() {
             if let Some(cols) = table.primary_key.as_mut() {
                 expand_list(cols, get)?;
@@ -673,6 +709,30 @@ impl ServerConfig {
             return Err(invalid("server.optimize.disable_windows must be >= 1"));
         }
         reject_empty_tokens("admin_tokens", &self.admin_tokens)?;
+        if let Some(token) = &self.metrics.scrape_token
+            && token.is_empty()
+        {
+            return Err(invalid("metrics.scrape_token is empty"));
+        }
+        if let Some(token) = &self.metrics.producer_token
+            && token.is_empty()
+        {
+            return Err(invalid("metrics.producer_token is empty"));
+        }
+        if !self.metrics.producers.is_empty() && self.metrics.scrape_token.as_deref().unwrap_or("").is_empty() {
+            return Err(invalid("metrics.scrape_token is required when metrics.producers is set"));
+        }
+        for producer in &self.metrics.producers {
+            if !matches!(producer.role.as_str(), "writer" | "query" | "maintain") {
+                return Err(invalid(format!(
+                    "metrics producer role must be writer, query, or maintain, got {:?}",
+                    producer.role
+                )));
+            }
+            if producer.url.is_empty() {
+                return Err(invalid("metrics producer url is empty"));
+            }
+        }
         catalog_io::validate_catalog(&self.catalog)?;
         if self.tables.is_empty() {
             return Err(invalid("tables must name at least one table"));

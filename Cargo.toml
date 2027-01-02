@@ -35,7 +35,7 @@ server = [
     "dep:prometheus",
 ]
 # PostgreSQL wire frontend. Separate from `server` so the HTTP binary stays free of DataFusion.
-pg = ["catalog-io", "datafusion-sql", "dep:pgwire", "dep:serde-saphyr", "dep:tracing", "dep:tracing-subscriber"]
+pg = ["catalog-io", "datafusion-sql", "dep:pgwire", "dep:serde-saphyr", "dep:tracing", "dep:tracing-subscriber", "dep:prometheus", "dep:axum"]
 
 [dependencies]
 iceberg = "0.11.0"
