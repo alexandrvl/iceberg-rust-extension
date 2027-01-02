@@ -107,6 +107,19 @@ pub type RowFilter = Arc<dyn Fn(&RecordBatch) -> Result<BooleanArray> + Send + S
 /// rows (same row count, table schema).
 pub type UpdateFn = Arc<dyn Fn(&RecordBatch) -> Result<RecordBatch> + Send + Sync>;
 
+/// One session `COMMIT`: position-delete committed rows that left the working view,
+/// then append the remaining new row images. Built by the Postgres frontend.
+#[cfg(feature = "pg")]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionCommitPlan {
+    /// Snapshot the plan was built against. `None` when the table had no snapshot.
+    pub snapshot_id: Option<i64>,
+    /// Committed `(file, pos)` values that the transaction deleted or replaced.
+    pub deletes: BTreeMap<String, BTreeSet<i64>>,
+    /// New live rows to append (inserts and updated images).
+    pub rows: Vec<RecordBatch>,
+}
+
 /// Result of a mutation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MutationOutcome {
@@ -419,6 +432,94 @@ impl RowMutator {
     /// or leaves the commit state unknown.
     pub async fn write_rows(&self, ident: &TableIdent, mode: WriteMode, primary_key: Option<&str>, batches: Vec<RecordBatch>) -> Result<WriteOutcome> {
         self.write_rows_admitted(ident, mode, primary_key, batches, None).await
+    }
+
+    /// Apply a planned session buffer as one snapshot. Conflict retry stays with the caller,
+    /// which re-plans against the latest `main`. An uncertain commit that already landed is
+    /// not applied again (`commit_with_indexes` / `snapshot_landed`).
+    #[cfg(feature = "pg")]
+    pub(crate) async fn apply_session_plan(&self, ident: &TableIdent, plan: SessionCommitPlan, keyed: bool) -> Result<WriteOutcome> {
+        let table = self.catalog.load_table(ident).await?;
+        let current = table.metadata().current_snapshot().map(|s| s.snapshot_id());
+        if current != plan.snapshot_id {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::CatalogCommitConflicts,
+                "commit conflict: session plan snapshot changed",
+            ));
+        }
+        let rows: u64 = plan.rows.iter().map(|b| b.num_rows() as u64).sum();
+        if plan.deletes.is_empty() && rows == 0 {
+            return Ok(WriteOutcome::default());
+        }
+        let indexes = registry::list_indexes(table.metadata())?;
+        let row_scratch = self.row_scratch(&indexes)?;
+        let mut snap = SnapshotBuilder::new(&table);
+        snap.mark_keyed(keyed);
+        let new_id = snap.snapshot_id();
+
+        if !plan.deletes.is_empty() {
+            let Some(current_id) = current else {
+                return Err(unexpected("session delete plan needs a current snapshot"));
+            };
+            let tasks: HashMap<String, FileScanTask> = table
+                .scan()
+                .snapshot_id(current_id)
+                .build()?
+                .plan_files()
+                .await?
+                .map_ok(|t| (t.data_file_path().to_string(), t))
+                .try_collect()
+                .await?;
+            let deletes = plan
+                .deletes
+                .into_iter()
+                .map(|(path, positions)| {
+                    let task = tasks
+                        .get(&path)
+                        .cloned()
+                        .ok_or_else(|| unexpected(format!("session delete in {path}, which is not planned as live")))?;
+                    Ok(FileDeletes { task, positions })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let written = write_deletes_cached(&table, deletes, &self.cache.dv, row_scratch).await?;
+            snap.add_delete_files(written.added).remove_delete_files(written.removed);
+        }
+
+        let parquet_cfg = self.parquet_configs.get(table.identifier());
+        let new_files = if rows == 0 {
+            Vec::new()
+        } else {
+            let files = write_data_files_with_config(&table, plan.rows, false, self.target_file_size, parquet_cfg, false).await?;
+            crate::sidecar::write_new_files(&table, &files).await?;
+            snap.add_data_files(table.metadata().default_partition_spec_id(), files.clone());
+            files
+        };
+
+        let sync = match current {
+            Some(id) => IndexSync::At(id),
+            None if !indexes.is_empty() && indexes.values().all(|d| d.synced_snapshot_id.is_none()) => IndexSync::First,
+            None => IndexSync::At(i64::MIN),
+        };
+        let index_entries = commit_seeded(
+            self.catalog.as_ref(),
+            self.committer.as_ref(),
+            &table,
+            sync,
+            &indexes,
+            snap,
+            &new_files,
+            None,
+            self.index_ring_depth,
+            None,
+        )
+        .await
+        .map_err(|e| e.error)?;
+        Ok(WriteOutcome {
+            rows,
+            snapshot_id: Some(new_id),
+            index_entries,
+            ..Default::default()
+        })
     }
 
     /// [`Self::write_rows`] with a binding captured before this call. Retries keep it.
@@ -1604,6 +1705,11 @@ fn collect_keys(batches: &[RecordBatch], column: &str, ty: &Type) -> Result<Vec<
         }
     }
     Ok(keys)
+}
+
+#[cfg(feature = "pg")]
+pub(crate) fn datum_from_literal(ty: &PrimitiveType, lit: PrimitiveLiteral) -> Result<Datum> {
+    datum_of(&Type::Primitive(ty.clone()), lit)
 }
 
 fn datum_of(ty: &Type, lit: PrimitiveLiteral) -> Result<Datum> {

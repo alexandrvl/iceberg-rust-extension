@@ -1,9 +1,12 @@
 //! PostgreSQL wire frontend. One connection is one [`IndexedSession`]. `BEGIN` / `COMMIT` /
-//! `ROLLBACK` only change the protocol transaction status. Append and merge-on-read `INSERT`s
-//! that arrive together share one snapshot. Every other statement commits its own.
+//! `ROLLBACK` own a session-local DML buffer. Autocommit append and merge-on-read `INSERT`s
+//! that arrive together share one snapshot. Open transactions never join that grouper.
 
 mod config;
 mod encode;
+mod tx;
+
+pub(crate) use tx::{SESSION_TX, buffer_delete_if_open, buffer_insert_if_open, buffer_update_if_open, overlay_active, overlay_for_scan};
 
 use std::sync::{Arc, Mutex};
 
@@ -30,10 +33,12 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::commit::TableCommitter;
 use crate::error::{mutex_lock, unexpected};
-use crate::mutate::WriteMode;
+use crate::mutate::{RowMutator, WriteMode};
 use crate::runtime::WRITE_MODE_OVERRIDE;
 use crate::sql::IndexedSession;
 use crate::write_lock::{InsertGroups, LockingCommitter, TableWriteLocks};
+
+use tx::{SessionTx, TxState, commit_buffer};
 
 pub use config::{PgConfig, PgSection};
 
@@ -49,6 +54,9 @@ enum Role {
 
 struct PgSession {
     session: IndexedSession,
+    catalog: Arc<dyn Catalog>,
+    mutator: Arc<RowMutator>,
+    tx: Arc<SessionTx>,
     catalog_name: String,
     role: Mutex<Option<Role>>,
     write_mode: Mutex<Option<WriteMode>>,
@@ -71,11 +79,15 @@ impl PgSession {
             .with_default_catalog_and_schema(config.pg.catalog_name.clone(), config.pg.schema.clone())
             .with_information_schema(false);
         let ctx = SessionContext::new_with_config(session_config);
-        let session = IndexedSession::with_write_lane(ctx, &config.pg.catalog_name, catalog, committer, groups, locks).await?;
+        let session = IndexedSession::with_write_lane(ctx, &config.pg.catalog_name, Arc::clone(&catalog), committer, groups, locks).await?;
+        let mutator = session.row_mutator().ok_or_else(|| unexpected("postgres session needs a committer"))?;
         let mut parameters = DefaultServerParameterProvider::default();
         parameters.server_version = format!("14.0 (iceberg-index-ext {})", env!("CARGO_PKG_VERSION"));
         Ok(Self {
             session,
+            tx: Arc::new(SessionTx::new(Arc::clone(&catalog), config.pg.group_commit_max_batch_rows)),
+            catalog,
+            mutator,
             catalog_name: config.pg.catalog_name.clone(),
             role: Mutex::new(None),
             write_mode: Mutex::new(None),
@@ -107,6 +119,11 @@ impl PgSession {
         if sql.is_empty() {
             return vec![Response::EmptyQuery];
         }
+        if let Err(info) = self.reject_if_failed()
+            && keyword(sql) != "rollback"
+        {
+            return vec![Response::Error(info)];
+        }
         if is_show_write_mode(sql) {
             return vec![self.show_write_mode()];
         }
@@ -117,9 +134,9 @@ impl PgSession {
                         *slot = mode;
                         Response::Execution(Tag::new("SET"))
                     }
-                    Err(err) => Response::Error(Box::new(error_info("XX000", err.to_string()))),
+                    Err(err) => self.fail_response(error_info("XX000", err.to_string())),
                 },
-                Err(message) => Response::Error(Box::new(error_info("22023", message))),
+                Err(message) => self.fail_response(error_info("22023", message)),
             }];
         }
         // REFRESH INDEX is not a sqlparser statement. Handle it before the parser,
@@ -129,7 +146,7 @@ impl PgSession {
         }
         let stmts = match Parser::parse_sql(&GenericDialect {}, sql) {
             Ok(stmts) => stmts,
-            Err(err) => return vec![Response::Error(Box::new(error_info("42601", err.to_string())))],
+            Err(err) => return vec![self.fail_response(error_info("42601", err.to_string()))],
         };
         if stmts.is_empty() {
             return vec![Response::EmptyQuery];
@@ -140,7 +157,7 @@ impl PgSession {
             match self.one_statement(stmt, &text).await {
                 Ok(response) => out.push(response),
                 Err(info) => {
-                    out.push(Response::Error(info));
+                    out.push(Response::Error(self.fail_if_open(*info)));
                     break;
                 }
             }
@@ -159,19 +176,23 @@ impl PgSession {
         if role == Some(Role::Read) {
             return Response::Error(Box::new(error_info("42501", "read login cannot change tables")));
         }
+        if self.tx.in_transaction() {
+            return Response::Error(self.fail_if_open(error_info("0A000", "not supported: REFRESH INDEX is not allowed while a transaction is open")));
+        }
         match self.run_sql(sql).await {
             Ok(response) => response,
-            Err(info) => Response::Error(info),
+            Err(info) => Response::Error(self.fail_if_open(*info)),
         }
     }
 
     async fn one_statement(&self, stmt: &Statement, sql: &str) -> std::result::Result<Response, Box<ErrorInfo>> {
         match stmt {
-            Statement::StartTransaction { .. } => return Ok(Response::TransactionStart(Tag::new("BEGIN"))),
-            Statement::Commit { .. } => return Ok(Response::TransactionEnd(Tag::new("COMMIT"))),
-            Statement::Rollback { .. } => return Ok(Response::TransactionEnd(Tag::new("ROLLBACK"))),
+            Statement::StartTransaction { .. } => return self.begin_tx(),
+            Statement::Commit { .. } => return self.commit_tx().await,
+            Statement::Rollback { .. } => return self.rollback_tx(),
             _ => {}
         }
+        self.reject_if_failed()?;
         let role = *mutex_lock(&self.role, "session role").map_err(|e| Box::new(error_info("XX000", e.to_string())))?;
         if role.is_none() {
             return Err(Box::new(error_info("28000", "not authenticated")));
@@ -179,7 +200,101 @@ impl PgSession {
         if role == Some(Role::Read) && mutates(stmt, sql) {
             return Err(Box::new(error_info("42501", "read login cannot change tables")));
         }
+        if self.tx.in_transaction() && rejected_in_tx(stmt, sql) {
+            return Err(Box::new(error_info(
+                "0A000",
+                "not supported: DDL and maintenance are not allowed while a transaction is open",
+            )));
+        }
         self.run_sql(sql).await
+    }
+
+    fn begin_tx(&self) -> std::result::Result<Response, Box<ErrorInfo>> {
+        match self.tx.begin().map_err(|e| Box::new(error_info("XX000", e.to_string())))? {
+            Ok(()) => Ok(Response::TransactionStart(Tag::new("BEGIN"))),
+            Err(_) => Err(Box::new(error_info("25001", "there is already a transaction in progress"))),
+        }
+    }
+
+    fn rollback_tx(&self) -> std::result::Result<Response, Box<ErrorInfo>> {
+        self.tx.rollback().map_err(|e| Box::new(error_info("XX000", e.to_string())))?;
+        Ok(Response::TransactionEnd(Tag::new("ROLLBACK")))
+    }
+
+    async fn commit_tx(&self) -> std::result::Result<Response, Box<ErrorInfo>> {
+        let (state, buffer) = self.tx.snapshot_buffer().map_err(|e| Box::new(error_info("XX000", e.to_string())))?;
+        match state {
+            TxState::Idle => return Ok(Response::TransactionEnd(Tag::new("COMMIT"))),
+            TxState::Failed => {
+                return Err(Box::new(error_info(
+                    "25P02",
+                    "current transaction is aborted, commands ignored until end of transaction block",
+                )));
+            }
+            TxState::InTransaction => {}
+        }
+        if buffer.ops.is_empty() {
+            self.tx.finish_commit().map_err(|e| Box::new(error_info("XX000", e.to_string())))?;
+            return Ok(Response::TransactionEnd(Tag::new("COMMIT")));
+        }
+        let ident = buffer
+            .table
+            .clone()
+            .ok_or_else(|| Box::new(error_info("XX000", "transaction buffer has no table")))?;
+        let keyed = buffer.ops.iter().any(|op| {
+            matches!(
+                op,
+                tx::SessionOp::Insert {
+                    mode: WriteMode::MergeOnRead | WriteMode::MergeOnWrite,
+                    ..
+                } | tx::SessionOp::Delete { .. }
+                    | tx::SessionOp::Update { .. }
+            )
+        });
+        let mutator = Arc::clone(&self.mutator);
+        let catalog = Arc::clone(&self.catalog);
+        let table = ident.to_string();
+        let (out, _) = crate::write_lock::with_commit_table(table, async move {
+            let _guard = if keyed {
+                crate::write_lock::fresh_merge_guard(mutator.committer()).await?
+            } else {
+                None
+            };
+            commit_buffer(&mutator, catalog.as_ref(), &buffer).await
+        })
+        .await;
+        match out {
+            Ok(_) => {
+                self.tx.finish_commit().map_err(|e| Box::new(error_info("XX000", e.to_string())))?;
+                Ok(Response::TransactionEnd(Tag::new("COMMIT")))
+            }
+            Err(err) => {
+                let _ = self.tx.fail();
+                Err(Box::new(error_info(sqlstate_for(&err.to_string()), crate::failure::client_message(&err))))
+            }
+        }
+    }
+
+    fn reject_if_failed(&self) -> std::result::Result<(), Box<ErrorInfo>> {
+        match self.tx.state() {
+            Ok(TxState::Failed) => Err(Box::new(error_info(
+                "25P02",
+                "current transaction is aborted, commands ignored until end of transaction block",
+            ))),
+            Ok(_) => Ok(()),
+            Err(err) => Err(Box::new(error_info("XX000", err.to_string()))),
+        }
+    }
+
+    fn fail_if_open(&self, info: ErrorInfo) -> Box<ErrorInfo> {
+        if matches!(self.tx.state(), Ok(TxState::InTransaction)) {
+            let _ = self.tx.fail();
+        }
+        Box::new(info)
+    }
+
+    fn fail_response(&self, info: ErrorInfo) -> Response {
+        Response::Error(self.fail_if_open(info))
     }
 
     async fn run_sql(&self, sql: &str) -> std::result::Result<Response, Box<ErrorInfo>> {
@@ -195,11 +310,16 @@ impl PgSession {
 
     async fn collect_sql(&self, sql: &str) -> std::result::Result<(ArrowSchemaRef, Vec<RecordBatch>), DataFusionError> {
         let mode = *mutex_lock(&self.write_mode, "write mode").map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let tx = Arc::clone(&self.tx);
         let run = async {
-            let df = self.session.sql(sql).await?;
-            let schema = Arc::new(df.schema().as_arrow().clone());
-            let batches = df.collect().await?;
-            Ok((schema, batches))
+            SESSION_TX
+                .scope(tx, async {
+                    let df = self.session.sql(sql).await?;
+                    let schema = Arc::new(df.schema().as_arrow().clone());
+                    let batches = df.collect().await?;
+                    Ok((schema, batches))
+                })
+                .await
         };
         match mode {
             Some(mode) => WRITE_MODE_OVERRIDE.scope(mode, run).await,
@@ -543,6 +663,30 @@ fn tag_name(sql: &str) -> &'static str {
 
 fn keyword(sql: &str) -> String {
     sql.split_whitespace().next().unwrap_or("").trim_end_matches(';').to_ascii_lowercase()
+}
+
+fn rejected_in_tx(stmt: &Statement, sql: &str) -> bool {
+    match stmt {
+        Statement::Query(_) => {
+            let lower = sql.to_ascii_lowercase();
+            lower.contains("iceberg_compact")
+                || lower.contains("iceberg_expire")
+                || lower.contains("iceberg_drop_partition")
+                || lower.contains("iceberg_set_index_state")
+        }
+        Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => false,
+        Statement::Explain { .. }
+        | Statement::ExplainTable { .. }
+        | Statement::ShowVariable { .. }
+        | Statement::ShowVariables { .. }
+        | Statement::ShowTables { .. }
+        | Statement::ShowSchemas { .. }
+        | Statement::StartTransaction { .. }
+        | Statement::Commit { .. }
+        | Statement::Rollback { .. }
+        | Statement::Set(_) => false,
+        _ => true,
+    }
 }
 
 fn mutates(stmt: &Statement, sql: &str) -> bool {

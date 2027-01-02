@@ -4,14 +4,28 @@
 SQL against an Iceberg catalog. The HTTP server is a separate process and does not link DataFusion.
 Both use `catalog_io` to open a memory or REST catalog.
 
-`BEGIN`, `COMMIT`, and `ROLLBACK` only change the protocol transaction status. The process holds
-the same per-table write lock as the HTTP server. Append and merge-on-read `INSERT` statements
-that arrive within `pg.group_commit_linger_ms` and fit `pg.group_commit_max_batch_rows` share one
-Iceberg snapshot. Each statement still returns its own row count. `UPDATE`, `DELETE`, and
-merge-on-write each commit their own snapshot, and they take the lock before the key lookup.
-A failed commit is not submitted again; conflict retry and the idempotency key stay inside the
-committer. An uncertain commit is `XX000` with `commit_unknown` in the message, not a retryable
-`40001`.
+`BEGIN` opens a session-local DML buffer. `INSERT`, `UPDATE`, and `DELETE` inside that
+transaction stay in the buffer. `COMMIT` writes the buffer as one `RowMutator` snapshot,
+including mixed DML, and replies only after that snapshot is on `main`. `ROLLBACK` drops the
+buffer and makes no catalog commit. `SELECT` inside the transaction reads the latest `main`
+snapshot plus this session buffer. Other connections do not see buffered rows. Two sessions
+never share a buffer. An open transaction does not join `InsertGroups`.
+
+DDL and maintenance (`CREATE`, `DROP`, `ALTER`, `REFRESH INDEX`, and the `iceberg_*`
+maintenance functions) are rejected with `0A000` while a transaction is open. A failed
+statement enters the aborted state; later statements return `25P02` until `ROLLBACK`.
+`COMMIT` of a failed transaction also returns `25P02`. The session buffer is capped at
+`pg.group_commit_max_batch_rows`; overflow is `54000`. A transaction may touch one base table.
+
+The process holds the same per-table write lock as the HTTP server. Autocommit append and
+merge-on-read `INSERT` statements that arrive within `pg.group_commit_linger_ms` and fit
+`pg.group_commit_max_batch_rows` share one Iceberg snapshot. Each statement still returns its
+own row count. Autocommit `UPDATE`, `DELETE`, and merge-on-write each commit their own
+snapshot, and they take the lock before the key lookup. A failed commit is not submitted
+again; conflict retry and the idempotency key stay inside the committer. An uncertain commit
+is `XX000` with `commit_unknown` in the message, not a retryable `40001`. After `XX000` or a
+lost connection, do not replay `COMMIT` of the same buffer: inspect `main` first. After
+`40001`, `ROLLBACK` and retry the whole transaction.
 
 ## Listen and auth
 
@@ -81,8 +95,9 @@ Index tables stay hidden; their definitions show up as `pg_index` rows.
 
 Write failures use the same tags as the HTTP ingest path: `23505` duplicate key, `40001`
 conflict or binding change, `54000` working set too large, `42P01` missing table, `0A000`
-unsupported, `42501` read login tried to write. An uncertain commit (`commit_unknown` or
-`commit_state_unknown` in the message) is `XX000`. Anything else is `XX000`.
+unsupported (including DDL inside a transaction), `42501` read login tried to write, `25P02`
+aborted transaction, `25001` `BEGIN` while a transaction is already open. An uncertain commit
+(`commit_unknown` or `commit_state_unknown` in the message) is `XX000`. Anything else is `XX000`.
 
 ## Samples
 
@@ -92,8 +107,9 @@ The block below is one session. `psql` prints a command tag for DDL and DML. `SE
 `iceberg_indexes`.
 
 ```sql
--- Session. BEGIN / COMMIT / ROLLBACK change only the protocol status byte.
--- The INSERT below is its own Iceberg snapshot and survives ROLLBACK.
+-- Session. BEGIN holds INSERT / UPDATE / DELETE in a session-local buffer.
+-- COMMIT writes one Iceberg snapshot. ROLLBACK drops the buffer.
+-- DDL is rejected until the transaction ends.
 BEGIN;
 SET search_path TO ns;
 SET iceberg.write_mode = 'merge_on_read';
