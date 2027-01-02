@@ -11,7 +11,7 @@ use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::spec::FormatVersion;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
-use iceberg_index_ext::pg::{PgConfig, PgSection, PgTableSection, ProducerMetrics, serve_metrics_on, serve_on};
+use iceberg_index_ext::pg::{MetricsSection, PgConfig, PgSection, PgTableSection, ProducerMetrics, serve_metrics_on, serve_on};
 use iceberg_index_ext::{
     CatalogKind, CatalogSection, CatalogSwapCommitter, CommitInterceptor, IndexDefaults, InterceptingCommitter, PartitionStrategy, StorageKind, StorageSection,
     TableChange,
@@ -232,6 +232,11 @@ async fn case(version: FormatVersion) {
     let plan_rows = client.query("EXPLAIN SELECT id FROM ns.orders WHERE email = 'a@x'", &[]).await.unwrap();
     let plan = plan_rows.iter().map(|row| row.get::<_, String>(1)).collect::<Vec<_>>().join("\n");
     assert!(plan.contains("IndexedIcebergScanExec"), "{plan}");
+    let analyze_rows = client.query("EXPLAIN ANALYZE SELECT id FROM ns.orders WHERE email = 'a@x'", &[]).await.unwrap();
+    let analyze = analyze_rows.iter().map(|row| row.get::<_, String>(1)).collect::<Vec<_>>().join("\n");
+    assert!(analyze.contains("used_index=1"), "{analyze}");
+    assert!(analyze.contains("plan_us="), "{analyze}");
+    assert!(analyze.contains("index_us="), "{analyze}");
 
     let indexed = triples(&client.query("SELECT id, email, amount FROM ns.orders WHERE email = 'a@x'", &[]).await.unwrap());
     let scanned = triples(&client.query("SELECT id, email, amount FROM ns.orders", &[]).await.unwrap())
@@ -332,8 +337,25 @@ async fn pg_aligned_index_drop_and_expire() {
         "CREATE TABLE ns.events (id bigint not null, email varchar) WITH (format_version = 2, partition_by = 'identity(id)', primary_key = 'id')",
     )
     .await;
-    exec(&client, "INSERT INTO ns.events (id, email) VALUES (1, 'a@x')").await;
+    exec(&client, "INSERT INTO ns.events (id, email) VALUES (1, 'a@x'), (2, 'b@x')").await;
     exec(&client, "CREATE INDEX idx_email ON ns.events (email) WITH (strategy = aligned, buckets = 4)").await;
+    let indexed: Vec<(i64, String)> = client
+        .query("SELECT id, email FROM ns.events WHERE email = 'a@x' AND id = 1", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let scanned: Vec<(i64, String)> = client
+        .query("SELECT id, email FROM ns.events", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .filter(|row| row.1 == "a@x" && row.0 == 1)
+        .collect();
+    assert_eq!(indexed, scanned);
+    assert_eq!(indexed, vec![(1, "a@x".to_string())]);
 
     let ident = TableIdent::new(NamespaceIdent::new("ns".to_string()), "events".to_string());
     let table = boot.catalog.load_table(&ident).await.unwrap();
@@ -460,6 +482,8 @@ async fn concurrent_inserts_share_one_snapshot() {
     assert_eq!(snaps_during, snaps, "an open transaction does not join the autocommit snapshot");
     let visible = triples(&client.query("SELECT id, email, amount FROM ns.orders", &[]).await.unwrap());
     assert_eq!(visible, vec![(1, "a@x".to_string(), 10), (2, "b@x".to_string(), 20)]);
+    let buffered = scan_oracle(&holder, "c@x").await;
+    assert_eq!(buffered, vec![(3, "c@x".to_string(), 30)]);
     exec(&holder, "ROLLBACK").await;
 }
 
@@ -854,6 +878,93 @@ async fn pg_metrics_scrape_auth_and_non_empty_registry() {
     assert_eq!(flight.status(), reqwest::StatusCode::OK);
     let flight_body: serde_json::Value = flight.json().await.unwrap();
     assert!(flight_body["tables"].is_object(), "{flight_body}");
+}
+
+#[tokio::test]
+async fn pg_select_records_lookup_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
+        .load("mem", HashMap::from([(MEMORY_CATALOG_WAREHOUSE.to_string(), path.clone())]))
+        .await
+        .unwrap();
+    let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let metrics_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_port = metrics_listener.local_addr().unwrap().port();
+    drop(metrics_listener);
+    let config = PgConfig {
+        pg: PgSection {
+            listen: format!("127.0.0.1:{port}"),
+            catalog_name: "ice".to_string(),
+            schema: "ns".to_string(),
+            group_commit_linger_ms: 0,
+            group_commit_max_batch_rows: 50_000,
+        },
+        catalog: CatalogSection {
+            kind: CatalogKind::Memory,
+            uri: None,
+            warehouse: None,
+            prefix: None,
+            token: None,
+            storage: StorageSection {
+                kind: StorageKind::Local,
+                endpoint: None,
+                access_key_id: None,
+                secret_access_key: None,
+                region: None,
+                path_style_access: true,
+                warehouse_path: Some(path),
+            },
+        },
+        metrics: MetricsSection {
+            listen: Some(format!("127.0.0.1:{metrics_port}")),
+            scrape_token: Some("scrape-token".to_string()),
+            role: "writer".to_string(),
+            instance: Some("pg-writer".to_string()),
+        },
+        read_tokens: vec!["read-secret".to_string()],
+        write_tokens: vec![],
+        admin_tokens: vec!["secret".to_string()],
+        tables: BTreeMap::new(),
+    };
+    let served = Arc::clone(&catalog);
+    let committer = Arc::new(CatalogSwapCommitter::new(Arc::clone(&catalog)));
+    tokio::spawn(async move {
+        if let Err(err) = serve_on(listener, config, served, committer).await {
+            eprintln!("pg server: {err}");
+        }
+    });
+    let _keep = dir;
+    let client = connect(port, "secret").await;
+    setup_orders(&client, FormatVersion::V2).await;
+    // Separate inserts make separate data files, so the indexed scan uses more than one partition.
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10)").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (2, 'b@x', 20)").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (3, 'a@x', 30)").await;
+    let plan_rows = client
+        .query("EXPLAIN SELECT id, email, amount FROM ns.orders WHERE email = 'a@x'", &[])
+        .await
+        .unwrap();
+    let plan = plan_rows.iter().map(|row| row.get::<_, String>(1)).collect::<Vec<_>>().join("\n");
+    assert!(plan.contains("IndexedIcebergScanExec"), "{plan}");
+    assert!(plan.contains("partitions=3"), "{plan}");
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 10), (3, "a@x".to_string(), 30)]);
+
+    let http = reqwest::Client::new();
+    let metrics = wait_get(&http, &format!("http://127.0.0.1:{metrics_port}/metrics"), Some("scrape-token")).await;
+    assert_eq!(metrics.status(), reqwest::StatusCode::OK);
+    let text = metrics.text().await.unwrap();
+    assert!(text.contains("iceberg_index_query_requests_total"), "{text}");
+    assert!(text.contains("iceberg_index_query_used_index_total"), "{text}");
+    assert!(text.contains("iceberg_index_query_stage_duration_seconds"), "{text}");
+
+    let flight = wait_get(&http, &format!("http://127.0.0.1:{metrics_port}/v1/flight"), Some("scrape-token")).await;
+    let body: serde_json::Value = flight.json().await.unwrap();
+    let table = &body["tables"]["ns.orders"];
+    assert!(table["queries"].as_u64().unwrap_or(0) >= 1, "{body}");
 }
 
 async fn wait_get(client: &reqwest::Client, url: &str, token: Option<&str>) -> reqwest::Response {

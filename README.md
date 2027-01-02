@@ -158,7 +158,9 @@ limit inside the lookup. Several partitions each read their full match set, and 
 keeps `N` rows. `INCLUDE` columns are definition version 2; a projection of only the key and those
 columns is answered from the index. An `AND` of several indexed equalities probes the smaller side
 first and intersects when that side is wide. One `OR` across indexed columns unions those indexes
-(`combine=Or` in the plan).
+(`combine=Or` in the plan). `EXPLAIN ANALYZE` runs the lookup and prints `used_index`
+plus `plan_us`, `index_us`, `point_read_us`, `data_scan_us`, `catchup_files`,
+`fallback_files`, and `layout_scan`. A scan reports `used_index=0`.
 
 ### HTTP server
 

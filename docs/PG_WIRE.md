@@ -64,7 +64,8 @@ When `metrics.listen` is set, the process serves `GET /health` (unauthenticated)
 `Authorization: Bearer` with `metrics.scrape_token`. Do not reuse a Postgres password as the
 scrape token. `GET /v1/flight` returns the per-table `FlightWindow` plus `column_history`,
 including replay keys, which Prometheus counters cannot rebuild. REST `GET /metrics` can
-aggregate these producer registries.
+aggregate these producer registries. A `SELECT` that is an equality or `IN` lookup
+records a query sample on that ring, including `used_index` and the stage timings.
 
 The startup database name is `pg.catalog_name`. That name is also the DataFusion catalog, and
 `pg.schema` is the initial `search_path`. Passwords are the token lists. A read login can `SELECT`.
@@ -82,7 +83,7 @@ Names are one namespace deep (`ns.table`). Unqualified names use `search_path`.
 
 | Statement | Effect |
 |---|---|
-| `SELECT`, `EXPLAIN` | Indexed scan when the predicate is an equality or `IN` on an indexed column |
+| `SELECT`, `EXPLAIN` | Indexed scan when the predicate is an equality or `IN` on an indexed column. `EXPLAIN ANALYZE` prints `used_index` and stage timings (`plan_us`, `index_us`, `point_read_us`, `data_scan_us`, `catchup_files`, `fallback_files`, `layout_scan`) |
 | `INSERT` | `RowMutator::write_rows`. Indexes advance in that commit |
 | `UPDATE`, `DELETE` | `RowMutator`, same as DataFusion SQL |
 | `CREATE SCHEMA` / `DROP SCHEMA` | Iceberg namespace. The session catalog provider is reloaded |
@@ -240,6 +241,7 @@ SELECT id FROM ns.orders WHERE (email = 'a@x' OR email = 'b@x') AND amount > 0;
 SELECT count(*) FROM ns.orders WHERE email = 'a@x';
 SELECT id, amount FROM ns.orders WHERE email = 'vip@example.com' ORDER BY id;
 EXPLAIN SELECT id FROM ns.orders WHERE email = 'a@x';
+EXPLAIN ANALYZE SELECT id FROM ns.orders WHERE email = 'a@x';
 
 -- After SET search_path TO ns, an unqualified name is that namespace.
 -- ice.ns.orders is the same table when the catalog name is ice.
