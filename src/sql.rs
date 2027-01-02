@@ -87,18 +87,30 @@ pub(crate) struct CapturedLookup {
     pub stats: LookupStats,
 }
 
+/// Capture buffer for the `SELECT` being planned. Planning runs on the Postgres task that
+/// scoped [`LOOKUP_CAPTURE`]. Partition `execute` later runs on `tokio::task::spawn`, which
+/// does not inherit task locals, so the plan node keeps this `Arc`.
 #[cfg(feature = "pg")]
-fn capture_lookup(table: &str, column: &str, keys: &[Datum], stats: &LookupStats) {
-    let _ = LOOKUP_CAPTURE.try_with(|buf| {
-        if let Ok(mut slot) = mutex_lock(buf, "lookup capture") {
-            slot.push(CapturedLookup {
-                table: table.to_string(),
-                column: column.to_string(),
-                keys: keys.to_vec(),
-                stats: stats.clone(),
-            });
-        }
-    });
+type LookupCapture = Arc<Mutex<Vec<CapturedLookup>>>;
+
+#[cfg(feature = "pg")]
+fn current_lookup_capture() -> Option<LookupCapture> {
+    LOOKUP_CAPTURE.try_with(Arc::clone).ok()
+}
+
+#[cfg(feature = "pg")]
+fn capture_lookup(capture: &Option<LookupCapture>, table: &str, column: &str, keys: &[Datum], stats: &LookupStats) {
+    let Some(buf) = capture else {
+        return;
+    };
+    if let Ok(mut slot) = mutex_lock(buf, "lookup capture") {
+        slot.push(CapturedLookup {
+            table: table.to_string(),
+            column: column.to_string(),
+            keys: keys.to_vec(),
+            stats: stats.clone(),
+        });
+    }
 }
 
 /// Merge per-partition captures of the same table and column into one sample.
@@ -186,7 +198,13 @@ fn arrow_to_primitive(dt: &DataType) -> Option<PrimitiveType> {
 }
 
 fn wrap_scan_metrics(input: Arc<dyn ExecutionPlan>, table: String, lookup: Option<(String, Vec<Datum>)>) -> Arc<dyn ExecutionPlan> {
-    Arc::new(LookupScanExec::new(input, table, lookup))
+    Arc::new(LookupScanExec::new(
+        input,
+        table,
+        lookup,
+        #[cfg(feature = "pg")]
+        current_lookup_capture(),
+    ))
 }
 
 fn df(e: iceberg::Error) -> DataFusionError {
@@ -761,6 +779,8 @@ impl TableProvider for IndexedTableProvider {
                 let exec = IndexedIcebergScanExec::new(self.query.clone(), table, plan.probes, plan.combine, Arc::new(schema.project(&read_idx)?))
                     .with_partitions(partitions)
                     .with_limit(leaf_limit);
+                #[cfg(feature = "pg")]
+                let exec = exec.with_capture(current_lookup_capture());
                 limited_scan(exec)
             }
             // Reuse the already loaded table (no second catalog round-trip, same snapshot).
@@ -1232,6 +1252,8 @@ pub struct IndexedIcebergScanExec {
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     counters: Arc<LookupCounters>,
+    #[cfg(feature = "pg")]
+    capture: Option<LookupCapture>,
 }
 
 impl IndexedIcebergScanExec {
@@ -1260,11 +1282,24 @@ impl IndexedIcebergScanExec {
             properties,
             metrics,
             counters,
+            #[cfg(feature = "pg")]
+            capture: None,
         }
     }
 
     fn with_partitions(self, partitions: usize) -> Self {
-        Self::with_parts(self.query, self.table, self.probes, self.combine, self.schema, partitions).with_limit(self.limit)
+        #[cfg(feature = "pg")]
+        let capture = self.capture.clone();
+        let next = Self::with_parts(self.query, self.table, self.probes, self.combine, self.schema, partitions).with_limit(self.limit);
+        #[cfg(feature = "pg")]
+        let next = next.with_capture(capture);
+        next
+    }
+
+    #[cfg(feature = "pg")]
+    fn with_capture(mut self, capture: Option<LookupCapture>) -> Self {
+        self.capture = capture;
+        self
     }
 
     /// Return at most `limit` rows (the lookup stops reading once it has them).
@@ -1435,6 +1470,8 @@ impl ExecutionPlan for IndexedIcebergScanExec {
             self.partitions,
         )
         .with_limit(limit);
+        #[cfg(feature = "pg")]
+        let leaf = leaf.with_capture(self.capture.clone());
         if self.partitions > 1 && limit.is_some() {
             let coalesced = Arc::new(CoalescePartitionsExec::new(Arc::new(leaf)));
             Some(Arc::new(GlobalLimitExec::new(coalesced, 0, limit)))
@@ -1458,13 +1495,15 @@ impl ExecutionPlan for IndexedIcebergScanExec {
         let counters = self.counters.clone();
         let limit = if self.partitions <= 1 { self.limit } else { None };
         let shard = Some((partition, self.partitions));
+        #[cfg(feature = "pg")]
+        let capture = self.capture.clone();
         let fut = async move {
             let cols: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
             let r = query.get_probes_shard(&table, &probes, combine, Some(&cols), limit, shard).await.map_err(df)?;
             counters.record(&r.stats);
             #[cfg(feature = "pg")]
             if let Some(probe) = probes.first() {
-                capture_lookup(&table.identifier().to_string(), &probe.column, &probe.keys, &r.stats);
+                capture_lookup(&capture, &table.identifier().to_string(), &probe.column, &probe.keys, &r.stats);
             }
             let batches = r.batches.iter().map(|b| conform(b, &schema).map_err(df)).collect::<DFResult<Vec<_>>>()?;
             Ok::<_, DataFusionError>(futures::stream::iter(batches.into_iter().map(Ok)))
@@ -1482,10 +1521,12 @@ struct LookupScanExec {
     lookup: Option<(String, Vec<Datum>)>,
     metrics: ExecutionPlanMetricsSet,
     counters: Arc<LookupCounters>,
+    #[cfg(feature = "pg")]
+    capture: Option<LookupCapture>,
 }
 
 impl LookupScanExec {
-    fn new(input: Arc<dyn ExecutionPlan>, table: String, lookup: Option<(String, Vec<Datum>)>) -> Self {
+    fn new(input: Arc<dyn ExecutionPlan>, table: String, lookup: Option<(String, Vec<Datum>)>, #[cfg(feature = "pg")] capture: Option<LookupCapture>) -> Self {
         let metrics = ExecutionPlanMetricsSet::new();
         let counters = Arc::new(LookupCounters::new(&metrics));
         Self {
@@ -1494,6 +1535,8 @@ impl LookupScanExec {
             lookup,
             metrics,
             counters,
+            #[cfg(feature = "pg")]
+            capture,
         }
     }
 }
@@ -1528,7 +1571,13 @@ impl ExecutionPlan for LookupScanExec {
             .into_iter()
             .next()
             .ok_or_else(|| DataFusionError::Internal("LookupScanExec needs one child".into()))?;
-        Ok(Arc::new(Self::new(input, self.table.clone(), self.lookup.clone())))
+        Ok(Arc::new(Self::new(
+            input,
+            self.table.clone(),
+            self.lookup.clone(),
+            #[cfg(feature = "pg")]
+            self.capture.clone(),
+        )))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -1541,7 +1590,13 @@ impl ExecutionPlan for LookupScanExec {
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let input = self.input.with_fetch(limit)?;
-        Some(Arc::new(Self::new(input, self.table.clone(), self.lookup.clone())))
+        Some(Arc::new(Self::new(
+            input,
+            self.table.clone(),
+            self.lookup.clone(),
+            #[cfg(feature = "pg")]
+            self.capture.clone(),
+        )))
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DFResult<SendableRecordBatchStream> {
@@ -1551,6 +1606,8 @@ impl ExecutionPlan for LookupScanExec {
             counters: self.counters.clone(),
             table: self.table.clone(),
             lookup: self.lookup.clone(),
+            #[cfg(feature = "pg")]
+            capture: self.capture.clone(),
             started: Instant::now(),
             finished: false,
         };
@@ -1573,6 +1630,8 @@ struct ScanFinish {
     table: String,
     #[cfg_attr(not(feature = "pg"), allow(dead_code))]
     lookup: Option<(String, Vec<Datum>)>,
+    #[cfg(feature = "pg")]
+    capture: Option<LookupCapture>,
     started: Instant,
     finished: bool,
 }
@@ -1591,7 +1650,7 @@ impl ScanFinish {
         self.counters.record(&stats);
         #[cfg(feature = "pg")]
         if let Some((column, keys)) = &self.lookup {
-            capture_lookup(&self.table, column, keys, &stats);
+            capture_lookup(&self.capture, &self.table, column, keys, &stats);
         }
     }
 }

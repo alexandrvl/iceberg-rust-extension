@@ -940,13 +940,18 @@ async fn pg_select_records_lookup_samples() {
     let _keep = dir;
     let client = connect(port, "secret").await;
     setup_orders(&client, FormatVersion::V2).await;
+    // Separate inserts make separate data files, so the indexed scan uses more than one partition.
     exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10)").await;
-    let indexed = triples(&client.query("SELECT id, email, amount FROM ns.orders WHERE email = 'a@x'", &[]).await.unwrap());
-    let scanned = triples(&client.query("SELECT id, email, amount FROM ns.orders", &[]).await.unwrap())
-        .into_iter()
-        .filter(|row| row.1 == "a@x")
-        .collect::<Vec<_>>();
-    assert_eq!(indexed, scanned);
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (2, 'b@x', 20)").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (3, 'a@x', 30)").await;
+    let plan_rows = client
+        .query("EXPLAIN SELECT id, email, amount FROM ns.orders WHERE email = 'a@x'", &[])
+        .await
+        .unwrap();
+    let plan = plan_rows.iter().map(|row| row.get::<_, String>(1)).collect::<Vec<_>>().join("\n");
+    assert!(plan.contains("IndexedIcebergScanExec"), "{plan}");
+    assert!(plan.contains("partitions=3"), "{plan}");
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 10), (3, "a@x".to_string(), 30)]);
 
     let http = reqwest::Client::new();
     let metrics = wait_get(&http, &format!("http://127.0.0.1:{metrics_port}/metrics"), Some("scrape-token")).await;
