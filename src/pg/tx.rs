@@ -187,6 +187,7 @@ impl SessionTx {
                 .field_by_name(pk)
                 .ok_or_else(|| invalid(format!("column {pk} not found")))?;
             reject_duplicate_keys(&batches, pk, field.field_type.as_ref())?;
+            crate::registry::find_index_for_column(table.metadata(), pk)?.ok_or_else(|| invalid("index_required"))?;
         }
         let mut inner = mutex_lock(&self.inner, "session transaction")?;
         if inner.state != TxState::InTransaction {
@@ -308,6 +309,7 @@ pub(crate) async fn commit_buffer(mutator: &RowMutator, catalog: &dyn Catalog, b
     loop {
         attempt += 1;
         let table = catalog.load_table(&ident).await?;
+        require_merge_indexes(&table, buffer)?;
         let plan = plan_commit(&table, buffer).await?;
         if plan.deletes.is_empty() && plan.rows.iter().all(|b| b.num_rows() == 0) {
             return Ok(WriteOutcome::default());
@@ -352,6 +354,23 @@ async fn replay_buffer(table: &Table, buffer: &SessionBuffer) -> Result<WorkingV
         apply_op(table, &mut view, op)?;
     }
     Ok(view)
+}
+
+fn require_merge_indexes(table: &Table, buffer: &SessionBuffer) -> Result<()> {
+    for op in &buffer.ops {
+        let SessionOp::Insert { mode, primary_key, .. } = op else {
+            continue;
+        };
+        if !matches!(mode, WriteMode::MergeOnRead | WriteMode::MergeOnWrite) {
+            continue;
+        }
+        let pk = primary_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("primary_key is required"))?;
+        crate::registry::find_index_for_column(table.metadata(), pk)?.ok_or_else(|| invalid("index_required"))?;
+    }
+    Ok(())
 }
 
 async fn plan_commit(table: &Table, buffer: &SessionBuffer) -> Result<SessionCommitPlan> {
@@ -485,8 +504,11 @@ fn remove_key(view: &mut WorkingView, pk: &str, ty: &Type, key: &str) -> Result<
     }
     let mut kept = Vec::new();
     for batch in view.inserted.drain(..) {
-        if row_key(&batch, pk, ty)? != key {
-            kept.push(batch);
+        for i in 0..batch.num_rows() {
+            let row = batch.slice(i, 1);
+            if row_key(&row, pk, ty)? != key {
+                kept.push(row);
+            }
         }
     }
     view.inserted = kept;

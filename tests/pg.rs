@@ -534,6 +534,8 @@ async fn isolation_and_session_buffers(version: FormatVersion) {
     exec(&a, "COMMIT").await;
     assert_eq!(scan_oracle(&setup, "b@x").await, vec![(2, "b@x".to_string(), 20)]);
     assert!(scan_oracle(&setup, "c@x").await.is_empty());
+    assert_eq!(scan_oracle(&b, "b@x").await, vec![(2, "b@x".to_string(), 20)]);
+    assert_eq!(scan_oracle(&b, "c@x").await, vec![(3, "c@x".to_string(), 30)]);
     exec(&b, "ROLLBACK").await;
     assert!(scan_oracle(&setup, "c@x").await.is_empty());
 }
@@ -602,8 +604,10 @@ async fn ddl_is_rejected_while_a_transaction_is_open() {
         "CREATE INDEX idx_amount ON ns.orders (amount) WITH (buckets = 4)",
         "ALTER TABLE ns.orders SET TBLPROPERTIES ('ext.write-mode' = 'append')",
         "DROP TABLE ns.orders",
+        "DROP INDEX idx_email ON ns.orders",
         "REFRESH INDEX idx_id ON ns.orders",
         "SELECT * FROM iceberg_expire_snapshots('ns.orders')",
+        "SELECT * FROM iceberg_compact_data('ns.orders')",
     ] {
         let err = exec_err(&client, sql).await;
         assert_eq!(db_code(&err).as_deref(), Some("0A000"), "{sql}: {err}");
@@ -641,4 +645,162 @@ async fn buffer_cap_fails_the_transaction() {
     assert_eq!(db_code(&err).as_deref(), Some("54000"), "{err}");
     exec(&client, "ROLLBACK").await;
     assert!(triples(&client.query("SELECT id, email, amount FROM ns.orders", &[]).await.unwrap()).is_empty());
+}
+
+async fn transactional_update_delete_committed(version: FormatVersion) {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, version).await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10), (2, 'b@x', 20)").await;
+    let before = snapshot_count(&boot.catalog, "orders").await;
+
+    exec(&client, "BEGIN").await;
+    exec(&client, "UPDATE ns.orders SET amount = 11 WHERE email = 'a@x'").await;
+    exec(&client, "DELETE FROM ns.orders WHERE id = 2").await;
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 11)]);
+    assert!(scan_oracle(&client, "b@x").await.is_empty());
+    let other = connect(boot.port, "secret").await;
+    assert_eq!(scan_oracle(&other, "a@x").await, vec![(1, "a@x".to_string(), 10)]);
+    assert_eq!(scan_oracle(&other, "b@x").await, vec![(2, "b@x".to_string(), 20)]);
+    exec(&client, "ROLLBACK").await;
+    assert_eq!(snapshot_count(&boot.catalog, "orders").await, before);
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 10)]);
+
+    exec(&client, "BEGIN").await;
+    exec(&client, "UPDATE ns.orders SET amount = 11 WHERE email = 'a@x'").await;
+    exec(&client, "DELETE FROM ns.orders WHERE id = 2").await;
+    exec(&client, "COMMIT").await;
+    assert_eq!(snapshot_count(&boot.catalog, "orders").await, before + 1);
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 11)]);
+    assert!(scan_oracle(&client, "b@x").await.is_empty());
+    assert_eq!(
+        triples(&client.query("SELECT id, email, amount FROM ns.orders", &[]).await.unwrap()),
+        vec![(1, "a@x".to_string(), 11)]
+    );
+}
+
+#[tokio::test]
+async fn transactional_update_delete_committed_v2() {
+    transactional_update_delete_committed(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn transactional_update_delete_committed_v3() {
+    transactional_update_delete_committed(FormatVersion::V3).await;
+}
+
+async fn merge_insert_replaces_committed_key(version: FormatVersion) {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, version).await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10)").await;
+    let before = snapshot_count(&boot.catalog, "orders").await;
+    exec(&client, "BEGIN").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 99)").await;
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 99)]);
+    exec(&client, "COMMIT").await;
+    assert_eq!(snapshot_count(&boot.catalog, "orders").await, before + 1);
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 99)]);
+    assert_eq!(
+        triples(&client.query("SELECT id, email, amount FROM ns.orders", &[]).await.unwrap()),
+        vec![(1, "a@x".to_string(), 99)]
+    );
+}
+
+#[tokio::test]
+async fn merge_insert_replaces_committed_key_v2() {
+    merge_insert_replaces_committed_key(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn merge_insert_replaces_committed_key_v3() {
+    merge_insert_replaces_committed_key(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn transaction_rejects_a_second_table() {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, FormatVersion::V2).await;
+    exec(
+        &client,
+        "CREATE TABLE ns.other (id bigint not null, email varchar, amount bigint) WITH (format_version = 2, primary_key = 'id', write_mode = 'merge_on_read')",
+    )
+    .await;
+    exec(&client, "CREATE INDEX idx_other_id ON ns.other (id) WITH (buckets = 4)").await;
+    exec(&client, "BEGIN").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10)").await;
+    let err = exec_err(&client, "INSERT INTO ns.other (id, email, amount) VALUES (1, 'z@x', 1)").await;
+    assert_eq!(db_code(&err).as_deref(), Some("0A000"), "{err}");
+    exec(&client, "ROLLBACK").await;
+    assert!(triples(&client.query("SELECT id, email, amount FROM ns.orders", &[]).await.unwrap()).is_empty());
+}
+
+async fn merge_last_insert_wins(version: FormatVersion) {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, version).await;
+    let before = snapshot_count(&boot.catalog, "orders").await;
+    exec(&client, "BEGIN").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10)").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 20)").await;
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 20)]);
+    exec(&client, "COMMIT").await;
+    assert_eq!(snapshot_count(&boot.catalog, "orders").await, before + 1);
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 20)]);
+    assert_eq!(
+        triples(&client.query("SELECT id, email, amount FROM ns.orders", &[]).await.unwrap()),
+        vec![(1, "a@x".to_string(), 20)]
+    );
+}
+
+#[tokio::test]
+async fn merge_last_insert_wins_v2() {
+    merge_last_insert_wins(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn merge_last_insert_wins_v3() {
+    merge_last_insert_wins(FormatVersion::V3).await;
+}
+
+async fn append_then_merge_replaces_one_key(version: FormatVersion) {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, version).await;
+    exec(&client, "SET iceberg.write_mode = append").await;
+    exec(&client, "BEGIN").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (1, 'a@x', 10), (2, 'b@x', 20)").await;
+    exec(&client, "SET iceberg.write_mode = merge_on_read").await;
+    exec(&client, "INSERT INTO ns.orders (id, email, amount) VALUES (2, 'b@x', 99)").await;
+    assert_eq!(scan_oracle(&client, "a@x").await, vec![(1, "a@x".to_string(), 10)]);
+    assert_eq!(scan_oracle(&client, "b@x").await, vec![(2, "b@x".to_string(), 99)]);
+    exec(&client, "COMMIT").await;
+    assert_eq!(
+        triples(&client.query("SELECT id, email, amount FROM ns.orders", &[]).await.unwrap()),
+        vec![(1, "a@x".to_string(), 10), (2, "b@x".to_string(), 99)]
+    );
+    assert_eq!(scan_oracle(&client, "b@x").await, vec![(2, "b@x".to_string(), 99)]);
+}
+
+#[tokio::test]
+async fn append_then_merge_replaces_one_key_v2() {
+    append_then_merge_replaces_one_key(FormatVersion::V2).await;
+}
+
+#[tokio::test]
+async fn append_then_merge_replaces_one_key_v3() {
+    append_then_merge_replaces_one_key(FormatVersion::V3).await;
+}
+
+#[tokio::test]
+async fn begin_while_open_is_rejected() {
+    let boot = boot().await;
+    let client = connect(boot.port, "secret").await;
+    setup_orders(&client, FormatVersion::V2).await;
+    exec(&client, "BEGIN").await;
+    let err = exec_err(&client, "BEGIN").await;
+    assert_eq!(db_code(&err).as_deref(), Some("25001"), "{err}");
+    exec(&client, "ROLLBACK").await;
+    exec(&client, "COMMIT").await;
 }
