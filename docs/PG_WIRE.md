@@ -49,6 +49,14 @@ read_tokens: []
 write_tokens: []
 admin_tokens:
   - ${ADMIN_TOKEN}
+# Optional. CREATE INDEX WITH that omits page and row-group limits takes these values.
+# tables:
+#   "ns.orders":
+#     index_defaults:
+#       page_size_bytes: 65536
+#       page_row_limit: 1000
+#       row_group_size_bytes: 8388608
+#       row_group_row_limit: 50000
 ```
 
 When `metrics.listen` is set, the process serves `GET /health` (unauthenticated), `GET /metrics`,
@@ -80,7 +88,7 @@ Names are one namespace deep (`ns.table`). Unqualified names use `search_path`.
 | `CREATE SCHEMA` / `DROP SCHEMA` | Iceberg namespace. The session catalog provider is reloaded |
 | `CREATE TABLE ns.t (...) WITH (...)` | Real `TableCreation`. See options below |
 | `DROP TABLE` | Drops every index, then the base table |
-| `CREATE INDEX ... WITH (strategy = global\|aligned, buckets = N)` | Same `CreateIndexOptions` as `POST /indexes` |
+| `CREATE INDEX ... WITH (strategy = global\|aligned, buckets = N)` | Same `CreateIndexOptions` as `POST /indexes`. Omitted page and row-group `WITH` keys take `tables.<ident>.index_defaults`, then crate defaults |
 | `DROP INDEX` / `REFRESH INDEX` | Existing index DDL |
 | `ALTER TABLE ... SET TBLPROPERTIES` | Table properties, including `write.parquet.*` |
 | `SET search_path` | Changes the namespace used for unqualified names |
@@ -202,6 +210,7 @@ CREATE TABLE ns.events (
 
 -- Indexes. One column. UNIQUE and partial indexes are rejected.
 -- Merge writes need an index on ext.primary-key before the first INSERT.
+-- Omitted page and row-group WITH keys take tables.<ident>.index_defaults, then crate defaults.
 CREATE INDEX idx_id ON ns.orders (id) WITH (buckets = 4);
 CREATE INDEX IF NOT EXISTS idx_id ON ns.orders (id);
 CREATE INDEX idx_email ON ns.orders (email) INCLUDE (amount) WITH (
@@ -244,8 +253,9 @@ SELECT id FROM ns.orders WHERE email = $1;
 
 -- Definitions. "column" is quoted because it is a keyword.
 -- Columns: name, column, index_table, buckets, generation,
--- synced_snapshot_id, synced_sequence_number, valid.
-SELECT name, "column", buckets, valid FROM iceberg_indexes('ns.orders');
+-- synced_snapshot_id, synced_sequence_number, valid, use_state, origin,
+-- current_snapshot_id, synced.
+SELECT name, "column", buckets, valid, use_state, origin, synced FROM iceberg_indexes('ns.orders');
 SELECT * FROM iceberg_indexes('orders');  -- unqualified uses search_path
 
 -- Maintenance. Each returns one row. A read login cannot call these.

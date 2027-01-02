@@ -11,12 +11,13 @@
 //!   and re-applied by DataFusion.
 //! * [`IndexedSession::sql`] intercepts index DDL, `CREATE`/`DROP` schema and table, and
 //!   `ALTER TABLE`. `INSERT` goes through [`RowMutator`] so indexes advance in the same commit.
-//! * UDTF `iceberg_indexes('ns.table')` lists index definitions. Maintenance functions and a
-//!   virtual `pg_catalog` schema are registered on the same session.
+//! * UDTF `iceberg_indexes('ns.table')` lists index definitions, including `use_state`, `origin`,
+//!   `current_snapshot_id`, and `synced`. Maintenance functions and a virtual `pg_catalog` schema
+//!   are registered on the same session.
 //!
 //! Index tables (`<table>__idx_<name>`) are hidden from the schema listing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -61,7 +62,8 @@ use crate::error::mutex_lock;
 use crate::manager::{CreateIndexOptions, IndexManager, RefreshOutcome};
 use crate::mutate::{RowFilter, RowMutator, Selection, UpdateFn, WriteMode};
 use crate::query::{IndexCombine, IndexProbe, IndexedQuery, LookupStats};
-use crate::registry::{self, IndexDefinition, PartitionStrategy};
+use crate::registry::{self, IndexDefinition, IndexOrigin, IndexUse, PartitionStrategy};
+use crate::runtime::IndexDefaults;
 
 /// Name marker of index tables, hidden from listings.
 const INDEX_TABLE_MARKER: &str = "__idx_";
@@ -1332,6 +1334,8 @@ pub struct IndexedSession {
     mutator: Option<Arc<RowMutator>>,
     query: Arc<IndexedQuery>,
     schema_slot: Arc<std::sync::Mutex<String>>,
+    /// Per-table page and row-group defaults used when `CREATE INDEX` omits those `WITH` keys.
+    index_defaults: HashMap<String, IndexDefaults>,
     /// Shared by every connection of one `iceberg-pg-server` process.
     #[cfg(feature = "pg")]
     groups: Option<Arc<crate::write_lock::InsertGroups>>,
@@ -1425,6 +1429,7 @@ impl IndexedSession {
             mutator,
             query,
             schema_slot: Arc::clone(&schema_slot),
+            index_defaults: HashMap::new(),
             #[cfg(feature = "pg")]
             groups,
             #[cfg(feature = "pg")]
@@ -1466,6 +1471,15 @@ impl IndexedSession {
 
     pub fn manager(&self) -> &IndexManager {
         &self.manager
+    }
+
+    /// Page and row-group defaults for `CREATE INDEX` when `WITH` omits those keys.
+    ///
+    /// Keys are `namespace.table`. A `WITH` value still wins. After these defaults, crate
+    /// defaults fill any field that remains unset.
+    pub fn with_index_defaults(mut self, defaults: HashMap<String, IndexDefaults>) -> Self {
+        self.index_defaults = defaults;
+        self
     }
 
     /// Mutator installed by [`Self::with_committer`] / [`Self::with_write_lane`].
@@ -1696,15 +1710,35 @@ impl IndexedSession {
                 other => return Err(plan_err(format!("unsupported index option {other}"))),
             }
         }
+        self.apply_index_defaults(&base, &mut opts);
         if ci.if_not_exists {
             let table = self.manager.catalog().load_table(&base).await.map_err(df)?;
             if let Some(def) = registry::get_index(table.metadata(), &name).map_err(df)? {
-                return self.defs_frame(vec![def]);
+                return self.defs_frame(&table, vec![def]);
             }
         }
         let _guard = self.catalog_guard(&base).await.map_err(df)?;
         let def = self.manager.create_index(&base, &name, &column, opts).await.map_err(df)?;
-        self.defs_frame(vec![def])
+        let table = self.manager.catalog().load_table(&base).await.map_err(df)?;
+        self.defs_frame(&table, vec![def])
+    }
+
+    fn apply_index_defaults(&self, ident: &TableIdent, opts: &mut CreateIndexOptions) {
+        let Some(defaults) = self.index_defaults.get(&ident.to_string()) else {
+            return;
+        };
+        if opts.page_size_bytes.is_none() {
+            opts.page_size_bytes = defaults.page_size_bytes;
+        }
+        if opts.page_row_limit.is_none() {
+            opts.page_row_limit = defaults.page_row_limit;
+        }
+        if opts.row_group_size_bytes.is_none() {
+            opts.row_group_size_bytes = defaults.row_group_size_bytes;
+        }
+        if opts.row_group_row_limit.is_none() {
+            opts.row_group_row_limit = defaults.row_group_row_limit;
+        }
     }
 
     async fn drop_index(&self, if_exists: bool, names: &[ObjectName], table: Option<&ObjectName>) -> DFResult<DataFrame> {
@@ -1816,8 +1850,8 @@ impl IndexedSession {
         Ok(Some(self.ctx.read_batch(batch)?))
     }
 
-    fn defs_frame(&self, defs: Vec<IndexDefinition>) -> DFResult<DataFrame> {
-        self.ctx.read_batch(defs_batch(&defs)?)
+    fn defs_frame(&self, table: &Table, defs: Vec<IndexDefinition>) -> DFResult<DataFrame> {
+        self.ctx.read_batch(defs_batch(table, &defs)?)
     }
 
     fn default_schema(&self) -> DFResult<String> {
@@ -1875,6 +1909,21 @@ fn last_ident(name: &ObjectName) -> Option<String> {
     idents(name).ok()?.pop()
 }
 
+fn index_use_name(state: IndexUse) -> &'static str {
+    match state {
+        IndexUse::Active => "active",
+        IndexUse::Shadow => "shadow",
+        IndexUse::Disabled => "disabled",
+    }
+}
+
+fn index_origin_name(origin: IndexOrigin) -> &'static str {
+    match origin {
+        IndexOrigin::User => "user",
+        IndexOrigin::Auto => "auto",
+    }
+}
+
 fn defs_schema() -> ArrowSchemaRef {
     Arc::new(ArrowSchema::new(vec![
         Field::new("name", DataType::Utf8, false),
@@ -1885,10 +1934,16 @@ fn defs_schema() -> ArrowSchemaRef {
         Field::new("synced_snapshot_id", DataType::Int64, true),
         Field::new("synced_sequence_number", DataType::Int64, false),
         Field::new("valid", DataType::Boolean, false),
+        Field::new("use_state", DataType::Utf8, false),
+        Field::new("origin", DataType::Utf8, false),
+        Field::new("current_snapshot_id", DataType::Int64, true),
+        Field::new("synced", DataType::Boolean, false),
     ]))
 }
 
-fn defs_batch(defs: &[IndexDefinition]) -> DFResult<RecordBatch> {
+fn defs_batch(table: &Table, defs: &[IndexDefinition]) -> DFResult<RecordBatch> {
+    let current = table.current_schema_ref();
+    let current_snapshot_id = table.metadata().current_snapshot_id();
     let s = |f: fn(&IndexDefinition) -> String| Arc::new(StringArray::from(defs.iter().map(f).collect::<Vec<_>>())) as ArrayRef;
     Ok(RecordBatch::try_new(
         defs_schema(),
@@ -1900,7 +1955,17 @@ fn defs_batch(defs: &[IndexDefinition]) -> DFResult<RecordBatch> {
             Arc::new(UInt32Array::from(defs.iter().map(|d| d.generation).collect::<Vec<_>>())),
             Arc::new(Int64Array::from(defs.iter().map(|d| d.synced_snapshot_id).collect::<Vec<_>>())),
             Arc::new(Int64Array::from(defs.iter().map(|d| d.synced_sequence_number).collect::<Vec<_>>())),
-            Arc::new(BooleanArray::from(vec![true; defs.len()])),
+            Arc::new(BooleanArray::from(
+                defs.iter()
+                    .map(|d| current.field_by_id(d.column_field_id).is_some_and(|f| f.name == d.column))
+                    .collect::<Vec<_>>(),
+            )),
+            s(|d| index_use_name(d.use_state).to_string()),
+            s(|d| index_origin_name(d.origin).to_string()),
+            Arc::new(Int64Array::from(vec![current_snapshot_id; defs.len()])),
+            Arc::new(BooleanArray::from(
+                defs.iter().map(|d| d.synced_snapshot_id == current_snapshot_id).collect::<Vec<_>>(),
+            )),
         ],
     )?)
 }
@@ -1972,20 +2037,8 @@ impl TableProvider for IndexesTable {
 
     async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> DFResult<Arc<dyn ExecutionPlan>> {
         let table = self.catalog.load_table(&self.ident).await.map_err(df)?;
-        let current = table.current_schema_ref();
         let defs: Vec<IndexDefinition> = registry::list_indexes(table.metadata()).map_err(df)?.into_values().collect();
-        let mut batch = defs_batch(&defs)?;
-        // `valid` = indexed column still exists under the same field id.
-        let valid: BooleanArray = defs
-            .iter()
-            .map(|d| Some(current.field_by_id(d.column_field_id).is_some_and(|f| f.name == d.column)))
-            .collect();
-        let mut cols = batch.columns().to_vec();
-        let Some(last) = cols.last_mut() else {
-            return Err(plan_err("index definition batch has no columns"));
-        };
-        *last = Arc::new(valid);
-        batch = RecordBatch::try_new(defs_schema(), cols)?;
+        let batch = defs_batch(&table, &defs)?;
         MemTable::try_new(defs_schema(), vec![vec![batch]])?
             .scan(state, projection, filters, limit)
             .await

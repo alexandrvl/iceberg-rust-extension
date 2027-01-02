@@ -41,7 +41,7 @@ use crate::write_lock::{InsertGroups, LockingCommitter, TableWriteLocks};
 
 use tx::{SessionTx, TxState, commit_buffer};
 
-pub use config::{MetricsSection, PgConfig, PgSection};
+pub use config::{MetricsSection, PgConfig, PgSection, PgTableSection};
 pub use metrics::{ProducerMetrics, serve_metrics_on};
 
 use encode::{EncodedSchema, count_rows, encode_rows, schema_of};
@@ -81,7 +81,9 @@ impl PgSession {
             .with_default_catalog_and_schema(config.pg.catalog_name.clone(), config.pg.schema.clone())
             .with_information_schema(false);
         let ctx = SessionContext::new_with_config(session_config);
-        let session = IndexedSession::with_write_lane(ctx, &config.pg.catalog_name, Arc::clone(&catalog), committer, groups, locks).await?;
+        let session = IndexedSession::with_write_lane(ctx, &config.pg.catalog_name, Arc::clone(&catalog), committer, groups, locks)
+            .await?
+            .with_index_defaults(config.index_defaults_map());
         let mutator = session.row_mutator().ok_or_else(|| unexpected("postgres session needs a committer"))?;
         let mut parameters = DefaultServerParameterProvider::default();
         parameters.server_version = format!("14.0 (iceberg-index-ext {})", env!("CARGO_PKG_VERSION"));

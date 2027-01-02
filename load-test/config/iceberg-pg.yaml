@@ -25,3 +25,11 @@ catalog:
 read_tokens: ["${READ_TOKEN}"]
 write_tokens: ["${WRITE_TOKEN}"]
 admin_tokens: ["${ADMIN_TOKEN}"]
+
+tables:
+  "metering.meter_readings":
+    index_defaults:
+      page_size_bytes: 65536
+      page_row_limit: 1000
+      row_group_size_bytes: 8388608
+      row_group_row_limit: 50000

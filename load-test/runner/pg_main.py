@@ -298,19 +298,17 @@ async def refresh_and_health(conn: asyncpg.Connection, config: dict[str, Any]) -
         print(f"REFRESH INDEX {spec['name']}: {[dict(row) for row in rows]}")
     table_arg = quote_literal(f"{config['table_ns']}.{config['table_name']}")
     listed = await conn.fetch(
-        f"SELECT name, \"column\", synced_snapshot_id, valid FROM iceberg_indexes({table_arg})"
+        f"SELECT name, \"column\", synced_snapshot_id, current_snapshot_id, synced, valid FROM iceberg_indexes({table_arg})"
     )
     indexes = []
     for row in listed:
-        synced_id = row["synced_snapshot_id"]
-        synced = bool(row["valid"]) and synced_id is not None
         indexes.append(
             {
                 "name": row["name"],
                 "column": row["column"],
-                "synced_snapshot_id": synced_id,
-                "current_snapshot_id": synced_id,
-                "synced": synced,
+                "synced_snapshot_id": row["synced_snapshot_id"],
+                "current_snapshot_id": row["current_snapshot_id"],
+                "synced": bool(row["valid"]) and bool(row["synced"]),
             }
         )
     names = {idx["name"] for idx in indexes}

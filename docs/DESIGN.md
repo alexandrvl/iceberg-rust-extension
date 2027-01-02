@@ -482,6 +482,11 @@ SQL / API Request: `WHERE email = 'alice@x.com'` (Optional `LIMIT N`)
   - `REFRESH INDEX i ON t`
   - `ALTER TABLE ... SET TBLPROPERTIES`
 
+  When `CREATE INDEX` omits page and row-group `WITH` keys, the session applies
+  `tables.<ident>.index_defaults` from Postgres YAML, then crate defaults. A `WITH` value still
+  wins. `iceberg_indexes('ns.t')` lists `use_state`, `origin`, `current_snapshot_id`, and `synced`
+  with the definition. HTTP `GET`/`POST /indexes` stays until soak cutover.
+
   `INSERT` is not `iceberg-datafusion`'s `insert_into`. `IcebergInsertExec` collects the input and
   calls `RowMutator::write_rows`, so indexes advance in that commit. Mode and key come from
   `ext.write-mode` (default `append`) and `ext.primary-key`. A connection can override the mode
@@ -1216,7 +1221,7 @@ All four phases, the REST server with on-the-fly table optimization, and end-to-
 - **Five Configuration Control Planes:**
   1. *Catalog DDL / External Engines:* Standard Iceberg table properties (`write.parquet.page-size-bytes`, `write.parquet.page-row-limit`, `write.parquet.row-group-size-bytes`, `write.parquet.compression-codec`) set via Spark, Trino, PyIceberg, or REST catalog transactions.
   2. *Server YAML Configuration (`config.yaml`):* Operators configure `tables.<ident>.parquet` blocks with optional `enforce` flag (`true` overrides table metadata; `false` acts as fallback for tables created without explicit properties), and `index_defaults` for secondary index tables.
-  3. *DataFusion SQL DDL (`src/sql.rs`):* Intercepts `ALTER TABLE <ident> SET TBLPROPERTIES (...)` and `SET PROPERTIES (...)` to update catalog table properties directly, and `CREATE INDEX ... WITH (page_size_bytes = ..., page_row_limit = ...)` to tune index tables.
+  3. *DataFusion SQL DDL (`src/sql.rs`):* Intercepts `ALTER TABLE <ident> SET TBLPROPERTIES (...)` and `SET PROPERTIES (...)` to update catalog table properties directly, and `CREATE INDEX ... WITH (page_size_bytes = ..., page_row_limit = ...)` to tune index tables. Omitted page and row-group keys take Postgres YAML `tables.<ident>.index_defaults`, then crate defaults.
   4. *REST Management API (`iceberg-rest-server`):* Exposes `GET /v1/tables/{ns}/{table}/properties` (returning effective writer properties) and `PATCH /v1/tables/{ns}/{table}/properties` (taking table write lock and updating properties transactionally).
   5. *Rust SDK Typed Builders (`src/arrow_util.rs`):* Provides `ParquetWriterConfig` presets (`point_lookup_preset()` for 64 KiB pages / 1,000 rows, `analytical_preset()`), `apply_to_transaction()`, and `writer_properties_for_table()`.
 
@@ -1270,4 +1275,4 @@ The following tasks and architectural enhancements remain open:
    - **#2678 / #2203:** Upstream `RowDelta` and official Puffin deletion vector writing APIs.
    - **#2784:** Upstream multi-table transactional commits.
 9. **Frequent-write follow-ups:** The file-layout work for frequent writes is implemented: append a new immutable file, compact delete debt on the maintain role, and leave `small_file_bytes: 0` on the stock soak. Still deferred until a profile shows the cost: index buckets above 8, smaller base pages on `meter_readings`, a sort or Z-order pass, a bloom on `eic_code`, `ClusteredWriter`, and dictionary-encoding changes. A partition overwrite for a full-slice replace is not implemented. The frequent-write soak gate is a load-test report line, and the stock soak still sets `small_file_bytes: 0`.
-10. **Postgres frontend follow-ups:** A decimal column can be indexed, but a decimal SQL literal does not become an index probe (`scalar_to_datum`); equality on that column scans and still has to match a full scan. `ON CONFLICT`, `INSERT` overwrite, `COPY`, and `ADD COLUMN` are not implemented. Session-local `BEGIN` / `COMMIT` / `ROLLBACK` now buffer DML and publish one snapshot; autocommit grouping is unchanged. Untyped extended-query parameters are text. Temporal, uuid, numeric, and bytea values are returned as text. HTTP `/write` stays until the Postgres soak cutover. Postgres `INSERT` / `SELECT` do not yet call `FlightRing::record_write` / `record_query`; the scrape path is in place so later query, write, and maintain tasks can record those series.
+10. **Postgres frontend follow-ups:** A decimal column can be indexed, but a decimal SQL literal does not become an index probe (`scalar_to_datum`); equality on that column scans and still has to match a full scan. `ON CONFLICT`, `INSERT` overwrite, `COPY`, and `ADD COLUMN` are not implemented. Session-local `BEGIN` / `COMMIT` / `ROLLBACK` now buffer DML and publish one snapshot; autocommit grouping is unchanged. SQL `CREATE` / `DROP` / `REFRESH INDEX` and `iceberg_indexes` are the index API, including YAML `index_defaults` and list columns `use_state`, `origin`, `current_snapshot_id`, and `synced`. HTTP `/indexes` stays until soak cutover. Untyped extended-query parameters are text. Temporal, uuid, numeric, and bytea values are returned as text. HTTP `/write` stays until the Postgres soak cutover. Postgres `INSERT` / `SELECT` do not yet call `FlightRing::record_write` / `record_query`; the scrape path is in place so later query, write, and maintain tasks can record those series.

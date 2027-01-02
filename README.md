@@ -127,7 +127,7 @@ s.sql("CREATE INDEX IF NOT EXISTS idx_email ON ns.orders (email) INCLUDE (amount
 s.sql("SELECT * FROM cat.ns.orders WHERE email IN ('a@x', 'b@x')").await?.show().await?;
 s.sql("UPDATE cat.ns.orders SET amount = 0 WHERE email = 'a@x'").await?;
 s.sql("REFRESH INDEX idx_email ON ns.orders").await?;
-s.sql("SELECT * FROM iceberg_indexes('ns.orders')").await?;
+s.sql("SELECT name, use_state, origin, synced FROM iceberg_indexes('ns.orders')").await?;
 s.sql("DROP INDEX IF EXISTS idx_email ON ns.orders").await?;
 ```
 
